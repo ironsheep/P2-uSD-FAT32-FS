@@ -122,10 +122,12 @@ Every method that can fail returns `SUCCESS` (0) or a negative error code — ne
 boolean, so compare against 0 rather than testing truthiness. See
 [ERROR-HANDLING-GUIDE.md](DOCs/ERROR-HANDLING-GUIDE.md).
 
-Every wait the driver makes on the card is bounded, and a call that meets a fault returns its
-own error. After a write that left the card busy past its timeout, a card that then stops
-answering returns `E_CARD_WEDGED`: `unmount()` then `mount()` initialises it again, and if it
-persists power-cycle the card (not reseat it), then check the volume.
+Every wait the driver makes on the card is bounded. A call that meets a fault that leaves the
+card not idle ends what the card may be doing, re-initialises and proves the card, and runs once
+more, all inside the call. A busy that outlasts the busy ceiling (2000 ms by default), or a card
+the driver cannot recover, returns `E_CARD_NEEDS_POWER_CYCLE`: `unmount()`, remove power from
+the card (reseating alone does not help), `mount()`, then check the volume. `stop()` hands the
+card back idle and returns the outcome.
 
 ### Running the Demo Shell
 

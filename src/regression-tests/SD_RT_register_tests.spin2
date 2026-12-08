@@ -205,8 +205,9 @@ CON
      READ_TIMEOUT_SDSC_MIN_MS = 100
      READ_TIMEOUT_SDSC_MAX_MS = 5_000
 
-     ' Write timeout the driver applies to every card class (getWriteTimeout() PUB doc: 1000 ms)
-     WRITE_TIMEOUT_DOC_MS    = 1_000
+     ' Write timeout the driver applies to every card class (getWriteTimeout() PUB doc: the busy
+     ' ceiling, 2000 ms by default)
+     WRITE_TIMEOUT_DOC_MS    = 2_000
 
      ' CSD fixed SECTOR_SIZE field of an SDHC/SDXC card ($7F, Physical Layer 5.3.3), which
      ' eraseBlockSectors() reads as 128 sectors (64 KB)
@@ -524,6 +525,11 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - it was running just before stop()
 
+#ifdef SD_INCLUDE_TEST_HOOKS
+    utils.declareCardProbe(@sd.probeCardIdle)           ' the card is checked on the wire as each test opens
+#else
+    utils.declareCardProbe(0)
+#endif
     runTests()
     bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
@@ -771,8 +777,8 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
         utils.evaluateSingleValue(readTimeout, @"SDSC read timeout ms (100 x TAAC, clamped)", sdscReadTimeoutMs(@csdBuf))
 
     ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
-    ' EVERY CARD CLASS: 1000 ms, one number rather than two, as getWriteTimeout() documents.
-    ' The spec fixes 250 for SDHC; the driver does not use it -- it uses 1000 -- and it does
+    ' EVERY CARD CLASS: 2000 ms, one number rather than two, as getWriteTimeout() documents.
+    ' The spec fixes 250 for SDHC; the driver does not use it -- it uses 2000 -- and it does
     ' not derive an SDSC ceiling from R2W_FACTOR. The expectation is the documented literal, not
     ' the driver's own constant.
     utils.startTest(@"getWriteTimeout() is the one fixed ceiling")
@@ -1342,9 +1348,11 @@ PRI registerForcedBadResponse() | which
 PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refStatus, stopsBefore, stops
 ' FORCED_R1_CHECKS checks: one register read with its R1 forced for one attempt, then a clean read.
 ' The read must report the status the R1 implies, leave it in ERROR(), count the one substitution
-' and nothing else, and end with exactly one CMD12 stop: a register read that ends without its
-' block (an error R1, or no answer) is stopped before the card is deselected, and the stop
-' changes neither the status nor the count of attempts. The clean read must then succeed and
+' and nothing else, and end with a CMD12 stop: a register read that ends without its block
+' (an error R1, or no answer) is stopped before the card is deselected, and the stop changes
+' neither the status nor the count of attempts. No answer is stopped once; an error R1 is ended as
+' a card that may be sending (endCard(PH_READ_STREAM)), once or, when the stop's window holds no
+' R1, twice. The clean read must then succeed and
 ' return the bytes of the register read earlier (the SD Status over its specified bytes).
 '
 ' @param which - REG_CSD, REG_CID, REG_SCR or REG_SDS
@@ -1369,7 +1377,13 @@ PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refSta
     utils.evaluateSubValue(status, @"the read with the R1 forced reports the status that R1 implies", expectStatus)
     utils.evaluateSubValue(errCode, @"ERROR() after the forced read carries it", expectStatus)
     utils.evaluateSubValue(counted, @"test errors counted by the forced read (the one substituted R1, no retry)", 1)
-    utils.evaluateSubValue(stops, @"CMD12 stops the forced read sent: the read is ended before the card is deselected", 1)
+    if expectStatus == sd.E_BAD_RESPONSE
+        ' An error R1 ends the read as a card that may be sending: the stop's reply is read from the NCR window
+        ' only, and a window that holds no R1 (a card that answers in the stuff byte's slot) sends the stop once
+        ' more in the idle form. One stop or two; none would be a read left open.
+        utils.evaluateSubBool(stops == 1 OR stops == 2, @"CMD12 stops the forced read sent: one, or two when the first drew no R1 in its window; the read is ended before the card is deselected", true)
+    else
+        utils.evaluateSubValue(stops, @"CMD12 stops the forced read sent: exactly one, the read is ended before the card is deselected", 1)
     refStatus := readFilled(which, @regRef, FILL_A)
     utils.evaluateSubValue(refStatus, @"a clean read after the forced one succeeds", sd.SUCCESS)
     utils.evaluateSubValue(firstDifference(@regRef, refBuf(which), compareLength(which)), @"and returns the register the earlier read returned (first differing offset, -1 = none)", -1)

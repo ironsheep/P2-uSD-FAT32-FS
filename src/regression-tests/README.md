@@ -123,6 +123,9 @@ script now runs `tools/derive_test_counts.py`, which walks each suite's call gra
 `rows vs source` against it. The table above is the output of that comparison. What remains true is
 that its derivation is a hint rather than the number, for the two reasons given above.
 
+**Each driver suite also carries one card-probe check** (see *The suite template*), scored only on failure and
+outside every count: no row above and no total includes it, because it is neither a test nor a check.
+
 ## Prerequisites
 
 - **pnut-ts** and **pnut-term-ts** - See detailed installation instructions for **[macOS](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-macOS.md#installing-pnut-term-ts-on-macos)**, **[Windows](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-win.md#installing-pnut-term-ts-on-windows)**, and **[Linux/RPi](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-RPi.md#installing-pnut-term-ts-on-rpilinux)**
@@ -686,6 +689,11 @@ PUB go() | suiteCog
     debug("END_SESSION")                    ' REQUIRED, and never from the suite body
 
 PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+#ifdef SD_INCLUDE_TEST_HOOKS
+    utils.declareCardProbe(@sd.probeCardIdle)   ' the card is checked on the wire as each test opens
+#else
+    utils.declareCardProbe(0)               ' a build with no hooks has no probe, and says so
+#endif
     runTests()
     bWorkerRuns := utils.workerRunning() <> 0        ' unmount() is E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves none)
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
@@ -722,6 +730,18 @@ own: its three tests (the worker's cog, the label, the closing test) and the clo
 bare)` declares the other two kinds of score: the `2, 0` above are the worker-cog test's `evaluateSingleValue()` and the label
 test's `evaluateRange()`, and no `recordPass()` or `recordFail()`. A test that closes several records calls
 `utils.endCheckRecord()` after each one.
+
+**The card probe.** Every suite that declares the driver calls `utils.declareCardProbe()` once, before its second test
+opens, as the template's `runSuiteBody()` does. From then on `startTest()` of test n (n of 2 or more) makes the driver
+check the card on the wire for test n-1: one CMD13 whose R1 and STATUS must both be `$00`, then one byte that must read
+`$FF` (`probeCardIdle()`; a card left in the state that needs a power cycle takes one line sample and no frame). A test
+that leaves the card in that state on purpose calls `utils.expectCardProbe(sd.E_CARD_NEEDS_POWER_CYCLE)` before it
+closes, and the next probe must answer that code. A probe that finds no session (no worker running, nothing mounted and
+no raw session) counts as not probed. The probe is no test and no check: the totals print `* CARD PROBE: <p> probed, <f>
+failed (first after test #<n>: <status> <detail>)` and a failed probe adds one failure to the totals line, so no suite's
+declared counts move. A build without `SD_INCLUDE_TEST_HOOKS` has no probe and prints `* CARD PROBE: none
+build=SD_INCLUDE_TEST_HOOKS`, which the host fails when the build's `-D` set holds the symbol.
+`tools/check_declared_counts.py` fails a driver suite that does not make the call exactly once.
 
 **The two guards the build arms need.** A suite takes part in `--user-build` when its flag block puts the
 `SD_INCLUDE_STACK_CHECK` export behind `#ifndef RT_USER_BUILD` and gives `observeSuiteCog()` no worker state
@@ -771,9 +791,11 @@ reads it too (`running`, `stopped` or `unknown`). To show that a refused call st
 settles such a call: TRUE for 0, else a line and each cog of the mask stopped by its number.
 
 **Why `stop()` is required and scored.** `unmount()` releases the filesystem, but only `stop()`
-stops the worker cog, returns the driver's two hardware locks and returns the final unmount's
-status, and it is the last chance buffered data has to reach the card. A suite that never calls
-it leaves the worker running and the locks allocated.
+stops the worker cog, returns the driver's two hardware locks and hands the card back idle with
+its pins floated. It returns the final unmount's failure when there is one, else the hand-back's
+status (`lastHandBackStatus()` reads the same value afterwards). It is the last chance buffered
+data has to reach the card. A suite that never calls it leaves the worker running and the locks
+allocated.
 
 **By the totals every cog the run started has ended, and the framework checks it.** The closing
 test scores the status `stop()` returns, and a `stop()` that answered SUCCESS with its worker still
@@ -804,7 +826,9 @@ nothing would then judge its stack, its done flag or its worker.
 just before the closing `unmount()` and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does (a mount
 refused before a worker started leaves none). `stop()` is expected to return SUCCESS on nearly every path: the driver's
 `stop()` documentation gives SUCCESS when no driver was running and, for the stop that ran, the final unmount's
-status, which is SUCCESS once the closing `unmount()` has run. It gives E_NOT_MOUNTED only for a worker that was
+failure or else the hand-back's status, which is SUCCESS once the closing `unmount()` has run and the card is handed
+back idle. (The lifecycle suite holds `lastHandBackStatus()` against the status `stop()` returned; the standard
+closing test does not read it.) It gives E_NOT_MOUNTED only for a worker that was
 running before the closing `unmount()` and is gone by the time `stop()` is called (stopped some other way, a COGSTOP or
 a COGINIT over its cog). So the body reads `bWorkerNow := utils.workerRunning() <> 0` immediately before `stop()`
 and expects `(bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS`: a worker that ran before `unmount()`

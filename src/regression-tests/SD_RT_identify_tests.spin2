@@ -29,6 +29,17 @@
 ''      counts every single-sector write it makes (a multi-block write is not counted), and sector 0
 ''      and partition 1's start sector (sector 1 when that starts at sector 0 or outside the card) read the same
 ''      before and after
+''    - the init's identification, with forged faults: a failed CSD or CID read is read once more
+''      and a second failure fails the init with E_IO_ERROR, and a lost reply to the CMD13 probe
+''      is asked for once more (two in a row mark CMD13 unreliable). These two tests stop and
+''      start the driver, and leave the card initialized raw
+''    - the register and init rules that judge what the card sends, with forged faults: a 16-byte
+''      register block of all $FF is refused though its CRC is a placeholder; a data error token in
+''      a register read ends it with E_IO_ERROR inside its wait; an OCR without bit 31, bit 20 or
+''      bit 21 fails the init; a CMD55 the card refuses ends the application command's read with
+''      CS high and no frame after it; a CMD16 answered with the idle R1 fails an init of a
+''      byte-addressed card at once and raises nothing. The OCR and CMD16 tests stop and start the
+''      driver, and leave the card initialized raw
 ''
 ''  NOT TESTED: the program's own output. The text of its L1 to L4 lines, CRC-SCAN, the init lines,
 ''  the catalog keys, the name sanitizer and the "instrument ok" verdict are not asserted here
@@ -202,16 +213,19 @@ CON { suite declaration }
   ' path; a test or check added or removed changes the run's count and fails it until the number
   ' here is counted again.
   '
-  ' The 8 tests, each of which scores by sub-checks: 1 the CRC-7 against the specification's check
+  ' The 15 tests, each of which scores by sub-checks: 1 the CRC-7 against the specification's check
   ' bytes 7; 2 the register accept rule 4; 3 the vendor table 6; 4 the boot-record readers on built
   ' sectors 11; 5 the line forms 9; 6 the register reads on the card 8; 7 the program's call sequence
-  ' makes no single-sector write 5; 8 the closing test 2.
-  ' Together 52.
-  EXPECT_TESTS         = 8
-  EXPECT_FIXED_CHECKS  = 52
+  ' makes no single-sector write 5; 8 the identification's retried CSD and CID reads 12; 9 the CMD13
+  ' probe asked twice 8; 10 the register block of all $FF refused 4; 11 the data error token in a
+  ' register read 6; 12 the OCR bits the init requires 6; 13 the refused CMD55 prefix 6; 14 the idle
+  ' R1 to CMD16 6; 15 the closing test 2.
+  ' Together 100.
+  EXPECT_TESTS         = 15
+  EXPECT_FIXED_CHECKS  = 100
 
   ' What the suite declares to utils.declareScores(): no test scores one evaluate*() call or a bare
-  ' recordPass() or recordFail(); all eight score by sub-checks.
+  ' recordPass() or recordFail(); all fifteen score by sub-checks.
   SCORES_ASSERTS       = 0
 
 DAT { suite declaration }
@@ -272,6 +286,11 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerRuns - The driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - The worker's cog was running just before stop()
 
+#ifdef SD_INCLUDE_TEST_HOOKS
+    utils.declareCardProbe(@sd.probeCardIdle)           ' the card is checked on the wire as each test opens
+#else
+    utils.declareCardProbe(0)
+#endif
     runTests()
     bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
@@ -377,6 +396,13 @@ PRI runTests() | idx
     utils.startTestGroup(@"The Identify Program's Reads, On The Card In The Socket")
     registersTest()
     callSequenceTest()
+    identifyReadRetriedOnce()
+    cmd13ProbeAskedTwice()
+    registerAllFfRefused()
+    registerErrorTokenIoError()
+    ocrBitsRequired()
+    cmd55RefusedEndsTransaction()
+    cmd16IdleFailsInit()
 
 PRI buildMbr()
 ' A 512-byte MBR in sector[]: partition 1 of type $0C starting at BUILT_START, BUILT_SIZE sectors
@@ -485,6 +511,357 @@ PRI callSequenceTest() | idx, bOk, writes, startLba, sectors
         return
     utils.evaluateSubBool(sectorUnchanged(0), @"sector 0 reads as before", true)
     utils.evaluateSubBool(sectorUnchanged(1), @"partition 1's start sector reads as before", true)
+    utils.showSubTestResults()
+
+PRI rawInitAgain() : status
+' Stop the driver, clear every hook and initialize the card raw again, as the program's init does.
+' The status is initCardOnly()'s.
+'
+' @returns status - initCardOnly()'s return
+
+    sd.stop()
+    sd.clearTestErrors()
+    utils.markCogsBeforeWorker()
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+
+PRI identifyReadRetriedOnce() | bOwn, ownSectors, ownMfr, csdOnceStatus, csdOnceHooks, csdOnceSectors, csdTwiceStatus, csdTwiceHooks, cidOnceStatus, cidOnceHooks, cidOnceMfr, cidTwiceStatus, cidTwiceHooks, bBack
+' One test, on the init's identification: a CSD read or a CID read that fails is read once more,
+' and a second failure fails the init with E_IO_ERROR (a CSD that cannot be read leaves the size 0,
+' which turns the past-card-end guard off). Every register read makes MAX_REG_CRC_ATTEMPTS
+' attempts when its CRC is wrong, so setTestForceRegisterCrcErrorOn() corrupting that many of one
+' register's attempts from the first fails one read of it, and twice as many fail both reads the
+' identification makes. The card's own CID and CSD are read first, in the session the earlier test
+' left. One failed CSD read: the init succeeds and the size is the CSD's (not 0). Two: E_IO_ERROR.
+' One failed CID read: the init succeeds and the manufacturer ID is the CID's. Two: E_IO_ERROR. Each
+' arm runs on a driver stopped and started again, and the card is initialized raw again at the end.
+' The hooks' firing counts show each failure ran.
+'
+' @local bOwn - The card's own CID and CSD were read
+' @local ownSectors - The capacity that CSD claims, decoded here
+' @local ownMfr - The CID's first byte
+' @local csdOnceStatus - The init's return with one CSD read failed (csdOnceHooks: the corrupted attempts; csdOnceSectors: cardSizeSectors())
+' @local csdTwiceStatus - The init's return with both CSD reads failed (csdTwiceHooks: the corrupted attempts)
+' @local cidOnceStatus - The init's return with one CID read failed (cidOnceHooks: the corrupted attempts; cidOnceMfr: the driver's manufacturer ID)
+' @local cidTwiceStatus - The init's return with both CID reads failed (cidTwiceHooks: the corrupted attempts)
+' @local bBack - The card initialized raw again unforced
+
+    utils.startTest(@"A failed CSD or CID read of the init's identification is read once more, so one failure mounts with the card's own size and manufacturer ID, and a second fails the init with E_IO_ERROR")
+    utils.setCheckCountPerTest(12)
+    bytefill(@cidBuf, 0, CID_BYTES)
+    bytefill(@csdBuf, 0, CSD_BYTES)
+    bOwn := sd.readCIDRaw(@cidBuf) == sd.SUCCESS
+    bOwn := sd.readCSDRaw(@csdBuf) == sd.SUCCESS AND bOwn
+    ownSectors := ownCsdSectors(@csdBuf)
+    ownMfr := cidBuf[0]
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceRegisterCrcErrorOn(sd.CMD9, 0, sd.MAX_REG_CRC_ATTEMPTS)
+    utils.markCogsBeforeWorker()
+    csdOnceStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    csdOnceHooks := sd.getTestErrorCount()
+    csdOnceSectors := sd.cardSizeSectors()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceRegisterCrcErrorOn(sd.CMD9, 0, 2 * sd.MAX_REG_CRC_ATTEMPTS)
+    utils.markCogsBeforeWorker()
+    csdTwiceStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    csdTwiceHooks := sd.getTestErrorCount()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceRegisterCrcErrorOn(sd.CMD10, 0, sd.MAX_REG_CRC_ATTEMPTS)
+    utils.markCogsBeforeWorker()
+    cidOnceStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    cidOnceHooks := sd.getTestErrorCount()
+    cidOnceMfr := sd.getManufacturerID()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceRegisterCrcErrorOn(sd.CMD10, 0, 2 * sd.MAX_REG_CRC_ATTEMPTS)
+    utils.markCogsBeforeWorker()
+    cidTwiceStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    cidTwiceHooks := sd.getTestErrorCount()
+
+    bBack := rawInitAgain() == sd.SUCCESS
+    utils.evaluateSubBool(bOwn, @"the card's own CID and CSD read in the session before the arms (precondition)", true)
+    utils.evaluateSubValue(csdOnceStatus, @"one failed CSD read: the init succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(csdOnceHooks, @"and both attempts of the first CSD read were corrupted, so the read that succeeded was the second", sd.MAX_REG_CRC_ATTEMPTS)
+    utils.evaluateSubValue(csdOnceSectors, @"and cardSizeSectors() is the capacity the CSD claims, not 0", ownSectors)
+    utils.evaluateSubValue(csdTwiceStatus, @"two failed CSD reads: the init fails with E_IO_ERROR", sd.E_IO_ERROR)
+    utils.evaluateSubValue(csdTwiceHooks, @"and every attempt of both reads was corrupted", 2 * sd.MAX_REG_CRC_ATTEMPTS)
+    utils.evaluateSubValue(cidOnceStatus, @"one failed CID read: the init succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(cidOnceHooks, @"and both attempts of the first CID read were corrupted", sd.MAX_REG_CRC_ATTEMPTS)
+    utils.evaluateSubValue(cidOnceMfr, @"and the driver's manufacturer ID is the CID's byte 0", ownMfr)
+    utils.evaluateSubValue(cidTwiceStatus, @"two failed CID reads: the init fails with E_IO_ERROR", sd.E_IO_ERROR)
+    utils.evaluateSubValue(cidTwiceHooks, @"and every attempt of both reads was corrupted", 2 * sd.MAX_REG_CRC_ATTEMPTS)
+    utils.evaluateSubBool(bBack, @"the card initialized raw again unforced", true)
+    utils.showSubTestResults()
+
+PRI cmd13ProbeAskedTwice() | bAnswers, onceStatus, onceHooks, onceWarnings, twiceStatus, twiceHooks, twiceWarnings, bBack
+' One test, on the init's CMD13 probe: a reply that is lost (the forged R1 is -1, no reply) is asked
+' for once more, so one lost reply leaves the card's CMD13 reliable (CW_CMD13_UNRELIABLE clear in
+' cardWarnings()) and two in a row mark it unreliable (set). debugForceCMD13Response() forges the
+' result of the next CMD13 transactions; the hook counts each forged reply, so the counts show
+' the probe made one ask and two asks. Each arm runs on a driver stopped and started again, and
+' the card is initialized raw again at the end.
+'
+' @local bAnswers - The driver answered a raw read before the arms (the session is live)
+' @local onceStatus - The init's return with one reply lost (onceHooks: the replies forged; onceWarnings: cardWarnings())
+' @local twiceStatus - The init's return with two replies lost (twiceHooks: the replies forged; twiceWarnings: cardWarnings())
+' @local bBack - The card initialized raw again unforced
+
+    utils.startTest(@"A lost reply to the init's CMD13 probe is asked for once more: one leaves CMD13 reliable, two mark it unreliable")
+    utils.setCheckCountPerTest(8)
+    bAnswers := sd.readSectorRaw(0, @sector) == sd.SUCCESS
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.debugForceCMD13Response(-1, 0, 1)
+    utils.markCogsBeforeWorker()
+    onceStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    onceHooks := sd.getTestErrorCount()
+    onceWarnings := sd.cardWarnings()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.debugForceCMD13Response(-1, 0, 2)
+    utils.markCogsBeforeWorker()
+    twiceStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    twiceHooks := sd.getTestErrorCount()
+    twiceWarnings := sd.cardWarnings()
+
+    bBack := rawInitAgain() == sd.SUCCESS
+    utils.evaluateSubBool(bAnswers, @"the session answered a raw read of sector 0 before the arms (precondition)", true)
+    utils.evaluateSubValue(onceStatus, @"one lost reply: the init succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(onceHooks, @"and the probe was asked once: one reply forged", 1)
+    utils.evaluateSubValue(onceWarnings & sd.CW_CMD13_UNRELIABLE, @"and the card's CMD13 is still reliable: CW_CMD13_UNRELIABLE is clear", 0)
+    utils.evaluateSubValue(twiceStatus, @"two lost replies in a row: the init succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(twiceHooks, @"and the probe was asked twice: two replies forged", 2)
+    utils.evaluateSubBool((twiceWarnings & sd.CW_CMD13_UNRELIABLE) <> 0, @"and the card's CMD13 is marked unreliable: CW_CMD13_UNRELIABLE is set", true)
+    utils.evaluateSubBool(bBack, @"the card initialized raw again unforced", true)
+    utils.showSubTestResults()
+
+PRI registerAllFfRefused() | bChecked, ctrlStatus, ctrlHooks, ffStatus, ffHooks
+' One test, on the register CRC's placeholder rule: a $0000 or $FFFF CRC is taken as a card that
+' computes none, except on a 16-byte block of all $FF, which is an idle or floating line and not a
+' register. The control forges only the placeholder CRC onto the card's own CSD, which is accepted
+' (one hook firing). The arm forges the block to all $FF as well, on both attempts a read makes
+' (MAX_REG_CRC_ATTEMPTS), so each of them is refused and the read returns E_CRC_ERROR with four
+' firings; a card that checks no register CRC (CW_NO_DATA_CRC) takes the first attempt, so it
+' returns SUCCESS with two. The session is live, as the test before leaves it.
+'
+' @local bChecked - The card's register CRC is compared (CW_NO_DATA_CRC clear)
+' @local ctrlStatus - readCSDRaw()'s return with the placeholder CRC alone (ctrlHooks: the firings)
+' @local ffStatus - readCSDRaw()'s return with an all-$FF block and the placeholder CRC (ffHooks: the firings)
+
+    utils.startTest(@"A register block of all $FF carrying a placeholder CRC is refused with E_CRC_ERROR on every attempt, where a placeholder CRC on the card's own CSD is accepted")
+    utils.setCheckCountPerTest(4)
+    bChecked := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
+    sd.clearTestErrors()
+    sd.setTestForceRegisterCrcValue($0000)
+    ctrlStatus := sd.readCSDRaw(@csdBuf)
+    ctrlHooks := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    sd.setTestForceRegBlockFF(sd.MAX_REG_CRC_ATTEMPTS)
+    sd.setTestForceRegisterCrcValue($0000)
+    ffStatus := sd.readCSDRaw(@csdBuf)
+    ffHooks := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    utils.evaluateSubValue(ctrlStatus, @"control: the card's own CSD with a placeholder CRC of $0000 is accepted", sd.SUCCESS)
+    utils.evaluateSubValue(ctrlHooks, @"and the placeholder was forged once", 1)
+    utils.evaluateSubValue(ffStatus, @"the same CRC on a block of all $FF is refused with E_CRC_ERROR (SUCCESS on a card that checks no register CRC)", bChecked ? sd.E_CRC_ERROR : sd.SUCCESS)
+    utils.evaluateSubValue(ffHooks, @"and the block and the CRC were forged on each attempt made: both of the two, or the first alone on a card that checks no register CRC", bChecked ? 2 * sd.MAX_REG_CRC_ATTEMPTS : 2)
+    utils.showSubTestResults()
+
+PRI registerErrorTokenIoError() | tokenStatus, tokenHooks, bPrompt, shapeStatus, shapeHooks, nextStatus, startCt
+' One test, on a data error token in a register read's wait for its data token: a byte of the form
+' $01..$0F (a data error token) ends the read with E_IO_ERROR at once, the card ended as idle,
+' where the wait would otherwise run on to its one second. The forged token is handed after half
+' that wait (500 ms), so a read that returned inside 900 ms stopped on the token. The control hands a byte
+' with a high-nibble bit set in place of the first idle byte: it is passed over and the card's own token
+' follows, so the read succeeds. The CID is read in each case, and once more with nothing armed.
+'
+' @local tokenStatus - readCIDRaw()'s return with the token $05 handed (tokenHooks: the firings)
+' @local bPrompt - The read with the token returned inside 900 ms
+' @local shapeStatus - readCIDRaw()'s return with $C0 handed (shapeHooks: the firings)
+' @local nextStatus - readCIDRaw()'s return with nothing armed
+' @local startCt - GETCT() at the start of the read with the token
+
+    utils.startTest(@"A data error token in a register read's wait for its data token returns E_IO_ERROR inside the wait, where a byte with a high-nibble bit set is passed over and the read succeeds")
+    utils.setCheckCountPerTest(6)
+    sd.clearTestErrors()
+    sd.setTestForceTokenByte($05)
+    startCt := getct()
+    tokenStatus := sd.readCIDRaw(@cidBuf)
+    bPrompt := (getct() - startCt) +< (clkfreq / 1000 * 900)
+    tokenHooks := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    sd.setTestForceTokenByte($C0)
+    shapeStatus := sd.readCIDRaw(@cidBuf)
+    shapeHooks := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    nextStatus := sd.readCIDRaw(@cidBuf)
+    utils.evaluateSubValue(tokenStatus, @"a data error token $05 in the wait: the CID read returns E_IO_ERROR", sd.E_IO_ERROR)
+    utils.evaluateSubValue(tokenHooks, @"and the token was handed once", 1)
+    utils.evaluateSubBool(bPrompt, @"and the read ended inside 900 ms: on the token, not at the end of the one-second wait", true)
+    utils.evaluateSubValue(shapeStatus, @"control: a byte $C0 in the same wait is passed over and the CID read succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(shapeHooks, @"and that byte was handed once", 1)
+    utils.evaluateSubValue(nextStatus, @"the CID read after them, nothing armed, succeeds: the card was left idle", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI ocrBitsRequired() | ownOcr, noReadyStatus, noReadyHooks, noLow33Status, noLow33Hooks, noHigh33Status, noHigh33Hooks, okStatus, okHooks, bBack
+' One test, on the OCR the init reads with CMD58: bit 31 (power-up done) must be set before the
+' CCS bit is read, and the bits of the 3.2-3.4 V window (bits 20 and 21) must both be set;
+' otherwise the init fails with E_BAD_RESPONSE. The card's own OCR, with those three bits set, is
+' forged onto the CMD58 reply of four inits (the R1 stays the card's): without bit 31, without bit 20,
+' without bit 21, and with all three, the control, which succeeds. Each init runs on a driver
+' stopped and started again, and the card is initialized raw again at the end.
+'
+' @local ownOcr - The cached OCR of the session the earlier test left, with bits 31, 21 and 20 set
+' @local noReadyStatus - The init's return with bit 31 clear (noReadyHooks: the firings)
+' @local noLow33Status - The init's return with bit 20 clear (noLow33Hooks: the firings)
+' @local noHigh33Status - The init's return with bit 21 clear (noHigh33Hooks: the firings)
+' @local okStatus - The control init's return, all three bits set (okHooks: the firings)
+' @local bBack - The card initialized raw again unforced
+
+    utils.startTest(@"An OCR without bit 31, or without either bit of the 3.2-3.4 V window (bits 20 and 21), fails the init with E_BAD_RESPONSE; one with all three set is accepted")
+    utils.setCheckCountPerTest(6)
+    ownOcr := sd.getOCR() | $8030_0000
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceOcr(ownOcr & !$8000_0000, 1)
+    utils.markCogsBeforeWorker()
+    noReadyStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    noReadyHooks := sd.getTestErrorCount()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceOcr(ownOcr & !$0010_0000, 1)
+    utils.markCogsBeforeWorker()
+    noLow33Status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    noLow33Hooks := sd.getTestErrorCount()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceOcr(ownOcr & !$0020_0000, 1)
+    utils.markCogsBeforeWorker()
+    noHigh33Status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    noHigh33Hooks := sd.getTestErrorCount()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceOcr(ownOcr, 1)
+    utils.markCogsBeforeWorker()
+    okStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    okHooks := sd.getTestErrorCount()
+
+    bBack := rawInitAgain() == sd.SUCCESS
+    utils.evaluateSubValue(noReadyStatus, @"an OCR without bit 31: the init fails with E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(noLow33Status, @"an OCR without bit 20: the init fails with E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(noHigh33Status, @"an OCR without bit 21: the init fails with E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(okStatus, @"control: an OCR with bits 31, 20 and 21 set is accepted", sd.SUCCESS)
+    utils.evaluateSubValue(noReadyHooks + noLow33Hooks + noHigh33Hooks + okHooks, @"and each of the four CMD58 replies was forged once", 4)
+    utils.evaluateSubBool(bBack, @"the card initialized raw again unforced", true)
+    utils.showSubTestResults()
+
+PRI cmd55RefusedEndsTransaction() | ctrlStatus, ctrlFrames, framesBefore, framesAfter, refusedStatus, refusedFrames, refusedHooks, bCsHigh, nextStatus
+' One test, on a CMD55 prefix the card refuses: the prefix's error exit ends the transaction with
+' CS high and the application command that follows it is not sent. The SCR read is an
+' application command (ACMD51). The control reads it unforced and counts the frames it puts on
+' the wire; with the CMD55's R1 forged to illegal command (the CMD55 frame is not sent by the hook) the
+' read returns E_BAD_RESPONSE, puts out no frame (so two fewer than the control: not the CMD55 and
+' not the ACMD51), leaves CS high, and the next SCR read is clean.
+'
+' @local ctrlStatus - readSCRRaw()'s return unforced
+' @local ctrlFrames - The frames that read sent
+' @local framesBefore - getTestFramesSent() before a read (framesAfter after)
+' @local refusedStatus - readSCRRaw()'s return with the CMD55 refused (refusedFrames: its frames; refusedHooks: the firings)
+' @local bCsHigh - The chip select pin reads high after the refused read
+' @local nextStatus - readSCRRaw()'s return with nothing armed
+
+    utils.startTest(@"A CMD55 the card refuses ends the SCR read with E_BAD_RESPONSE, no application command sent (two frames fewer than an unforced read) and CS high, and the next SCR read is clean")
+    utils.setCheckCountPerTest(6)
+    sd.clearTestErrors()
+    framesBefore, _ := sd.getTestFramesSent()
+    ctrlStatus := sd.readSCRRaw(@scrBuf)
+    framesAfter, _ := sd.getTestFramesSent()
+    ctrlFrames := framesAfter - framesBefore
+    sd.setTestForceR1(sd.CMD55, sd.R1_ILLEGAL_CMD, 1)
+    framesBefore, _ := sd.getTestFramesSent()
+    refusedStatus := sd.readSCRRaw(@scrBuf)
+    framesAfter, _ := sd.getTestFramesSent()
+    refusedFrames := framesAfter - framesBefore
+    refusedHooks := sd.getTestErrorCount()
+    bCsHigh := pinread(SD_CS) == 1
+    sd.clearTestErrors()
+    nextStatus := sd.readSCRRaw(@scrBuf)
+    utils.evaluateSubValue(ctrlStatus, @"control: the SCR read, unforced, succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(refusedStatus, @"the SCR read whose CMD55 is refused returns E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(refusedHooks, @"and the CMD55 reply was forged once", 1)
+    utils.evaluateSubValue(ctrlFrames - refusedFrames, @"and it sent two frames fewer than the control: neither the CMD55 nor the ACMD51 went out", 2)
+    utils.evaluateSubBool(bCsHigh, @"and chip select is high after it", true)
+    utils.evaluateSubValue(nextStatus, @"the next SCR read succeeds", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI cmd16IdleFailsInit() | ownOcr, idleStatus, idleHooks, idleState, fatalStatus, fatalHooks, bBack
+' One test, on CMD16 in an init of a byte-addressed card, judged exactly: a refusal is asked once
+' more, except an R1 of $01 (idle), which is a card reset under the init: that step fails the init
+' with E_BAD_RESPONSE at once, asks no more, and raises nothing. The card is made byte-addressed by
+' forging its OCR (CCS clear, bits 31, 20 and 21 set), so the CMD16 is reached on any card, and its
+' R1 is forged (the frame is not sent). With the idle R1 armed twice, one OCR and one R1 are
+' forged (two firings) and cardState() reads CST_READY; with the illegal-command R1 armed twice
+' the init asks again, so the firings are three. Each init runs on a driver stopped and started
+' again, and the card is initialized raw again at the end.
+'
+' @local ownOcr - The OCR forged onto the CMD58 reply: the card's own, CCS clear, the required bits set
+' @local idleStatus - The init's return with the idle R1 armed twice (idleHooks: the firings; idleState: cardState())
+' @local fatalStatus - The init's return with the illegal-command R1 armed twice (fatalHooks: the firings)
+' @local bBack - The card initialized raw again unforced
+
+    utils.startTest(@"A CMD16 answered with the idle R1 fails the init of a byte-addressed card with E_BAD_RESPONSE, is not asked again and raises nothing; an illegal-command R1 is asked once more")
+    utils.setCheckCountPerTest(6)
+    ownOcr := (sd.getOCR() | $8030_0000) & !$4000_0000
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceOcr(ownOcr, 1)
+    sd.setTestForceR1(sd.CMD16, sd.R1_IN_IDLE, 2)
+    utils.markCogsBeforeWorker()
+    idleStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    idleHooks := sd.getTestErrorCount()
+    idleState, _ := sd.cardState()
+
+    sd.stop()
+    sd.clearTestErrors()
+    sd.setTestForceOcr(ownOcr, 1)
+    sd.setTestForceR1(sd.CMD16, sd.R1_ILLEGAL_CMD, 2)
+    utils.markCogsBeforeWorker()
+    fatalStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    fatalHooks := sd.getTestErrorCount()
+
+    bBack := rawInitAgain() == sd.SUCCESS
+    utils.evaluateSubValue(idleStatus, @"the idle R1 to CMD16: the init fails with E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(idleHooks, @"and the CMD16 was asked once: the OCR and one R1 were forged, the second R1 armed was not met", 2)
+    utils.evaluateSubValue(idleState, @"and cardState() reads CST_READY: the idle R1 failed the step and raised nothing", sd.CST_READY)
+    utils.evaluateSubValue(fatalStatus, @"the illegal-command R1 to CMD16 on both asks: the init fails with E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(fatalHooks, @"and the CMD16 was asked twice: the OCR and two R1 were forged", 3)
+    utils.evaluateSubBool(bBack, @"the card initialized raw again unforced", true)
     utils.showSubTestResults()
 
 PRI sectorUnchanged(slot) : bSame

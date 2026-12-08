@@ -18,6 +18,11 @@
 ''   - A file read that failed, then unmount and mount: the file reads on
 ''   - Disk full, delete a file, create a file: the new file takes the cluster the delete freed,
 ''     and every cluster of the limit is free again at the clean-up, in both FATs and in FSInfo
+''   - Card state and recovery: a busy held under the ceiling, a line held past it and the entry gate,
+''     a read or write whose end is unconfirmed recovered and made again once, a recovery failed at
+''     each re-initialisation step, the bound on retries, two recoveries in one call, a handle's
+''     file kept whole through a recovery, speed and CRC mode restored, the idle flush and unmount in
+''     CST_NEEDS_POWER_CYCLE, a command's recovery budget running out, and the dispatcher's catch-all
 ''
 '' Every card change is judged by raw reads through the oracle (isp_rt_filemap).
 ''
@@ -97,6 +102,18 @@ CON
      ' each comparison costs two raw reads per cluster, so the limit bounds the test's raw reads
      ' to 3 * 2 * 512 = 3,072.
      DF_CAP_MAX = 512
+
+     ' The card-state group: where each write's block sits in this run's nonce pattern, how long a
+     ' write's busy is held under the ceiling, and how long a line is held past the default ceiling
+     ' (2,000 ms): 300 ms of the hold are left when the wait gives up.
+     POS_STATE_A = $5100
+     POS_STATE_B = $6200
+     POS_STATE_C = $7300
+     HELD_BUSY_MS = 400
+     NPC_HOLD_MS = 2300
+    BUDGET_MS = 600                                     ' the shortened recovery budget of the budget test
+    BUDGET_HOLD_MS = 1200                               ' the end's busy there: past BUDGET_MS and far under the busy ceiling
+     MULTI_BYTES = 1024
 
 ' SD_INCLUDE_ALL does not imply TEST_HOOKS -- this program
 ' uses fault injection, so it asks for the hooks by name.
@@ -179,6 +196,9 @@ readBuffer2     BYTE    0[BUFFER_SIZE]
 readBuffer2_guard BYTE  0[16]
 entBuf          BYTE    0[32]
 entBefore       BYTE    0[32]                           ' a directory entry as the card held it before a call
+multiBuf        BYTE    0[MULTI_BYTES]                  ' a two-sector multi-block read
+multiBuf_guard  BYTE    0[16]
+fxSector        LONG    0                               ' the first data sector of RECOV2.BIN, the card-state group's scratch sector
 
 #ifdef RT_CID_GATE
 ' The card's CID, read raw before anything is written
@@ -195,15 +215,16 @@ CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: the worker's cog (1), the seek after a failed read (2),
-  ' the failed close (3), the remount after a failed read (4), disk full (5), the FAT[1] clean-up (6)
-  ' and the closing test (7). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
-  ' cardDependentTests: the failed close (14), disk full (16) and the closing test (2). Tests 2 and 4
-  ' need a card whose data CRC is validated, so they are card-dependent, and declareListedChecks()
-  ' gives their 11 and 14 checks in go(). The worker's cog and the FAT[1] clean-up score by a single
-  ' assertion and no checks. No build flag changes either number. The numbers are a count of the
-  ' source, to be confirmed by the first transcript of a run.
-  EXPECT_TESTS         = 7
-  EXPECT_FIXED_CHECKS  = 14 + 16 + 2
+  ' the failed close (3), the remount after a failed read (4), disk full (5), the fourteen tests of
+  ' the card-state group (6 to 19), the FAT[1] clean-up (20) and the closing test (21).
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: the failed close
+  ' (14), disk full (16), the card-state group (5 + 7 + 5 + 8 + 8 + 5 + 3 + 4 + 3 + 4 + 6 + 4 + 7 + 5 = 74)
+  ' and the closing test (2). Tests 2 and 4 need a card whose data CRC is validated, so they are
+  ' card-dependent, and declareListedChecks() gives their 11 and 14 checks in go(). The worker's cog
+  ' and the FAT[1] clean-up score by a single assertion and no checks. No build flag changes either
+  ' number. The numbers are a count of the source, to be confirmed by the first transcript of a run.
+  EXPECT_TESTS         = 21
+  EXPECT_FIXED_CHECKS  = 14 + 16 + 74 + 2
 
   ' What the suite declares to utils.declareScores() in go(), counted from the source: the single
   ' evaluate*() calls are the worker's cog (1) and the FAT[1] clean-up (1). The suite makes no
@@ -277,6 +298,11 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - the worker's cog was running just before stop()
 
+#ifdef SD_INCLUDE_TEST_HOOKS
+    utils.declareCardProbe(@sd.probeCardIdle)           ' the card is checked on the wire as each test opens
+#else
+    utils.declareCardProbe(0)
+#endif
     runTests()
     bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
@@ -439,6 +465,11 @@ PRI runTests() | result, bDummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, 
     ' ======================================================================
     utils.startTestGroup(@"Recovery of the volume")
     diskFullRecoveryTest()
+
+    ' ======================================================================
+    ' TEST GROUP: Card state and recovery
+    ' ======================================================================
+    cardStateGroup()
 
     ' ======================================================================
     ' Cleanup and Summary
@@ -1081,6 +1112,575 @@ PRI seedPatternFile(pFile, patternPos, sectorCount) : bOk | handle, idx, written
             utils.noteValues2(@"  FAILED to seed %s: closeFileHandle returned %d", pFile, closeStatus)
     else
         utils.noteValues3(@"  FAILED to seed %s: createFileNew returned %d error=%d", pFile, handle, sd.error())
+
+PRI cardStateGroup() | sector, status
+' The card-state group: how the driver acts on the state it keeps of the card (CST_READY,
+' CST_UNCONFIRMED, CST_NEEDS_POWER_CYCLE), on RECOV2.BIN's first data sector and the sector after
+' it, with the faults the test hooks inject. Fourteen tests.
+'
+' @local sector - RECOV2.BIN's first data sector
+' @local status - The raw lookup's status
+
+    utils.startTestGroup(@"Card state and recovery")
+    sector, status := map.sectorOfOffset(@recFile283, 0)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: RECOV2.BIN's first data sector found raw")
+        return
+    fxSector := sector
+    sd.clearTestErrors()
+    heldBusyTest()
+    npcGateTest()
+    multiStopTest()
+    singleRetryTest()
+    reinitFailTest()
+    retryBoundTest()
+    gatePlusStopTest()
+    handleSurvivesTest()
+    speedCrcRestoredTest()
+    idleFlushNpcTest()
+    budgetTest()
+    unmountNpcTest()
+    catchAllTest()
+    retriesBoundTest()
+    sd.clearTestErrors()
+
+PRI enterNpc() : status
+' Leave the card in CST_NEEDS_POWER_CYCLE: a write with the line held past the busy ceiling. The
+' hold has about 300 ms left when the call returns, so a call made at once finds the line held;
+' clearTestErrors() releases it.
+'
+' @returns status - The write's status
+
+    sd.clearTestErrors()
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_B)
+    sd.setTestHoldLine(NPC_HOLD_MS)
+    status := sd.writeSectorRaw(fxSector, @writeBuffer)
+
+PRI multiRead(stalls) : status
+' A two-sector read of the scratch sector and the one after it, on the CMD12 path, into multiBuf,
+' with its first stalls bursts stalled. A stalled burst sends the read to the end of the card
+' (endCard()), the step that setTestForceStopUnconfirmed() judges: a CMD12 path read whose stop is
+' clean ends no card, so the hook would not be reached by it.
+'
+' @param stalls - Bursts to stall, one for each attempt the end's verdict is to be forged on
+' @returns status - readSectorsRaw()'s status
+
+    bytefill(@multiBuf, STALE_BYTE, MULTI_BYTES)
+    utils.initGuard(@multiBuf_guard)
+    sd.setCmd23SupportOverride(-1)
+    sd.setTestForceStreamerStallCount(stalls)
+    status := sd.readSectorsRaw(fxSector, 2, @multiBuf)
+    sd.setCmd23SupportOverride(0)
+    utils.checkGuard(@multiBuf_guard, @"multiBuf guard")
+
+PRI multiMatchesSingles() : bMatch | s1, s2
+' Whether multiBuf holds the two sectors as two single reads give them.
+'
+' @returns bMatch - Both single reads succeeded and equal multiBuf's halves
+' @local s1 - The first single read's status
+' @local s2 - The second's
+
+    s1 := sd.readSectorRaw(fxSector, @readBuffer)
+    s2 := sd.readSectorRaw(fxSector + 1, @readBuffer2)
+    bMatch := s1 == sd.SUCCESS AND s2 == sd.SUCCESS AND utils.bytesEqual(@multiBuf, @readBuffer, BUFFER_SIZE) AND utils.bytesEqual(@multiBuf + BUFFER_SIZE, @readBuffer2, BUFFER_SIZE)
+
+PRI heldBusyTest() | status, overBefore, overAfter, provenBefore, provenAfter, state, reason, longest
+' TEST 1 of the group: a write whose busy is held past its mark and under the ceiling returns
+' SUCCESS. The wait is counted past its mark, lasts the hold, runs no recovery and leaves the
+' state CST_READY.
+'
+' @local status - The write's status
+' @local overBefore - getOverSpecCount(WC_WRITE_BUSY) over-mark count before (overAfter after)
+' @local provenBefore - Recoveries proven before (provenAfter after)
+' @local state - cardState()'s state after (reason alongside)
+' @local longest - getLongestWaitMs(WC_WRITE_BUSY)
+
+    utils.startTest(@"A write held busy past the mark and under the ceiling returns SUCCESS: the wait is counted over its mark and lasts the hold, no recovery runs and the state is CST_READY")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    sd.clearWaitRecords()
+    overBefore, _ := sd.getOverSpecCount(sd.WC_WRITE_BUSY)
+    provenBefore, _, _ := sd.getRecoveryCounts()
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_A)
+    sd.setTestBusyHold(HELD_BUSY_MS)
+    status := sd.writeSectorRaw(fxSector, @writeBuffer)
+    sd.clearTestErrors()
+    overAfter, _ := sd.getOverSpecCount(sd.WC_WRITE_BUSY)
+    provenAfter, _, _ := sd.getRecoveryCounts()
+    longest := sd.getLongestWaitMs(sd.WC_WRITE_BUSY)
+    state, reason := sd.cardState()
+    utils.evaluateSubValue(status, @"the write held busy under the ceiling", sd.SUCCESS)
+    utils.evaluateSubValue(overAfter - overBefore, @"waits counted past the write mark (getOverSpecCount())", 1)
+    utils.evaluateSubBool(longest >= HELD_BUSY_MS - 50, @"the longest write wait lasted the hold (getLongestWaitMs())", true)
+    utils.evaluateSubValue(provenAfter - provenBefore, @"recoveries counted (getRecoveryCounts())", 0)
+    utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE, @"cardState() reads CST_READY", true)
+    utils.showSubTestResults()
+
+PRI npcGateTest() | status, duringStatus, framesBefore, inNpcBefore, framesAfter, inNpcAfter, state, reason, gateBefore, gateAfter, nextStatus, bSame
+' TEST 2: a write held past the ceiling returns E_CARD_NEEDS_POWER_CYCLE with the state
+' CST_NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING. A call made while the line is still held is refused
+' by the entry gate and sends no frame. After the release the next call recovers the card through
+' the gate (gateRecoveries +1), succeeds, and the sector reads back as the held write found it.
+'
+' @local status - The held write's status
+' @local duringStatus - A read made while the line is held
+' @local framesBefore - getTestFramesSent() before it (framesAfter after; inNpcBefore and inNpcAfter the frames sent in CST_NEEDS_POWER_CYCLE)
+' @local state - cardState() after the held write (reason alongside)
+' @local gateBefore - getRecoveryDetail() gateRecoveries before the release (gateAfter after the next call)
+' @local nextStatus - The read after the release
+' @local bSame - The sector reads back as it was before the held write
+
+    utils.startTest(@"A write held past the busy ceiling returns E_CARD_NEEDS_POWER_CYCLE; a call during the hold is refused with no frame; after the release the next call recovers the card through the gate and succeeds")
+    utils.setCheckCountPerTest(7)
+    sd.clearTestErrors()
+    sd.clearWaitRecords()
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_A)
+    sd.writeSectorRaw(fxSector, @writeBuffer)                                   ' the block the held write must leave on the card
+    gateBefore, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    status := enterNpc()
+    state, reason := sd.cardState()
+    framesBefore, inNpcBefore := sd.getTestFramesSent()
+    duringStatus := sd.readSectorRaw(fxSector, @readBuffer)
+    framesAfter, inNpcAfter := sd.getTestFramesSent()
+    sd.clearTestErrors()
+    bytefill(@readBuffer, STALE_BYTE, BUFFER_SIZE)
+    nextStatus := sd.readSectorRaw(fxSector, @readBuffer)
+    gateAfter, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    bSame := nextStatus == sd.SUCCESS AND utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STATE_A)
+    utils.evaluateSubValue(status, @"the write held past the ceiling", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubBool(state == sd.CST_NEEDS_POWER_CYCLE AND reason == sd.CSRN_BUSY_CEILING, @"cardState() reads CST_NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING", true)
+    utils.evaluateSubValue(duringStatus, @"a read made during the hold is refused", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubBool(framesAfter == framesBefore AND inNpcAfter == inNpcBefore AND inNpcAfter == 0, @"... with no frame sent (getTestFramesSent(): the count unmoved and none sent in CST_NEEDS_POWER_CYCLE)", true)
+    utils.evaluateSubValue(nextStatus, @"the next call, after the release, succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(gateAfter - gateBefore, @"... the entry gate recovered the card (gateRecoveries)", 1)
+    utils.evaluateSubBool(bSame, @"... and the sector reads back as the held write found it", true)
+    utils.showSubTestResults()
+
+PRI multiStopTest() | status, provenBefore, provenAfter, retriedBefore, retriedAfter, state, reason, lastReason, lastStep, bMatch
+' TEST 3: a multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS,
+' one recovery proven, one retry, the data equal to two single reads, the state CST_READY, and
+' getLastRecovery() names CSRN_STOP_UNCONFIRMED with step RIF_NONE.
+'
+' @local status - The read's status
+' @local provenBefore - Recoveries proven before (provenAfter after)
+' @local retriedBefore - Operations retried before (retriedAfter after)
+' @local state - cardState()'s state after (reason alongside)
+' @local lastReason - getLastRecovery()'s reason (lastStep its step)
+' @local bMatch - multiBuf equals two single reads
+
+    utils.startTest(@"A multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS, one recovery proven and one retry, the data equal to single reads, the state CST_READY, the reason CSRN_STOP_UNCONFIRMED")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    provenBefore, _, retriedBefore := sd.getRecoveryCounts()
+    sd.setTestForceStopUnconfirmed(1)
+    status := multiRead(1)
+    sd.clearTestErrors()
+    provenAfter, _, retriedAfter := sd.getRecoveryCounts()
+    state, reason := sd.cardState()
+    lastReason, lastStep, _, _ := sd.getLastRecovery()
+    bMatch := multiMatchesSingles()
+    utils.evaluateSubValue(status, @"the read", sd.SUCCESS)
+    utils.evaluateSubBool(provenAfter == provenBefore + 1 AND retriedAfter == retriedBefore + 1, @"one recovery was proven and the read retried once (getRecoveryCounts())", true)
+    utils.evaluateSubBool(bMatch, @"the two sectors equal two single reads", true)
+    utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE, @"cardState() reads CST_READY", true)
+    utils.evaluateSubBool(lastReason == sd.CSRN_STOP_UNCONFIRMED AND lastStep == sd.RIF_NONE, @"getLastRecovery() reads CSRN_STOP_UNCONFIRMED, step RIF_NONE", true)
+    utils.showSubTestResults()
+
+PRI singleRetryTest() | status, provenBefore, provenAfter, retriedBefore, retriedAfter, drainBefore, drainAfter, drainResult, drainByte, bRead, bWrote, readStatus, retriedMid, provenMid
+' TEST 4: the same for a single-block read and for a single-block write. The read's command argument
+' expires, so the state is recovered and the read made again. The write's burst is stalled: the
+' block is finished with the drain's wrong CRC (a data response of the form xxx0sss1), the card is
+' confirmed idle, and the write is made once more from the same buffer, so the block reads back.
+'
+' @local status - A call's status
+' @local provenBefore - Recoveries proven before the read (provenMid after it, provenAfter after the write)
+' @local retriedBefore - Operations retried before the read (retriedMid after it, retriedAfter after the write)
+' @local drainBefore - getTestPathCount(TPC_DRAIN) before the write (drainAfter after)
+' @local drainResult - getTestLastDrain()'s result after the write (drainByte its byte)
+' @local bRead - The read returned the sector's content
+' @local bWrote - The write's block reads back
+' @local readStatus - The read-back's status
+
+    utils.startTest(@"A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back")
+    utils.setCheckCountPerTest(8)
+    sd.clearTestErrors()
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_A)
+    sd.writeSectorRaw(fxSector, @writeBuffer)
+    provenBefore, _, retriedBefore := sd.getRecoveryCounts()
+    bytefill(@readBuffer, STALE_BYTE, BUFFER_SIZE)
+    sd.setTestForceRxExpiry(32, 0)
+    status := sd.readSectorRaw(fxSector, @readBuffer)
+    sd.clearTestErrors()
+    provenMid, _, retriedMid := sd.getRecoveryCounts()
+    bRead := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STATE_A)
+    utils.evaluateSubValue(status, @"the single-block read whose command expired", sd.SUCCESS)
+    utils.evaluateSubBool(provenMid == provenBefore + 1 AND retriedMid == retriedBefore + 1, @"... one recovery was proven and the read retried once", true)
+    utils.evaluateSubBool(bRead, @"... and it returned the sector's content", true)
+    drainBefore, _ := sd.getTestPathCount(sd.TPC_DRAIN)
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_B)
+    sd.setTestForceStreamerStall()
+    status := sd.writeSectorRaw(fxSector, @writeBuffer)
+    sd.clearTestErrors()
+    drainAfter, _ := sd.getTestPathCount(sd.TPC_DRAIN)
+    drainResult, drainByte := sd.getTestLastDrain()
+    provenAfter, _, retriedAfter := sd.getRecoveryCounts()
+    bytefill(@readBuffer, STALE_BYTE, BUFFER_SIZE)
+    readStatus := sd.readSectorRaw(fxSector, @readBuffer)
+    bWrote := readStatus == sd.SUCCESS AND utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STATE_B)
+    utils.evaluateSubValue(status, @"the single-block write whose burst stalled, written again", sd.SUCCESS)
+    utils.evaluateSubBool(retriedAfter == retriedMid + 1 AND provenAfter == provenMid, @"... retried once with no recovery (the end was confirmed)", true)
+    utils.evaluateSubBool(drainAfter == drainBefore + 1 AND drainResult == sd.DR_RESPONSE AND (drainByte & $11) == $01, @"... the first attempt was drained once and met a data response of the form xxx0sss1", true)
+    utils.evaluateSubBool((drainByte & $0F) == $0B OR (sd.commandCRCChecking() == FALSE) OR ((sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0), @"... whose status is a CRC refusal ($0B) on a card that checks the data CRC", true)
+    utils.evaluateSubBool(bWrote, @"... and the sector reads back the block", true)
+    utils.showSubTestResults()
+
+PRI reinitFailTest() | rifId, status, forged, state, reason, failedBefore, failedAfter, nextStatus, bSkipped, bGood, expected
+' TEST 5: a recovery that fails at each step of the re-initialisation (RIF_*, except the high-speed
+' restore, which the speed suite's high-speed build covers). The call returns
+' E_CARD_NEEDS_POWER_CYCLE, failed +1, the state carries the step's reason (CSRN_REINIT_FAILED for
+' the init steps, CSRN_PROOF_FAILED for the proof's), and the next call recovers through the
+' gate. On a card whose status check is unreliable the proof's CMD13 step is skipped, so the hook
+' is not reached and the recovery is proven: that is the one case expected otherwise.
+'
+' @local rifId - The RIF_* step failed
+' @local status - The call's status
+' @local forged - getTestErrorCount() after it: the expiry that called for the recovery and the step's forged failure
+' @local state - cardState() after it (reason alongside)
+' @local failedBefore - Recoveries failed before (failedAfter after)
+' @local nextStatus - The call after it
+' @local bSkipped - This step is the proof's CMD13 on a card whose CMD13 is unreliable
+' @local bGood - The step's outcome is as expected
+' @local expected - The reason expected
+
+    utils.startTest(@"A recovery that fails at each re-initialisation step returns E_CARD_NEEDS_POWER_CYCLE with that step's reason and failed +1, and the next call recovers through the gate")
+    utils.setCheckCountPerTest(8)
+    repeat rifId from sd.RIF_CMD0 to sd.RIF_PROOF_COMPARE
+        if rifId == sd.RIF_HS
+            next
+        sd.clearTestErrors()
+        bSkipped := rifId == sd.RIF_PROOF_CMD13 AND (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0
+        expected := (rifId <= sd.RIF_CMD59) ? sd.CSRN_REINIT_FAILED : sd.CSRN_PROOF_FAILED
+        _, failedBefore, _ := sd.getRecoveryCounts()
+        sd.setTestForceReinitFail(rifId)
+        sd.setTestForceRxExpiry(32, 0)
+        status := sd.readSectorRaw(fxSector, @readBuffer)
+        forged := sd.getTestErrorCount()
+        state, reason := sd.cardState()
+        _, failedAfter, _ := sd.getRecoveryCounts()
+        sd.clearTestErrors()
+        nextStatus := sd.readSectorRaw(fxSector, @readBuffer)
+        if bSkipped
+            bGood := status == sd.SUCCESS AND forged == 1 AND state == sd.CST_READY AND nextStatus == sd.SUCCESS
+        else
+            bGood := status == sd.E_CARD_NEEDS_POWER_CYCLE AND forged == 2 AND state == sd.CST_NEEDS_POWER_CYCLE AND reason == expected AND failedAfter == failedBefore + 1 AND nextStatus == sd.SUCCESS
+        utils.evaluateSubBool(bGood, @"the step fails: E_CARD_NEEDS_POWER_CYCLE with its reason, failed +1, and the next call succeeds (the proof's CMD13 step is skipped on a card whose CMD13 is unreliable)", true)
+    utils.showSubTestResults()
+
+PRI retryBoundTest() | status, provenBefore, provenAfter, failedBefore, failedAfter, state, reason, detailBefore, detailAfter, nextStatus
+' TEST 6: one own recovery per call. The end of a multi-block read is forged unconfirmed twice, so
+' the retry after the proven recovery is left unconfirmed again: the call returns
+' E_CARD_NEEDS_POWER_CYCLE, one recovery is proven and none failed, retriesFailed +1 and the state
+' carries CSRN_RETRY_FAILED. The next call recovers through the gate.
+'
+' @local status - The call's status
+' @local provenBefore - Recoveries proven before (provenAfter after)
+' @local failedBefore - Recoveries failed before (failedAfter after)
+' @local state - cardState() after the call (reason alongside)
+' @local detailBefore - getRecoveryDetail() retriesFailed before (detailAfter after)
+' @local nextStatus - The call after it
+
+    utils.startTest(@"A multi-block read whose end is unconfirmed on both attempts returns E_CARD_NEEDS_POWER_CYCLE with one recovery proven, none failed and CSRN_RETRY_FAILED; the next call recovers")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    provenBefore, failedBefore, _ := sd.getRecoveryCounts()
+    _, _, detailBefore, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    sd.setTestForceStopUnconfirmed(2)
+    status := multiRead(2)
+    sd.clearTestErrors()
+    provenAfter, failedAfter, _ := sd.getRecoveryCounts()
+    _, _, detailAfter, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    state, reason := sd.cardState()
+    nextStatus := sd.readSectorRaw(fxSector, @readBuffer)
+    utils.evaluateSubValue(status, @"the read whose retry is unconfirmed again", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubBool(provenAfter == provenBefore + 1 AND failedAfter == failedBefore, @"one recovery was proven and none failed (getRecoveryCounts())", true)
+    utils.evaluateSubBool(state == sd.CST_NEEDS_POWER_CYCLE AND reason == sd.CSRN_RETRY_FAILED, @"cardState() reads CST_NEEDS_POWER_CYCLE for CSRN_RETRY_FAILED", true)
+    utils.evaluateSubValue(detailAfter - detailBefore, @"retries that failed (getRecoveryDetail())", 1)
+    utils.evaluateSubValue(nextStatus, @"the next call recovers through the gate and succeeds", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI gatePlusStopTest() | status, gateBefore, gateAfter, provenBefore, provenAfter
+' TEST 7: two recoveries in one call. A call made in CST_NEEDS_POWER_CYCLE with the line released
+' is recovered by the entry gate, and its own multi-block read's end is forged unconfirmed once, so
+' it is recovered again: SUCCESS, gateRecoveries +1 and recoveries proven +2.
+'
+' @local status - The call's status
+' @local gateBefore - gateRecoveries before the call (gateAfter after)
+' @local provenBefore - Recoveries proven before (provenAfter after)
+
+    utils.startTest(@"A call made in CST_NEEDS_POWER_CYCLE with the line released, whose own read end is forged unconfirmed once, recovers twice and succeeds: gateRecoveries +1 and recoveries proven +2")
+    utils.setCheckCountPerTest(3)
+    enterNpc()
+    sd.clearTestErrors()
+    gateBefore, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    provenBefore, _, _ := sd.getRecoveryCounts()
+    sd.setTestForceStopUnconfirmed(1)
+    status := multiRead(1)
+    sd.clearTestErrors()
+    gateAfter, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    provenAfter, _, _ := sd.getRecoveryCounts()
+    utils.evaluateSubValue(status, @"the call", sd.SUCCESS)
+    utils.evaluateSubValue(gateAfter - gateBefore, @"recoveries the entry gate made (gateRecoveries)", 1)
+    utils.evaluateSubValue(provenAfter - provenBefore, @"recoveries proven (getRecoveryCounts())", 2)
+    utils.showSubTestResults()
+
+PRI handleSurvivesTest() | handle, written, status, provenBefore, provenAfter, entStatus, entSec, entOfs, size, clus, rawStatus, got
+' TEST 8: the mount and its handles survive a recovery. A file written through a handle and closed
+' with its flush forced through a recovery is complete: the close succeeds, a recovery was proven,
+' and the entry's size and the file's bytes are as written, read raw.
+'
+' @local handle - The writer
+' @local written - Bytes writeHandle() took
+' @local status - The close's status
+' @local provenBefore - Recoveries proven before the close (provenAfter after)
+' @local entStatus - The raw entry lookup's status (entSec and entOfs where it is)
+' @local size - The entry's size
+' @local clus - The entry's first cluster
+' @local rawStatus - The raw reads' status
+' @local got - Bytes read raw
+
+    utils.startTest(@"A file written through a handle and closed with its flush forced through a recovery is complete: the close succeeds, a recovery was proven, and the entry's size and the file's bytes are as written (raw)")
+    utils.setCheckCountPerTest(4)
+    sd.clearTestErrors()
+    handle := sd.createFileNew(@recWriteFile)
+    written := sd.writeHandle(handle, @beforeContent, strsize(@beforeContent))
+    provenBefore, _, _ := sd.getRecoveryCounts()
+    sd.setTestForceRxExpiry(32, 0)
+    status := sd.closeFileHandle(handle)
+    sd.clearTestErrors()
+    provenAfter, _, _ := sd.getRecoveryCounts()
+    entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @recWrite83)
+    size := -1
+    clus := -1
+    if entStatus == sd.SUCCESS
+        size, clus, rawStatus := rawEntry(entSec, entOfs)
+    bytefill(@readBuffer2, STALE_BYTE, BUFFER_SIZE)
+    got := 0
+    if clus > 0
+        got, rawStatus := map.readFileBytes(clus, 0, @readBuffer2, strsize(@beforeContent))
+    utils.evaluateSubBool(written == strsize(@beforeContent) AND status == sd.SUCCESS, @"the write took its bytes and the close succeeded", true)
+    utils.evaluateSubValue(provenAfter - provenBefore, @"recoveries proven during the close", 1)
+    utils.evaluateSubValue(size, @"the entry's size (raw)", strsize(@beforeContent))
+    utils.evaluateSubBool(got == strsize(@beforeContent) AND utils.bytesEqual(@readBuffer2, @beforeContent, strsize(@beforeContent)), @"the file's bytes are as written (raw)", true)
+    utils.showSubTestResults()
+    sd.deleteFile(@recWriteFile)
+
+PRI speedCrcRestoredTest() | hzBefore, hzAfter, crcBefore, crcAfter, status, provenBefore, provenAfter
+' TEST 9: the SPI frequency and the CRC mode are the same before and after a recovery.
+'
+' @local hzBefore - getSPIFrequency() before (hzAfter after)
+' @local crcBefore - commandCRCChecking() before (crcAfter after)
+' @local status - The read that was recovered
+' @local provenBefore - Recoveries proven before (provenAfter after)
+
+    utils.startTest(@"The SPI frequency and the command CRC mode are the same before and after a recovery")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    hzBefore := sd.getSPIFrequency()
+    crcBefore := sd.commandCRCChecking()
+    provenBefore, _, _ := sd.getRecoveryCounts()
+    sd.setTestForceRxExpiry(32, 0)
+    status := sd.readSectorRaw(fxSector, @readBuffer)
+    sd.clearTestErrors()
+    provenAfter, _, _ := sd.getRecoveryCounts()
+    hzAfter := sd.getSPIFrequency()
+    crcAfter := sd.commandCRCChecking()
+    utils.evaluateSubBool(status == sd.SUCCESS AND provenAfter == provenBefore + 1, @"a recovery was made and the call succeeded", true)
+    utils.evaluateSubValue(hzAfter, @"getSPIFrequency() after the recovery", hzBefore)
+    utils.evaluateSubBool((crcAfter <> 0) == (crcBefore <> 0), @"commandCRCChecking() after the recovery is as it was", true)
+    utils.showSubTestResults()
+
+PRI idleFlushNpcTest() | handle, status, closeStatus, framesBefore, inNpcBefore, framesAfter, inNpcAfter, state, reason
+' TEST 10: the idle flush in CST_NEEDS_POWER_CYCLE sends nothing: with a handle's buffer dirty and
+' the card in CST_NEEDS_POWER_CYCLE, the flush's deadline passes with getTestFramesSent()
+' unchanged and lastFlushError() E_CARD_NEEDS_POWER_CYCLE. The close after it recovers the card
+' through the gate and succeeds.
+'
+' @local handle - The writer
+' @local status - The write into the card state's way
+' @local closeStatus - The close's status
+' @local framesBefore - getTestFramesSent() before the deadline (framesAfter after; inNpcBefore and inNpcAfter the frames sent in CST_NEEDS_POWER_CYCLE)
+' @local state - cardState() after the close (reason alongside)
+
+    utils.startTest(@"The idle flush in CST_NEEDS_POWER_CYCLE sends nothing and records E_CARD_NEEDS_POWER_CYCLE; the close after it recovers the card and succeeds")
+    utils.setCheckCountPerTest(4)
+    sd.clearTestErrors()
+    handle := sd.createFileNew(@recWriteFile)
+    sd.writeHandle(handle, @beforeContent, strsize(@beforeContent))
+    status := enterNpc()
+    sd.clearTestErrors()
+    framesBefore, inNpcBefore := sd.getTestFramesSent()
+    waitms(sd.IDLE_FLUSH_MS + 400)                                              ' the flush's deadline, and the worker's turn at it
+    framesAfter, inNpcAfter := sd.getTestFramesSent()
+    closeStatus := sd.closeFileHandle(handle)
+    state, reason := sd.cardState()
+    utils.evaluateSubBool(status == sd.E_CARD_NEEDS_POWER_CYCLE AND framesAfter == framesBefore AND inNpcAfter == inNpcBefore, @"the card is in CST_NEEDS_POWER_CYCLE and the flush's deadline passed with no frame sent (getTestFramesSent())", true)
+    utils.evaluateSubValue(sd.lastFlushError(), @"lastFlushError() after the deadline", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubValue(closeStatus, @"the close after it", sd.SUCCESS)
+    utils.evaluateSubBool(state == sd.CST_READY, @"cardState() after the close reads CST_READY", true)
+    utils.showSubTestResults()
+    sd.deleteFile(@recWriteFile)
+
+PRI budgetTest() | status, ctlStatus, nextStatus, state, reason, hitsBefore, hitsAfter, hitsCtl, endBefore, endAfter, recBefore, recAfter, gateBefore, gateAfter, retriedBefore, retriedAfter
+' TEST 11: a command's recovery budget. A single-block write whose burst stalls is ended by the
+' driver, and the busy of that end is held for longer than a shortened budget
+' (setTestEpisodeBudget()) and far under the busy ceiling: the wait is clipped to what the budget
+' has left, so the call returns E_CARD_NEEDS_POWER_CYCLE with CSRN_EPISODE_DEADLINE, deadlineHits
+' +1, the end run and no recovery started. The next call, with the budget restored, recovers
+' through the gate and succeeds. The same stalled write and the same hold with the shipping budget
+' is ended and written again: SUCCESS, deadlineHits +0, so the hold alone does not end the call.
+'
+' @local status - The budgeted write's status
+' @local ctlStatus - The control write's status (nextStatus the read after the budgeted write)
+' @local state - cardState() after the budgeted write (reason alongside)
+' @local hitsBefore - getRecoveryDetail() deadlineHits before the budgeted write (hitsAfter after it, hitsCtl after the control)
+' @local endBefore - getTestPathCount(TPC_END_CARD) before it (endAfter after)
+' @local recBefore - getTestPathCount(TPC_RECOVER_CARD) before it (recAfter after)
+' @local gateBefore - gateRecoveries after it (gateAfter after the next call)
+' @local retriedBefore - Operations retried before the control (retriedAfter after)
+
+    utils.startTest(@"A busy held past a shortened recovery budget ends the call with E_CARD_NEEDS_POWER_CYCLE for CSRN_EPISODE_DEADLINE, deadlineHits +1 and no recovery started; the next call recovers; the same hold under the shipping budget is written again")
+    utils.setCheckCountPerTest(6)
+    sd.clearTestErrors()
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_A)
+    sd.writeSectorRaw(fxSector, @writeBuffer)
+    _, _, _, hitsBefore, _, _, _, _, _ := sd.getRecoveryDetail()
+    endBefore, _ := sd.getTestPathCount(sd.TPC_END_CARD)
+    recBefore, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_B)
+    sd.setTestEpisodeBudget(BUDGET_MS)
+    sd.setTestForceStreamerStall()
+    sd.setTestBusyHold(BUDGET_HOLD_MS)
+    status := sd.writeSectorRaw(fxSector, @writeBuffer)
+    state, reason := sd.cardState()
+    _, _, _, hitsAfter, _, _, _, _, _ := sd.getRecoveryDetail()
+    endAfter, _ := sd.getTestPathCount(sd.TPC_END_CARD)
+    recAfter, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
+    gateBefore, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    sd.clearTestErrors()                                                        ' the budget is the shipping one again
+    nextStatus := sd.readSectorRaw(fxSector, @readBuffer)
+    gateAfter, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    _, _, retriedBefore := sd.getRecoveryCounts()
+    sd.setTestForceStreamerStall()
+    sd.setTestBusyHold(BUDGET_HOLD_MS)
+    ctlStatus := sd.writeSectorRaw(fxSector, @writeBuffer)
+    sd.clearTestErrors()
+    _, _, retriedAfter := sd.getRecoveryCounts()
+    _, _, _, hitsCtl, _, _, _, _, _ := sd.getRecoveryDetail()
+    utils.evaluateSubValue(status, @"the write whose end's busy outlasts the budget", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubBool(state == sd.CST_NEEDS_POWER_CYCLE AND reason == sd.CSRN_EPISODE_DEADLINE, @"cardState() reads CST_NEEDS_POWER_CYCLE for CSRN_EPISODE_DEADLINE", true)
+    utils.evaluateSubValue(hitsAfter - hitsBefore, @"commands whose budget ran out (getRecoveryDetail() deadlineHits)", 1)
+    utils.evaluateSubBool(endAfter == endBefore + 1 AND recAfter == recBefore, @"the end ran once and no recovery was started (getTestPathCount(): TPC_END_CARD +1, TPC_RECOVER_CARD +0)", true)
+    utils.evaluateSubBool(nextStatus == sd.SUCCESS AND gateAfter == gateBefore + 1, @"the next call, with the budget restored, recovers through the gate and succeeds", true)
+    utils.evaluateSubBool(ctlStatus == sd.SUCCESS AND hitsCtl == hitsAfter AND retriedAfter == retriedBefore + 1, @"the same stalled write and hold under the shipping budget succeeds, written again, no deadline", true)
+    utils.showSubTestResults()
+
+PRI unmountNpcTest() | status, framesBefore, inNpcBefore, framesAfter, inNpcAfter, mountStatus, initsBefore, initsAfter
+' TEST 12: unmount() in CST_NEEDS_POWER_CYCLE with the line still held returns
+' E_CARD_NEEDS_POWER_CYCLE and sends no frame. After the release, mount() succeeds, which is the
+' full init of a card that needed a power cycle (npcInits +1).
+'
+' @local status - The unmount's status
+' @local framesBefore - getTestFramesSent() before it (framesAfter after; inNpcBefore and inNpcAfter the frames sent in CST_NEEDS_POWER_CYCLE)
+' @local mountStatus - The mount's status after the release
+' @local initsBefore - getRecoveryDetail() npcInits before the mount (initsAfter after)
+
+    utils.startTest(@"unmount() in CST_NEEDS_POWER_CYCLE with the line held returns E_CARD_NEEDS_POWER_CYCLE and sends no frame; after the release mount() succeeds with a full init (npcInits +1)")
+    utils.setCheckCountPerTest(4)
+    sd.clearTestErrors()
+    enterNpc()
+    framesBefore, inNpcBefore := sd.getTestFramesSent()
+    status := sd.unmount()
+    framesAfter, inNpcAfter := sd.getTestFramesSent()
+    sd.clearTestErrors()
+    _, _, _, _, _, _, _, _, initsBefore := sd.getRecoveryDetail()
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    _, _, _, _, _, _, _, _, initsAfter := sd.getRecoveryDetail()
+    utils.evaluateSubValue(status, @"unmount() with the line held", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubBool(framesAfter == framesBefore AND inNpcAfter == inNpcBefore, @"... sent no frame (getTestFramesSent())", true)
+    utils.evaluateSubValue(mountStatus, @"mount() after the release", sd.SUCCESS)
+    utils.evaluateSubValue(initsAfter - initsBefore, @"... was the full init of a card that needed a power cycle (npcInits)", 1)
+    utils.showSubTestResults()
+
+PRI catchAllTest() | r2, r2Control, status, mountStatus, provenBefore, provenAfter, retriedBefore, retriedAfter, catchBefore, catchAfter, lastReason, provenMid, retriedMid
+' TEST 13: the dispatcher's catch-all. With setTestLeaveUnconfirmed(CMD_TEST_CMD13), a status check
+' ends the command with the state unconfirmed: it is recovered and the command made again once, so
+' it returns the card's own reply (TPC_CATCH_ALL +1, proven +1, retried +1, reason
+' CSRN_PHASE_UNKNOWN). With setTestLeaveUnconfirmed(CMD_UNMOUNT), unmount() is recovered and not
+' repeated: SUCCESS, proven +1, retried +0. The volume is mounted again after it.
+'
+' @local r2 - testCMD13()'s answer with the state left unconfirmed
+' @local r2Control - Its answer unforged
+' @local status - unmount()'s status
+' @local mountStatus - The mount's status after it
+' @local provenBefore - Recoveries proven before the status check (provenMid after it, provenAfter after the unmount)
+' @local retriedBefore - Operations retried before it (retriedMid after it, retriedAfter after the unmount)
+' @local catchBefore - getTestPathCount(TPC_CATCH_ALL) before it (catchAfter after)
+' @local lastReason - getLastRecovery()'s reason after the status check
+
+    utils.startTest(@"The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated")
+    utils.setCheckCountPerTest(7)
+    sd.clearTestErrors()
+    r2Control := sd.testCMD13()
+    provenBefore, _, retriedBefore := sd.getRecoveryCounts()
+    catchBefore, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
+    sd.setTestLeaveUnconfirmed(sd.CMD_TEST_CMD13)
+    r2 := sd.testCMD13()
+    sd.clearTestErrors()
+    provenMid, _, retriedMid := sd.getRecoveryCounts()
+    catchAfter, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
+    lastReason, _, _, _ := sd.getLastRecovery()
+    sd.setTestLeaveUnconfirmed(sd.CMD_UNMOUNT)
+    status := sd.unmount()
+    sd.clearTestErrors()
+    provenAfter, _, retriedAfter := sd.getRecoveryCounts()
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(r2, @"a status check left unconfirmed returns the card's own reply, equal to an unforged one", r2Control)
+    utils.evaluateSubBool(provenMid == provenBefore + 1 AND retriedMid == retriedBefore + 1, @"... one recovery was proven and the command retried once", true)
+    utils.evaluateSubValue(catchAfter - catchBefore, @"... the catch-all recovered it (TPC_CATCH_ALL)", 1)
+    utils.evaluateSubValue(lastReason, @"... for CSRN_PHASE_UNKNOWN (getLastRecovery())", sd.CSRN_PHASE_UNKNOWN)
+    utils.evaluateSubValue(status, @"unmount() left unconfirmed returns", sd.SUCCESS)
+    utils.evaluateSubBool(provenAfter == provenMid + 1 AND retriedAfter == retriedMid, @"... one recovery was proven and nothing retried", true)
+    utils.evaluateSubValue(mountStatus, @"mount() after it", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI retriesBoundTest() | status, provenBefore, provenAfter, retriedBefore, retriedAfter, drainBefore, drainAfter, state, reason
+' TEST 14: a retry is made once. A single-block write whose burst stalls on both attempts (each
+' drained with the wrong CRC and confirmed idle) returns the second attempt's failure with the
+' state CST_READY, one retry and no recovery: two attempts, never a third (TPC_DRAIN +2).
+'
+' @local status - The write's status
+' @local provenBefore - Recoveries proven before (provenAfter after)
+' @local retriedBefore - Operations retried before (retriedAfter after)
+' @local drainBefore - getTestPathCount(TPC_DRAIN) before (drainAfter after)
+' @local state - cardState() after (reason alongside)
+
+    utils.startTest(@"A single-block write whose burst stalls on both attempts returns the retry's failure with the state CST_READY, one retry and no recovery: two attempts and never a third")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    provenBefore, _, retriedBefore := sd.getRecoveryCounts()
+    drainBefore, _ := sd.getTestPathCount(sd.TPC_DRAIN)
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_C)
+    sd.setTestForceStreamerStallCount(2)
+    status := sd.writeSectorRaw(fxSector, @writeBuffer)
+    sd.clearTestErrors()
+    provenAfter, _, retriedAfter := sd.getRecoveryCounts()
+    drainAfter, _ := sd.getTestPathCount(sd.TPC_DRAIN)
+    state, reason := sd.cardState()
+    utils.evaluateSubValue(status, @"the write whose burst stalled twice returns the retry's failure", sd.E_TIMEOUT)
+    utils.evaluateSubValue(retriedAfter - retriedBefore, @"retries made", 1)
+    utils.evaluateSubValue(provenAfter - provenBefore, @"recoveries proven", 0)
+    utils.evaluateSubValue(drainAfter - drainBefore, @"drains run: two attempts and never a third (getTestPathCount(TPC_DRAIN))", 2)
+    utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE, @"cardState() reads CST_READY", true)
+    utils.showSubTestResults()
 
 con { license }
 

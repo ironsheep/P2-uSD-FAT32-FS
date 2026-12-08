@@ -546,14 +546,25 @@ def main():
             continue
         const_uses += 1
         name = match.group(1)
+        # The command byte goes out either bare or through frameStart(op), the frame sender that
+        # counts the frame and sends $40 | op (held to that just below).
         if not (line.endswith("sp_transfer_8(%s_CRC)" % name) and idx >= 2
                 and code_lines[idx - 1].endswith("sp_transfer_32(0)")
-                and code_lines[idx - 2].endswith("sp_transfer_8($40 | %s)" % name)):
+                and (code_lines[idx - 2].endswith("sp_transfer_8($40 | %s)" % name)
+                     or code_lines[idx - 2].endswith("frameStart(%s)" % name))):
             off_shape.append(line)
     check("each constant CRC byte is sent only as the last transfer of its own "
-          "command's frame: $40 | op, sp_transfer_32(0), then the constant",
+          "command's frame: $40 | op (bare or through frameStart(op)), sp_transfer_32(0), "
+          "then the constant",
           const_uses >= 4 and not off_shape,
           "%d uses; off the frame shape: %s" % (const_uses, off_shape))
+    frame_start = re.search(r"^PRI frameStart\(op\)[^\n]*\n(.*?)(?=^(?:PRI|PUB|DAT|CON|VAR|OBJ)\b)",
+                            strip_comments(source), re.M | re.S)
+    check("frameStart(op) sends the command byte $40 | op as its last transfer",
+          frame_start is not None
+          and [l.strip() for l in frame_start.group(1).splitlines() if "sp_transfer" in l]
+          == ["echoed := sp_transfer_8($40 | op)"],
+          "frameStart body not found" if frame_start is None else "its transfers differ")
     check("cmd() supplies the CRC of the frame it is building",
           "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))" in source)
     check("there is exactly ONE general frame builder",

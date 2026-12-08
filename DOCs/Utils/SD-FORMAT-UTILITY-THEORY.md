@@ -299,15 +299,16 @@ with the path's name, `sectors written: <n>`, and `failing sector: <lba>` (or `n
 the card accepted the block but the driver did not count it, the failing-sector line adds
 `(accepted by the card, not counted)`, and on the path where the block's data burst expired and the card stored it, also
 `; the sector holds unknown data`.
-When the status is `E_CARD_WEDGED`, `E_NOT_MOUNTED` or `E_ASYNC_BUSY`, or the record does not match the sectors the
+When the status is `E_CARD_NEEDS_POWER_CYCLE`, `E_NOT_MOUNTED` or `E_ASYNC_BUSY`, or the record does not match the sectors the
 call took, the driver's record may be an earlier call's, so those three lines are replaced by
 `no multi-block write record for this call: it may have been refused first, or the driver or card stopped`.
-A status of `E_CARD_WEDGED` or `E_NOT_MOUNTED` does not by itself prove a refusal: a write that ran can end that way
-when the card stopped answering or the driver stopped mid-call. `E_CARD_WEDGED` adds the driver's remedy: format
-again, because a card that has finished its write answers then, and if that format finds no card or a wedged one,
-power cycle the card (not reseat it). A new driver session forgets the wedge, so a card still busy at the next format
+A status of `E_CARD_NEEDS_POWER_CYCLE` (the former `E_CARD_WEDGED`, the same value, -11) or `E_NOT_MOUNTED` does not by
+itself prove a refusal: a write that ran can end that way when the card stopped answering or the driver stopped
+mid-call. `E_CARD_NEEDS_POWER_CYCLE` adds the driver's remedy: the card could not be returned to a known state, so
+remove its power (reseating alone does not help), then format again. A card still busy at the next format
 can read as no card (`E_NO_CARD`) or as an answer the start cannot use (`E_BAD_RESPONSE`); the lines for those two
-statuses at a format's own card start say that a power cycle may be needed.
+statuses at a format's own card start say that a power cycle may be needed. A stop that could not leave the card idle
+returns the same code, and the utility prints that the card was not left idle and fails the format.
 
 A bench build's refusal adds a `FORMAT-REFUSED reason=<word>` line ([The bench build](#the-bench-build)). After a
 failure the utility says what the card is left holding:

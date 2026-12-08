@@ -69,13 +69,15 @@ boolean, so compare against 0 rather than testing truthiness. `readHandle()` ret
 byte count: `<= 0` ends the loop at both end of file and failure, and
 `handleError(handle)` says which it was. See `DOCs/ERROR-HANDLING-GUIDE.md`.
 
-Every wait the driver makes on the card is bounded. A call that meets a fault (a write that
-stayed busy past its timeout, a command the card did not answer, a transfer that did not finish
-in time, a data response the specification does not define) returns its own error, and the next
-call talks to the card as it would have. `getLastReplyFault()` records the unusual replies the
-driver saw. After a write that left the card busy past its timeout, a card that then stops
-answering returns `E_CARD_WEDGED`: `unmount()` then `mount()` initialises it again, and if it
-persists power-cycle the card (not reseat it), then check the volume.
+Every wait the driver makes on the card is bounded. A call that meets a fault that leaves the
+card not idle (a command the card did not answer, a transfer that did not finish in time, a data
+response the specification does not define) ends what the card may be doing, re-initialises and
+proves the card, and runs once more, all inside the call; `getRecoveryCounts()` says it happened.
+`getLastReplyFault()` records the unusual replies the driver saw. A write whose busy outlasts
+the busy ceiling (2000 ms by default, `setBusyCeiling()`), or a card the driver cannot recover,
+returns `E_CARD_NEEDS_POWER_CYCLE` (`cardState()` reads why): `unmount()`, remove power from the
+card (reseating alone does not help), `mount()`, then check the volume. `stop()` hands the card
+back idle and returns the outcome (`lastHandBackStatus()` reads it afterwards).
 
 ### Conditional Compilation
 

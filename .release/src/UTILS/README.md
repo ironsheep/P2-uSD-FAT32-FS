@@ -94,8 +94,8 @@ comparing all 512 bytes; before each read it fills its compare buffer with the c
 expected bytes, so a read that reports success without delivering the sector fails. It reads: the MBR, the VBR and its backup, FSInfo and
 its backup, the two third boot sectors, the first and last sector of each FAT, and the root
 directory's first sector. A failed read or a difference makes the format fail and names the
-sector. Failure lines carry the driver's status and name; `E_CARD_WEDGED` adds the remedy: format
-again, and power cycle the card if that format finds no card or a wedged one. **FORMAT SUCCESSFUL requires the format, its verification and the driver's
+sector. Failure lines carry the driver's status and name; `E_CARD_NEEDS_POWER_CYCLE` adds the remedy: remove
+power from the card (reseating alone does not help), then format again. **FORMAT SUCCESSFUL requires the format, its verification and the driver's
 `stop()` to succeed.**
 
 **Allocation-unit alignment:** the partition start and the data area both start on one boundary
@@ -214,7 +214,7 @@ Where a register or a read is missing, a line takes another form: the size reads
 **Read-only, with three caveats.** Every call the program makes reads: registers, SD Status and two sectors. Inside `initCardOnly()` the driver does more, and a card in a bad state is touched by it.
 1. The command-CRC probe sends CMD59 and one deliberately wrong command.
 2. Init sends CMD12 first, then its CMD0s.
-3. `stop()` sends CMD0 to a card that answered init, which ends any programming the card was still doing, so a card left mid-write can have the write abandoned.
+3. `stop()` sends CMD0 to a card that answered init, which ends any programming the card was still doing, so a card left mid-write can have the write abandoned; `stop()` then returns `E_CARD_NEEDS_POWER_CYCLE`.
 
 **Use Cases:**
 - Generate card catalog entries

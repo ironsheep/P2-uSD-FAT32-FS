@@ -935,7 +935,7 @@ PUB readerTask() | handle, buf[128], bytes_read
 
 ### Rules for Multi-Cog Access
 
-1. **Any cog may start the driver, and several may at once.** `start()`, the first `mount()` and `initCardOnly()` all go through one guarded launch section that one cog enters at a time: the first starts the worker, and every other finds it running. A `start()` never reports a stopping worker as started: made while a `stop()` is under way (posted, running its final unmount and card hand-back, or closing), it waits up to 100 ms for the session to end and then starts a new worker, or returns `E_DRIVER_BUSY` and starts nothing. A `stop()` with an unmount and a hand-back to run usually outlasts that bound, so expect `E_DRIVER_BUSY` and call `start()` again once `stop()` has returned. It is still simplest to `mount()` before starting other cogs that use the driver. Once the worker runs, a `mount()` from another cog is safe: the worker checks on the worker whether the volume is already mounted, and a second mount returns `SUCCESS` and changes nothing.
+1. **Any cog may start the driver, and several may at once.** `start()`, the first `mount()` and `initCardOnly()` all go through one guarded launch section that one cog enters at a time: the first starts the worker, and every other finds it running. A `start()` never reports a stopping worker as started: made while a `stop()` is under way (posted, running its final unmount and the hand-back that leaves the card idle, or closing), it waits up to 100 ms for the session to end and then starts a new worker, or returns `E_DRIVER_BUSY` and starts nothing. A `stop()` with an unmount and a hand-back to run usually outlasts that bound, so expect `E_DRIVER_BUSY` and call `start()` again once `stop()` has returned. It is still simplest to `mount()` before starting other cogs that use the driver. Once the worker runs, a `mount()` from another cog is safe: the worker checks on the worker whether the volume is already mounted, and a second mount returns `SUCCESS` and changes nothing.
 2. **One writer per file.** Only one write handle per file is allowed across all cogs. Different files can be open for writing simultaneously.
 3. **Close handles when done.** Handles are a shared resource (default 6 total).
 4. **`stop()` and `unmount()` end the session for every cog.** `stop()` is queued like any call: the calls other cogs made before it are served first, and it never stops the worker inside a command. Every cog queued behind it is answered `E_NOT_MOUNTED`. It never waits for another cog's async result to be collected: that result was answered before `stop()`'s turn and stays collectable, so the other cog's `getResult()` still returns it. `stop()` cancels its own cog's async operation first. A second `stop()` made meanwhile returns `SUCCESS`. After `stop()`, every call from any cog that needs the worker returns `E_NOT_MOUNTED` until `mount()`, `initCardOnly()` or `start()` starts the driver again (and `stop()` itself returns `SUCCESS`); a `start()` made while a `stop()` is under way waits up to 100 ms for the session to end and then starts a new worker (`E_DRIVER_BUSY` if the wait runs out, which a `stop()` with an unmount and a hand-back to run usually causes; retry once `stop()` has returned). `unmount()` releases every cog's open handles. Finish the other cogs' use of the driver first.
@@ -1212,12 +1212,12 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
 | -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
-| -6 | `E_CARD_BUSY` | Card busy |
-| -8 | `E_NO_CARD` | No card, or a card that does not respond: if a card is inserted, power-cycle it. The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way, and so does a card wedged before this session or in a way it did not witness; the Edge socket has no card-detect line to tell them apart) |
-| -11 | `E_CARD_WEDGED` | The card stopped answering after a write left it busy. It comes from the session's history: a card that went busy mid-write and has not answered since makes `mount()` and `initCardOnly()` return it instead of `E_NO_CARD`, and a read or write whose card gives no answer return it instead of `E_TIMEOUT`. `unmount()` then `mount()` or `initCardOnly()` initialises the card again; if it persists, power-cycle the card (not reseat it), then check the volume |
+| -6 | `E_CARD_BUSY` | **Reserved** — never returned; a busy that outlasts its ceiling is `E_CARD_NEEDS_POWER_CYCLE` |
+| -8 | `E_NO_CARD` | No card, or a card that does not respond: if a card is inserted, power-cycle it. The card did not answer CMD0 and the driver's card state is not `CST_NEEDS_POWER_CYCLE` (an empty socket reads this way, and so does a card left busy before this session or in a way it did not witness; the Edge socket has no card-detect line to tell them apart) |
+| -11 | `E_CARD_NEEDS_POWER_CYCLE` | The driver could not return the card to a known state (a busy outlasted its ceiling, or a recovery failed). It comes from the driver's card state (`cardState()`): `mount()` and `initCardOnly()` return it instead of `E_NO_CARD`, and a read or write whose card gives no answer returns it instead of `E_TIMEOUT`. `stop()` returns it when the card was not left idle. Call `unmount()` (it sends the card nothing in this state), remove power from the card (reseating alone does not help), then `mount()` again, and check the volume. `E_CARD_WEDGED` is its former name, the same value |
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
 | -49 | `E_DIR_FULL` | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
-| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
+| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_NEEDS_POWER_CYCLE`, `E_BAD_RESPONSE`, `E_TIMEOUT`, `E_IO_ERROR`). |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (for example a root directory cluster the volume does not have) |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo sector signatures invalid (free-space hint cannot be updated) |
@@ -1254,6 +1254,8 @@ PUB safeFileOperation() | handle
         debug("Card not inserted or not responding")
       sd.E_NOT_FAT32:
         debug("Card not formatted as FAT32")
+      sd.E_CARD_NEEDS_POWER_CYCLE:
+        debug("Remove power from the card, then mount again")
       other:
         debug("Mount failed, error: ", sdec(sd.error()))
     return

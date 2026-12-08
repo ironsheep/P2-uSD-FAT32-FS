@@ -1460,9 +1460,9 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' sectors absorb the padding, so up to a few boundaries' worth of sectors in front of the data
 '' area are reserved and unused.
 ''
-'' On failure the lines printed carry the driver's status code and its name; E_CARD_WEDGED adds
-'' the driver's remedy (format again, and power cycle the card if that format finds no card or a
-'' wedged card), and each failed write adds the driver's write diagnostic.
+'' On failure the lines printed carry the driver's status code and its name; E_CARD_NEEDS_POWER_CYCLE adds
+'' the driver's remedy (power cycle the card: remove its power, not just reseat it, then format
+'' again), and each failed write adds the driver's write diagnostic.
 ''
 '' @param cs - Chip Select pin number
 '' @param mosi - Master Out Slave In pin number
@@ -1855,6 +1855,8 @@ PRI runInCog() | bFormatOk, stopStatus
     stopStatus := sd.stop()
     if stopStatus <> sd.SUCCESS
         sayFmt1(@"ERROR: stopping the driver returned status %d", stopStatus)
+        if stopStatus == sd.E_CARD_NEEDS_POWER_CYCLE
+            say(@"  The card was not left idle: remove its power (reseating alone does not help) before using it again.")
         statusLine(stopStatus, false)
         bFormatOk := false
     if not cogGuardIntact()
@@ -3010,11 +3012,10 @@ PRI statusLine(status, bInit)
 
     sayFmt2(@"  status %d: %s", status, statusName(status))
     case status
-        sd.E_CARD_WEDGED:
-            say(@"  The card is wedged: a write ended with the card still busy past its timeout.")
-            say(@"  Format again: a card that has finished its write answers then. If the next format")
-            say(@"  finds no card or a wedged card, POWER CYCLE the card (remove its power; reseating")
-            say(@"  alone does not help), then format again.")
+        sd.E_CARD_NEEDS_POWER_CYCLE:
+            say(@"  The card could not be returned to a known state: a write ended with the card still")
+            say(@"  busy past its ceiling, or it did not answer after a recovery. POWER CYCLE the card")
+            say(@"  (remove its power; reseating alone does not help), then format again.")
         sd.E_NO_CARD:
             if bInit
                 say(@"  No card answered: seat a card in the socket and check the pin numbers. A card left")
@@ -3057,8 +3058,8 @@ PRI statusName(status) : pName
             pName := @"E_BAD_PIN_CONFIG"
         sd.E_NOT_SUPPORTED:
             pName := @"E_NOT_SUPPORTED"
-        sd.E_CARD_WEDGED:
-            pName := @"E_CARD_WEDGED"
+        sd.E_CARD_NEEDS_POWER_CYCLE:
+            pName := @"E_CARD_NEEDS_POWER_CYCLE"
         sd.E_NOT_MOUNTED:
             pName := @"E_NOT_MOUNTED"
         sd.E_STACK_OVERFLOW:
@@ -3082,9 +3083,9 @@ PRI showMultiWriteDiag(status) | path, sector
 ' Display the driver's record of the last multi-block (CMD25) write after it failed: where it
 ' stopped, in words, the sectors written, and the sector the driver names as the failing block.
 ' The driver clears that record only once a call reaches its multi-block write, so a call the
-' driver refused first (E_CARD_WEDGED, E_NOT_MOUNTED, E_ASYNC_BUSY) leaves the previous call's
+' driver refused first (E_CARD_NEEDS_POWER_CYCLE, E_NOT_MOUNTED, E_ASYNC_BUSY) leaves the previous call's
 ' record in place. Those statuses do not prove a refusal, though: a write that ran can end
-' E_CARD_WEDGED when the card stopped answering, and E_NOT_MOUNTED when the worker stopped
+' E_CARD_NEEDS_POWER_CYCLE when the card stopped answering, and E_NOT_MOUNTED when the worker stopped
 ' mid-call. So on any of them, or when the record's sector count differs from
 ' lastRawSectorCount() (the driver documents them as the same figure after a transfer), a line
 ' says no record is shown for this call, instead of printing one that may be an earlier call's.
@@ -3094,7 +3095,7 @@ PRI showMultiWriteDiag(status) | path, sector
 ' @local path - The driver's CMD25 failure path code
 ' @local sector - The failing sector the driver recorded, or -1 when it recorded none
 
-    if status == sd.E_CARD_WEDGED or status == sd.E_NOT_MOUNTED or status == sd.E_ASYNC_BUSY or sd.getLastCMD25SectorsWritten() <> sd.lastRawSectorCount()
+    if status == sd.E_CARD_NEEDS_POWER_CYCLE or status == sd.E_NOT_MOUNTED or status == sd.E_ASYNC_BUSY or sd.getLastCMD25SectorsWritten() <> sd.lastRawSectorCount()
         say(@"  no multi-block write record for this call: it may have been refused first, or the driver or card stopped")
         return
     path := sd.getLastCMD25FailPath()

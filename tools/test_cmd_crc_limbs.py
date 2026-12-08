@@ -92,8 +92,13 @@ MUTATIONS = [
 
     ("a frame sends the other command's constant",
      "each constant CRC byte is sent only as the last transfer of its own "
-     "command's frame: $40 | op, sp_transfer_32(0), then the constant",
+     "command's frame: $40 | op (bare or through frameStart(op)), sp_transfer_32(0), "
+     "then the constant",
      lambda s: s.replace("sp_transfer_8(CMD13_CRC)", "sp_transfer_8(CMD12_CRC)", 1)),
+
+    ("the frame sender sends another command byte",
+     "frameStart(op) sends the command byte $40 | op as its last transfer",
+     lambda s: s.replace("echoed := sp_transfer_8($40 | op)", "echoed := sp_transfer_8($40 | op | 1)", 1)),
 ]
 
 

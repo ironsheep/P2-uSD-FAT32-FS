@@ -63,6 +63,11 @@ SELF_TESTS=(
     "python3 -I seed_fault.py --check"
     "python3 -I seed_fault.py --selftest"
     "bash seed_campaign.sh --selftest"
+    "bash check_bus_cs_raises.sh --self-test"
+    "bash check_bus_recover_sites.sh --self-test"
+    "python3 -I check_bus_cmd_judged.py --selftest"
+    "python3 -I check_bus_exit_state.py --selftest"
+    "python3 -I check_debug_results_stored.py --selftest"
 )
 
 if [ "${1:-}" = "--list" ]; then

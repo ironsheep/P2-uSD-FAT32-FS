@@ -29,6 +29,10 @@ labelled "every build"):
           when the source fixes them. A declared suite with no declareScores() is a mismatch; two that differ
           are UNPARSED. An evaluate*() or recordPass/recordFail on the path before any test is open is scored
           by the runtime against no test (a surplus record, which fails the run): a MISMATCH when certain.
+  probe   a suite that declares the driver object (micro_sd_fat32_fs) calls utils.declareCardProbe() exactly once
+          on the path the body walks, before its second test opens: missing, twice or late is a MISMATCH, and a
+          call that is not made on every path is UNPARSED. The call opens no test, sets no count and scores
+          nothing, so the tests, fixed, listed and scores rules ignore it. A suite with no driver is exempt.
 
 THE PATH IT FOLLOWS is the run of a card that runs everything and finds nothing wrong, which is the run the
 counts are written for:
@@ -671,6 +675,7 @@ class Walker:
         self.decl_suite = []
         self.decl_scores = []
         self.decl_listed = []
+        self.decl_probe = []    # (line, tests open at the call, certain, multiplicity) of each declareCardProbe()
         self.stack = []
         self.steps = 0
         self.tmemo = {}
@@ -1168,6 +1173,9 @@ class Walker:
             self.decl_scores.append((no, [self.ev(a, env) for a in args], len(args)))
         elif lm == "declarelistedchecks":
             self.decl_listed.append((no, [self.ev(a, env) for a in args], len(args)))
+        elif lm == "declarecardprobe":
+            # the call is no test and no check: only where it stands is kept (the tests open when it ran)
+            self.decl_probe.append((no, len(self.tests), cert, mult))
 
 
 # --------------------------------------------------------------------------- one build
@@ -1340,6 +1348,19 @@ def verify_build(lines, defined, obj, text, srcdir):
                     findings.append(("MISMATCH", "scores: declareScores() line %d says %d %s, the tests not on the list make %s" % (no, want, what, bounds(lob, hib))))
                 elif lob != hib:
                     findings.append(("UNPARSED", "scores %s: declared %d, the source gives only %s" % (what, want, bounds(lob, hib))))
+    # the card probe: a suite that declares the driver declares the end-of-test card check once, before its
+    # second test opens (utils.declareCardProbe(); the call opens no test and sets no count)
+    if re.search(r'^\s*\w+\s*:\s*"micro_sd_fat32_fs"', text, re.M):
+        probes = wb.decl_probe
+        if not probes:
+            findings.append(("MISMATCH", "probe: the suite declares the driver and never calls utils.declareCardProbe()"))
+        elif any(not cert for _, _, cert, _ in probes):
+            findings.append(("UNPARSED", "probe: utils.declareCardProbe() at line %d is not called on every path" % probes[0][0]))
+        elif sum(m for _, _, _, m in probes) != 1:
+            findings.append(("MISMATCH", "probe: utils.declareCardProbe() is called %s times (lines %s): once" % (
+                "many" if any(m == INF for _, _, _, m in probes) else sum(m for _, _, _, m in probes), ", ".join(str(p[0]) for p in probes))))
+        elif probes[0][1] > 1:
+            findings.append(("MISMATCH", "probe: utils.declareCardProbe() at line %d runs after test #%d opened: it is called before the second test opens" % (probes[0][0], probes[0][1])))
     return findings
 
 
@@ -1572,6 +1593,15 @@ def selftest():
             bad.append("%s: wanted %s%s, got %s %s" % (name, want, " with %r" % frag if frag else "", got, msgs))
 
     expect("good", fixture(), "OK")
+    # the card probe: only a suite that declares the driver is held to it
+    withsd = lambda t: t.replace('    utils : "isp_rt_utilities"\n', '    utils : "isp_rt_utilities"\n    sd : "micro_sd_fat32_fs"\n')
+    probe = '    utils.declareCardProbe(@sd.probeCardIdle)\n'
+    first = '    utils.startTest(@"one")\n'
+    expect("probe clean", withsd(fixture(body=GOOD_BODY.replace(first, first + probe))), "OK")
+    expect("probe missing", withsd(fixture()), "MISMATCH", "probe:")
+    expect("probe twice", withsd(fixture(body=GOOD_BODY.replace(first, first + probe + probe))), "MISMATCH", "probe:")
+    expect("probe late", withsd(fixture(body=GOOD_BODY.replace('    utils.startTest(@"three, card-dependent")\n', probe + '    utils.startTest(@"three, card-dependent")\n'))), "MISMATCH", "second test")
+    expect("probe on a suite with no driver is not asked for", fixture(), "OK")
     expect("fixed sum off by one", fixture(consts="  EXPECT_FIXED_CHECKS  = 6"), "MISMATCH", "fixed checks")
     expect("test count off", fixture(tests="5"), "MISMATCH", "tests:")
     expect("list range excludes the count", fixture(listed="    utils.declareListedChecks(3, 5, 6, 0, 0)"), "MISMATCH", "listed test #3")

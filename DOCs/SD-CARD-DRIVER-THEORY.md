@@ -108,8 +108,8 @@ This creates a definitive electrical signal:
 
 The driver sends CMD0 up to 5 times, tracking whether any attempt received a non-timeout response. After the retry loop:
 
-- **All timeouts** (no reply to any CMD0): `E_NO_CARD` -- no card, or a card that does not respond: if a card is inserted, power-cycle it. An empty socket reads this way, and so does a card that stopped answering for another reason, including a wedge this session did not witness; the P2 Edge's socket has no card-detect line (its chip-select pin, P60, is also the on-board flash's clock), so the two cannot be told apart. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (see the Error Handling Guide for what to do). Presence is never read off a pin
-- **At least one response but not $01**: `E_BAD_RESPONSE` -- card present but not initializing. The wedge exception applies here too: with the busy-write history of `E_CARD_WEDGED` and no CMD0 answered idle since, this is `E_CARD_WEDGED`
+- **All timeouts** (no reply to any CMD0): `E_NO_CARD` -- no card, or a card that does not respond: if a card is inserted, power-cycle it. An empty socket reads this way, and so does a card that stopped answering for another reason, including one left busy before this session; the P2 Edge's socket has no card-detect line (its chip-select pin, P60, is also the on-board flash's clock), so the two cannot be told apart. The one exception is a driver whose card state is `CST_NEEDS_POWER_CYCLE` (a busy line outlasted its ceiling, a recovery failed, or a command's recovery budget ran out, and no full initialisation has succeeded since): the result is `E_CARD_NEEDS_POWER_CYCLE` (see the Error Handling Guide for what to do). Presence is never read off a pin
+- **At least one response but not $01**: `E_BAD_RESPONSE` -- card present but not initializing. The power-cycle exception applies here too: with the card state `CST_NEEDS_POWER_CYCLE` and no full initialisation since, this is `E_CARD_NEEDS_POWER_CYCLE`. A `mount()` or `initCardOnly()` in that state takes no line sample and runs the full initialisation, so a card that has just been power-cycled is initialised, and the initialisation's success lowers the state
 - **Got $01**: card is present and idle, initialization continues
 
 The pull-up is automatically cleared when the SPI smart pins are configured for normal operation.
@@ -302,7 +302,8 @@ stopping worker as started: while a `stop()` is under way (`stopPosted()`: a `CM
 flight in some running cog's slot, or being served by the worker; or the queue is closed,
 `fifo_closed`), it waits for the session to end, up to `STOP_TAIL_MS` (100 ms), then starts a new
 worker if the stop has ended, or returns `E_DRIVER_BUSY` and starts nothing. A stop with a final
-unmount and a card hand-back to run (CMD59, the busy wait, CMD0), or queued behind a long
+unmount and a card hand-back to run (a line sample or the end-the-card step, the busy wait,
+CMD59, CMD0), or queued behind a long
 command, usually outlasts the bound. A
 `mount()` or `initCardOnly()` meeting a posted `stop()` takes the same path, because
 `driverReady()` is FALSE from the post. The wait to enter the section has no time bound
@@ -822,8 +823,8 @@ following, all of which follow from how an SD card behaves in SPI mode:
 - **SPI mode 0**, the mode this driver uses.
 - **A deselected SD card ignores SCK and MOSI and releases MISO**, which is what lets
   another device use the lines. One exception is observed: a card that is still
-  programming can hold MISO low even when deselected (`recoverToIdle()` relies on this),
-  so the other device should not run while a driver call, including a background flush or
+  programming can hold MISO low even when deselected (the driver does not rely on this: it
+  judges the line only by a byte clocked with CS low), so the other device should not run while a driver call, including a background flush or
   an async operation, is in flight.
 The driver offers no bus-release call and does not re-establish its pin configuration on
 behalf of another user of the lines, so treat any sharing as a design to prove on your
@@ -899,7 +900,7 @@ Invariance is not merely argued — it was **measured**: sweeping the streamer's
 
 **A write's start token follows a gap byte.** ChaN's *How to Use MMC/SDC* (its write-timing figure) leaves at least one byte between CMD24's R1 and the data packet. The driver clocks exactly one `$FF` with CS low after the R1, then the token: R1, `$FF`, `$FE` for a single block, and R1, `$FF`, `$FC` for the first block of a `CMD25` (and of each `CMD25` sent again to resume a multi-block write after a refused block). The blocks after the first in one `CMD25` need no gap byte of their own: each follows the busy wait that ended the block before it, which has read at least one `$FF`. The data response, the busy wait and the `$FD` stop follow as the SD specification gives them.
 
-**A transaction ends with CS raised and one `$FF` clocked.** The card releases DataOut in step with SCLK, so the byte lets it let go before the next command begins; the same source says the dummy byte tends to resolve compatibility problems on some cards. Every end of a card transaction takes this one byte: a read or write's success, the refusal and give-up exits, the register reads, the erase, the CMD13 status transaction and the tail of a command that releases CS itself, CMD0 included. Four things are deliberately different: the deselect between CMD55 and its ACMD (`cmd()` leaves CS low for a command that follows), the stop frames sent with CS low inside a stream, the two clock bytes with CS high that open the CMD13 transaction, and the recovery paths (`recoverToIdle()`, the card release, init's power-up and recovery clocks), each of which clocks what it needs. Every command also opens with one byte clocked with CS high and one with CS low (the preselect byte) before its frame. A single-block write that gets no data response, whose busy wait runs out, or whose burst expires is recovered as a multi-block write's failure is, by `recoverToIdle()`.
+**A transaction ends with CS raised and one `$FF` clocked.** The card releases DataOut in step with SCLK, so the byte lets it let go before the next command begins; the same source says the dummy byte tends to resolve compatibility problems on some cards. Every end of a card transaction takes this one byte: a read or write's success, the refusal and give-up exits, the register reads, the erase, the CMD13 status transaction and the tail of a command that releases CS itself, CMD0 included. Four things are deliberately different: the deselect between CMD55 and its ACMD (`cmd()` leaves CS low for a command that follows), the stop frames sent with CS low inside a stream, the two clock bytes with CS high that open the CMD13 transaction, and the recovery paths (the CS-high clock helper, the card release, init's power-up and recovery clocks), each of which clocks what it needs. Every command also opens with one byte clocked with CS high and one with CS low (the preselect byte) before its frame. A single-block write that gets no data response, whose busy wait runs out, or whose burst expires is ended as a multi-block write's failure is, by the end-the-card step (*The card state and recovery*, below).
 
 `setTestLineTiming()` (`SD_INCLUDE_TEST_HOOKS`) drops the gap byte, the end byte or the busy wait after a refused block, so one card can be run with and without each; its default, 0, is the framing described here.
 
@@ -956,25 +957,26 @@ After card initialization completes (CMD0/CMD8/ACMD41/CMD58), the driver reads t
 card that took a read command and has not finished sending its block is still in the read's
 data state: deselected there, it answers later commands as illegal, or goes on sending under
 the next one. So every exit that gives a data read up with the block not taken sends CMD12
-with chip select still low, waits out its busy, and only then deselects (a stop that fails is
-followed by `recoverToIdle()`): a single-block read whose start token never came, whose
+with chip select still low, waits out its busy, and only then deselects (a stop that cannot be
+confirmed leaves the card state `CST_UNCONFIRMED`, and the driver recovers the card and repeats
+the call once): a single-block read whose start token never came, whose
 token byte was neither idle nor a start token, whose R1 carried a fatal bit, or whose burst
 the streamer did not finish; a multi-block read whose command R1 was not clean; a register
 read (CSD, CID, SCR, SD Status, the CMD6 block) that got an error R1, no R1 or no start
 token; and the init's own probe reads that got no start token. The stop changes neither the
-status the call returns nor its retry behaviour, and only the start-token timeout's stop can
-feed the `E_CARD_WEDGED` history. Three exits send none, because there is no read to stop or
+status the call returns nor its retry behaviour; a stop whose busy reaches the busy ceiling
+leaves the card in `CST_NEEDS_POWER_CYCLE`. Three exits send none, because there is no read to stop or
 no way to send one: a single-block or multi-block read command the card never answered (the
 command's own timeout has already deselected the card), a single-block read command (CMD17)
 the card refused on its CRC-7 (it did not execute it, and the read is sent again), and a
 single-block or register read that met a line held low (`$00` where a token was due), which
 is not a byte the card sent.
 
-**Write timeouts** (`card_write_timeout_ms`): Used by `writeSector()` and `waitBusyComplete()` when waiting for the card to finish programming flash. Write timeouts are longer than read timeouts because flash programming is inherently slower than reading.
+**Write timeouts** (the busy ceiling, `getBusyCeiling()`): Used by `writeSector()` and the busy waits when waiting for the card to finish programming flash. Write timeouts are longer than read timeouts because flash programming is inherently slower than reading.
 
-- Every card class: one fixed ceiling of 1000 ms (`WRITE_TIMEOUT_MS`). It clears the 250 ms of the specification and every 500 ms scenario in Physical Layer 4.6.2.2, and is bounded on purpose: an SDSC card's R2W_FACTOR-derived timeout could reach 30 s, and the worker would sit that long on one command.
+- Every card class: one ceiling, 2000 ms by default (`BUSY_CEILING_MS`), set between 2000 and 60000 ms with `setBusyCeiling()`. It is four times the 500 ms an SDXC card may stay busy (Physical Layer 4.6.2.2), so a compliant card is never declared dead, and it is bounded on purpose: an SDSC card's R2W_FACTOR-derived timeout could reach 30 s, and the worker would sit that long on one command. A busy that outlasts it leaves the card in `CST_NEEDS_POWER_CYCLE`; the waits and the ceiling are described in *The card state and recovery*, below.
 
-**The SDSC timeouts are conservative.** The specification (Physical Layer 4.6.2.1, 4.6.2.2) gives an SDSC card's read timeout as 100 times its read access time (TAAC plus NSAC), or 100 ms, whichever is lower, and its write timeout as 100 times its typical program time (the read access time times R2W_FACTOR), or 250 ms, whichever is lower. Both ceilings are therefore never above 100 ms and 250 ms. The driver's read timeout is never below 100 ms and its write timeout is 1000 ms, so neither is ever shorter than the specification allows, for any CSD a card can carry. TAAC has 16 time values (the value 0 is reserved) and 8 units, 128 codes in all. The read timeout the driver applies to each, in milliseconds (100 times TAAC, clamped to 100 ms - 5 s; the reserved value 0 reads as 0 and so as 100):
+**The SDSC timeouts are conservative.** The specification (Physical Layer 4.6.2.1, 4.6.2.2) gives an SDSC card's read timeout as 100 times its read access time (TAAC plus NSAC), or 100 ms, whichever is lower, and its write timeout as 100 times its typical program time (the read access time times R2W_FACTOR), or 250 ms, whichever is lower. Both ceilings are therefore never above 100 ms and 250 ms. The driver's read timeout is never below 100 ms (a start-token wait is never shorter than 400 ms) and its write timeout is the busy ceiling, 2000 ms by default, so neither is ever shorter than the specification allows, for any CSD a card can carry. TAAC has 16 time values (the value 0 is reserved) and 8 units, 128 codes in all. The read timeout the driver applies to each, in milliseconds (100 times TAAC, clamped to 100 ms - 5 s; the reserved value 0 reads as 0 and so as 100):
 
 | TAAC unit \ time value | 0 (reserved) | 1.0 | 1.2 | 1.3 | 1.5 | 2.0 | 2.5 | 3.0 | 3.5 | 4.0 | 4.5 | 5.0 | 5.5 | 6.0 | 7.0 | 8.0 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -1042,25 +1044,28 @@ byte-level rule can tell data from a response. SPI has no framing; position is t
 evidence, and the displaced R1 destroys position. The bytes the card sends *during* this
 frame are not recorded, as they are for every other command: they are the stream's own data.
 
-**What it does instead.** If CMD12's R1 is bad, `recoverToIdle()` deselects the card
-and clocks 80 times with CS high (160 more if MISO is still low afterwards). Chip select
-is the out-of-band reset the SD specification provides for an operation in progress, and
-it works whatever the pipeline depth. Then:
+**What it does instead.** CMD12's R1 is judged exactly, by the one judging rule (*The card
+state and recovery*, below): `$00` is a stop that was taken, and `$04` (illegal command) is a
+card that had nothing to stop; any other value, no R1 in the window or a short capture means
+the end is **not confirmed**. The card state is raised to `CST_UNCONFIRMED` and nothing more is
+sent to a card that may still be streaming (no status command either: a command sent while the
+card may still be sending data can disturb the transfer, Physical Layer §7.2.8). The garbled
+stop reply is recorded (`getLastReplyFault()`, `RF_READ_STOP`), and so is the status check the
+read skipped (`lastStatusUnverified()` reports `SU_READ_SECTORS`, on any card). Then:
 
-- If every requested sector had already arrived and matched its own CRC-16, the read
-  **stands** (`getLastCMD18FailPath()`, under `SD_INCLUDE_HEALTH`, reports path 5, "CMD12
-  fail, tolerated"): the data is trustworthy, and only the stop handshake was garbled. No
-  status command is sent after it, because a command sent while the card may still be sending
-  data can disturb the transfer (Physical Layer §7.2.8). The garbled stop reply is recorded
-  (`getLastReplyFault()`, `RF_READ_STOP`), and so is the status check the read skipped
-  (`lastStatusUnverified()` reports `SU_READ_SECTORS`, on any card).
+- If every requested sector had already arrived and matched its own CRC-16, the read still
+  **does not stand as a success** on a stop that cannot be confirmed: it fails on path 3
+  (`getLastCMD18FailPath()`, under `SD_INCLUDE_HEALTH`) with the count of sectors that
+  arrived. The driver then recovers the card (re-initialises it and proves it with a status
+  check and a read of a known sector) and reads the range once more; the call returns that
+  second read's status, and `getRecoveryCounts()` shows the recovery and the repeat.
 - If sectors were missing, the call fails and `lastRawSectorCount()` names the sectors that did
   validate. The failure keeps the cause that cut the stream short -- a data CRC
   mismatch (path 7, `E_CRC_ERROR`) or a data token that did not come or was an error token
-  (path 2) -- and only a
-  short stream with no cause of its own is reported as the stop's (path 3, `E_IO_ERROR`).
+  (path 2) -- and only a short stream with no cause of its own is reported as the stop's (path
+  3, `E_IO_ERROR`). The card is recovered, and the read repeated, in the same way.
 
-The tolerance code is unreachable on a card that answers CMD12 cleanly.
+A card that answers CMD12 cleanly never reaches this code.
 
 **CMD23 would remove the race, and cards cannot be trusted to offer it.** CMD23
 (SET_BLOCK_COUNT) tells the card how many blocks to send, so it stops by itself and no
@@ -1139,11 +1144,11 @@ terminates one that failed.
 | path | situation | what the driver sends |
 |---|---|---|
 | 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`), with one exception after a write that ends on the card's last sector (below) |
-| 1 | no data response arrived, or a block's streamer burst expired | no stop at all -- straight to `recoverToIdle()`; the call fails (`E_TIMEOUT`; an expired burst is recorded as `getLastCMD25FailPath()` 10) |
+| 1 | no data response arrived, or a block's streamer burst expired | no ordinary stop: the end-the-card step finishes the block with a deliberately wrong CRC (the card refuses it instead of programming what the next command's bytes would make of it), then CMD12 and its busy, then CMD13; the call fails (`E_TIMEOUT`; an expired burst is recorded as `getLastCMD25FailPath()` 10), and the driver sends the range again once the card is confirmed idle |
 | 2 | a block rejected by its data-response token: `$0D` (write error); a `$0B` (CRC) whose busy ended is path 4 (next row) | wait for the card to release busy, then CMD12, its R1 and its busy (below), CMD13 |
 | 4 | a block refused with `$0B` (CRC) whose busy ended: the loop stops and resumes the transfer itself, so the stop after the loop sends nothing | CMD12, its R1 and its busy, CMD13, then the refused block through the single-block write and a new `CMD25` for the rest. The call returns `SUCCESS` when the block lands; otherwise the refusal stays recorded as path 4 and the call returns `E_CRC_ERROR` (a failed resumed `CMD25` returns its own code) |
 | 2 | a block answered with a token that is none of the three defined | wait for the card to release busy, then `$FD` Stop Tran, its busy, CMD13 -- the stop that always worked for these |
-| 3 | card stuck busy | no stop (a stop against a busy card is undefined) -- straight to `recoverToIdle()` |
+| 3 | card stuck busy past the busy ceiling | no stop (a stop against a busy card is undefined): the card state goes to `CST_NEEDS_POWER_CYCLE`, only the closing byte is clocked, and the call returns `E_CARD_NEEDS_POWER_CYCLE` |
 
 `getTestCmd12StopCount()` (`SD_INCLUDE_TEST_HOOKS`) counts the CMD12 stops sent, the write's
 among them.
@@ -1441,9 +1446,11 @@ the failure is indistinguishable from a dead card.
 
 **Handing the card back.** The card keeps its CMD59 setting until it loses power, so
 the driver returns it the way it found it: `stop()`, after its final unmount and before
-the worker cog stops, sends `CMD59(0)` when checking is on. Its failure is logged and
-never fails `stop()`; `commandCRCChecking()` then reads `FALSE` if the card took it and
-stays `TRUE` if it did not. `unmount()` does not do this — the card is still the
+the worker cog stops, sends `CMD59(0)` when checking is on or the card's mode is not known,
+after the hand-back's busy wait and never before it (a command frame sent into a line the card
+holds low is not a command). A `CMD59(0)` that fails is the hand-back's status and fails
+`stop()` when the final unmount succeeded; `commandCRCChecking()` then reads `FALSE` only if
+the card took it with an R1 of exactly `$00`, and stays `TRUE` if it did not. `unmount()` does not do this — the card is still the
 driver's, and the next `mount()` re-probes it. A P2 reset or power loss **without**
 `stop()` leaves the card in CRC ON until power-off. On the cards measured, `CMD0` alone
 returned the card to CRC OFF, but the spec does not promise it (it says only that checking
@@ -1451,28 +1458,43 @@ follows `CMD59` after SPI entry, `CMD0` included), so firmware that runs next an
 placeholder command CRCs may have its commands refused on another card; this driver's own
 next mount is unaffected.
 
-**Handing the card back idle.** The CRC restore is followed, in the same
-worker command sequence and before the worker cog stops, by a second hand-back
-(`do_release_card()`, run by the `CMD_STOP` command just before the worker cog stops). One user reported, with a different driver, that
+**Handing the card back idle.** The CRC restore is part of a hand-back
+(`do_release_card()`, run by the `CMD_STOP` command in the same worker command sequence, after
+the final unmount and before the worker cog stops). One user reported, with a different driver, that
 some cards would not boot the P2 after a reset until the card had been put idle (CMD0,
 deselect, 16 clocks) at dismount; this driver used to leave the card as its last command left
 it, with no clock after the last chip-select rise, and now does the same. The cause of that
 report is not established here; the specification asks the host to keep clocking after the
-last transaction (§4.4). The worker, which still owns the pins:
+last transaction (§4.4). Before the hand-back the worker recovers a card the final unmount left
+unconfirmed, so the hand-back meets a card that is `CST_READY` or `CST_NEEDS_POWER_CYCLE`. The
+hand-back runs with its own frames let through the entry gate and with no recovery allowed; it
+calls no sector read or write. The worker, which still owns the pins:
 
-1. selects the card and waits for any busy to end, with the wait every write ends with
-   (§7.2.4: a deselected card cannot show busy). The busy getters are saved and restored
-   around it;
-2. sends `CMD0` through `cmd()`, the primitive init uses, which raises CS after the frame. It
+1. in `CST_NEEDS_POWER_CYCLE`, takes **one line sample**: one `$FF` clocked with CS low, then CS
+   high and one byte. A card that answers `$FF` has released its line; anything else means it
+   still holds it, and only removing power clears it, so **nothing more is sent** and the
+   hand-back's status is `E_CARD_NEEDS_POWER_CYCLE`. (`$FF` carries no command start bit and no
+   data, so a card in any state ignores it; this is no traffic to the card);
+2. ends what the card may still be doing, when its state is not `CST_READY` (the end-the-card
+   step, *The card state and recovery*, below);
+3. selects the card and waits for any busy to end, with the wait every write ends with
+   (§7.2.4: a deselected card cannot show busy), to at most the busy ceiling in its own wait
+   class, then raises CS and clocks one byte before any frame. The busy getters are saved and
+   restored around it;
+4. sends `CMD59(0)` when checking is on or its mode is unknown, after the busy and never
+   before it (a frame sent into a held line is not a command), and not at all when the busy
+   reached its ceiling;
+5. sends `CMD0` through `cmd()`, the primitive init uses, which raises CS after the frame. It
    is sent even if the busy wait reached its ceiling: it is the only reset there is, and
    §7.2.4 says CMD0 "will terminate any pending or active programming operation" and "may
    destroy the data formats on the card", so a write still programming past the ceiling is
-   abandoned. §7.2.7: the card enters the idle state on CMD0; in SPI mode it does not leave
-   SPI mode (§7.2.1). An `R1` of `$01` clears `hs_mode_active`, since an idle card is in
-   default speed. `cmd_crc_on` stays as the `CMD59(0)` before it left it: §7.2.2 says checking
-   follows CMD59, whether CMD0 clears it is not stated, and it is not measured;
-3. clocks two bytes of `$FF` through the smart pins with CS high, MOSI high (16 clocks);
-4. clears the smart-pin modes of SCK, MOSI and MISO.
+   abandoned, and that is reported (below). §7.2.7: the card enters the idle state on CMD0; in
+   SPI mode it does not leave SPI mode (§7.2.1). An `R1` of exactly `$01` clears
+   `hs_mode_active`, since an idle card is in default speed. `cmd_crc_on` stays as the
+   `CMD59(0)` before it left it: §7.2.2 says checking follows CMD59, whether CMD0 clears it is
+   not stated, and it is not measured;
+6. clocks two bytes of `$FF` through the smart pins with CS high, MOSI high (16 clocks);
+7. clears the smart-pin modes of SCK, MOSI and MISO.
 
 Then the worker floats all four pins and stops (its `CMD_STOP` arm returns, and the cog ends). A
 stopped cog's OUT and DIR no longer reach a pin (P2 Knowledge Base, `COGSTOP`), so **after
@@ -1484,9 +1506,28 @@ pin state between `stop()` and the reset; that is why the card is idled. Whether
 were driven after `COGSTOP` before this step is not something the Knowledge Base text
 establishes for the modes used here.
 
-Whatever step 1 came to, steps 2 to 4 run. A card that does not answer (pulled, wedged)
-costs the busy ceiling plus the 1 s `R1` timeout. None of this fails `stop()` or changes its
-returned status; the outcome is logged like the `CMD59(0)` restore. All of it runs on the
+**On the P2 Edge, the next P2 reset is where the hand-back matters.** The microSD socket
+shares P58 to P61 with the boot flash, with clock and chip select swapped: P60 is the flash's
+clock and the card's chip select, P61 the flash's chip select and the card's clock. The boot
+sequence therefore toggles the card's chip select at the flash clock rate, with traffic on its
+data lines, before any user instruction runs. A card left in a data state (streaming a read,
+inside a write block, or programming) meets that traffic as data, and is what init's CMD12 then
+has to stop. The end-the-card step, the busy wait and CMD0 are what put the card in the idle
+state before that happens. A P2 reset or a power loss without `stop()` skips all of it: the
+card is left in whatever state the last command put it in, and the next init's CMD12 and CMD0
+are what meet it.
+
+A line sample that does not read `$FF` skips steps 2 to 6 (step 7 still runs); otherwise steps
+3 to 7 run whatever step 2 came to. A card that does not answer (pulled, or still held busy) costs the busy ceiling
+plus the 1 s `R1` timeout. **The outcome is returned.** The first failing step's code, or
+`SUCCESS`, is the hand-back's status: `lastHandBackStatus()` reads it after the worker is gone
+(`HAND_BACK_NOT_RUN` before a session's first stop), and `stop()` returns the final unmount's
+failure if there was one and otherwise this status, so a card that was not left idle is
+`E_CARD_NEEDS_POWER_CYCLE` from `stop()`. A busy that reaches its ceiling before CMD0 raises the
+card state to `CST_NEEDS_POWER_CYCLE` with the reason `CSRN_HANDBACK_RESET`: the write it was
+programming was abandoned. The hand-back never lowers the card state: a card handed back idle
+from `CST_NEEDS_POWER_CYCLE` still reads that state through `cardState()`, and the next
+`mount()`'s full initialisation is what lowers it. `start()` keeps the state across the stop. All of it runs on the
 worker as one queued command, `CMD_STOP`, so it starts only once the commands other cogs queued
 before it have finished, and never inside one. It does not wait for an async result another cog
 has not collected: that result was answered before `CMD_STOP`'s turn and stays collectable. The
@@ -1498,6 +1539,160 @@ the driver's and the next `mount()` re-initializes it. A P2 reset without `stop(
 hand-back. The lifecycle suite sees only that a CMD0 reached the card: the first reply the
 next init draws (CMD12's R1) carries the idle bit (§7.3.2.1). The clocks and the pin clear
 leave no trace in any reply; the bus recorder is the instrument for them.
+
+## The Card State and Recovery
+
+The driver keeps one record of whether it knows the card to be idle, and owns the recovery
+behind the interface: a failure that leaves the card not idle is ended, the card is
+re-initialised and proven, and the call is run once more, all inside the call. A caller
+sees a card that needs a power cycle only when that cannot be done.
+
+### The card state
+
+`cardState()` returns `state, reason` (the `CST_*` and `CSRN_*` constants). There are three
+states, and they form a lattice, `CST_READY` < `CST_UNCONFIRMED` < `CST_NEEDS_POWER_CYCLE`:
+
+| state | meaning | what the bus may carry |
+|---|---|---|
+| `CST_READY` | the last transaction ended and its end was confirmed | anything |
+| `CST_UNCONFIRMED` | an end-the-card step could not confirm that the card is idle | only the end-the-card step and a recovery |
+| `CST_NEEDS_POWER_CYCLE` | a recovery failed, a busy line outlasted its ceiling, the retry after a recovery failed again, or the command's recovery budget ran out | one line sample per call, or the full initialisation of a mount; nothing else |
+
+The state is only ever **raised** by the code that finds a fault, and the first reason that
+reached a level is kept. Only two things lower it, and only to `CST_READY`: a recovery whose
+proof passed, and an `initCard()` that fully succeeded (every step passed and none asked for a
+raise). A CMD0 that reads idle clears nothing by itself. `CST_UNCONFIRMED` never outlives the
+command that set it: at the end of every command the state is `CST_READY` or
+`CST_NEEDS_POWER_CYCLE`. Every path that raises the state ends with CS high and one byte
+clocked, because a byte clocked with CS high is no traffic to the card.
+
+`start()` keeps the state across sessions (a `CST_UNCONFIRMED` left by a worker stopped in the
+middle of a command is raised to `CST_NEEDS_POWER_CYCLE`), so the new session's first card
+action meets it. `stop()`'s hand-back never lowers it.
+
+The reasons (`CSRN_*`): a stop that was not confirmed, a data phase left in an unknown place
+(an expired burst, no data response, a CMD13 or preselect or busy wait that showed a stream), a
+busy wait that reached its ceiling, a step of a re-initialisation that failed, a proof that
+failed, a retry that failed, an R1 of `$01` mid-session (the card was reset under the driver),
+the hand-back's abandoned write, and a spent recovery budget.
+
+### The wait classes and the ceiling
+
+Every busy wait belongs to a class, each with a **mark** (the specification's longest time for
+it) and a **ceiling** (the time at which the driver stops waiting). Passing the mark does not
+end a wait; it is counted. Reaching the ceiling with the line still held ends the wait, sends
+nothing more, raises `CST_NEEDS_POWER_CYCLE` and returns `E_CARD_NEEDS_POWER_CYCLE`.
+
+| class | the wait | mark | ceiling |
+|---|---|---|---|
+| `WC_READ_TOKEN` | a read's start token | 100 ms | the card's read timeout, never under 400 ms |
+| `WC_WRITE_BUSY` | a write's busy (single block, block gap, the last busy after the stop token) | 250 ms, 500 ms on SDXC | the busy ceiling |
+| `WC_STOP_BUSY` | the R1b busy after CMD12 | 250 ms, 500 ms on SDXC | the busy ceiling |
+| `WC_PRESELECT` | a line held before a command frame | 500 ms | the busy ceiling |
+| `WC_INIT_READY` | the ACMD41 loop | 1000 ms | 4000 ms |
+| `WC_HANDBACK` | the busy `stop()` waits out before CMD0 | 500 ms | the busy ceiling |
+
+The busy ceiling is 2000 ms by default (`getBusyCeiling()`), four times the 500 ms an SDXC
+card may stay busy, so a compliant card is never declared dead. `setBusyCeiling()` takes 2000
+to 60000 ms and `start()` returns it to the default. A busy that is a mark overrun but ends
+before the ceiling is a slow card, not a failed one: `getOverSpecCount(waitClass)` returns how
+many waits ran past the mark and how many reached the ceiling, `getLongestWaitMs()` and
+`getLastWaitMs()` the longest and latest wait of a class in milliseconds, and
+`clearWaitRecords()` zeroes them and the recovery counts so that a long run can read a window.
+Init's busy check (after a first CMD0 reply of `$00`) uses the busy ceiling too but raises
+nothing. Waits are counted in whole milliseconds from the clock's lower long, never `GETMS()`,
+so a ceiling of 60 s is exact.
+
+A line that is held low is told from a card that is sending: a wait or a preselect byte that
+is neither a busy level nor `$FF` is a stream (the card is sending data, not holding busy),
+which raises `CST_UNCONFIRMED` and sends no frame; a frame is never sent into a held line.
+
+### The end-the-card step and the one judging rule
+
+`endCard(phase)` is the one bounded step that ends what the card may still be doing. It is
+used at every failure site that may leave the card not idle, at the hand-back and as the first
+step of a recovery. The phase says what the card may be in: no data phase, a read that was
+accepted and the card sends nothing, a read whose block the card may be sending (a stream), a
+single-block write, a multi-block write that is open, one whose last block was refused, only a
+write's programming, or unknown. For an unknown phase **a stream is assumed first**: the
+stop is sent in the stream form, which skips the stuff byte's slot, because in the idle form a
+streaming card's data byte with bit 7 clear would be taken as the stop's R1.
+
+A block that a write may have partly clocked is finished with a **deliberately wrong CRC**
+(`(!crc & $3F3F) | $8080`, never a token and never the true CRC), so a card waiting for its CRC
+refuses the block rather than programming whatever the next command's bytes would make of it.
+Every phase that may leave a multi-block write open sends a CMD12; no end is confirmed by the
+`$FD` stop token alone, because a card may ignore it after a refused block.
+
+**One rule judges every phase.** The end is confirmed when both hold:
+- the stop's R1, where the phase sends one, is exactly `$00`, or exactly `$04` (illegal
+  command: the card had nothing to stop); any other value, a window that expires, or a short
+  capture is not confirmed;
+- a CMD13 sent after it answers in frame with R1 exactly `$00` (or, after a multi-block write
+  that ended exactly on the card's last sector with every block accepted, R1 `$40` with status
+  `$80`). A card whose CMD13 is unreliable skips this check, which is counted.
+
+The CMD13's STATUS byte is request-level and is never a reason to call the end unconfirmed: a
+`$0D` stays `E_WRITE_REJECTED` with the card confirmed idle. An end that cannot be confirmed
+raises `CST_UNCONFIRMED` and returns `E_TIMEOUT`; a busy that reaches its ceiling inside it
+raises `CST_NEEDS_POWER_CYCLE` and nothing more is sent but the closing byte. A step inside
+the end never runs a nested end.
+
+### Recover and retry
+
+The four sector primitives each have a wrapper that the rest of the driver calls. A wrapper
+refuses at once, with no wire traffic, in `CST_NEEDS_POWER_CYCLE`. Otherwise it runs the
+transfer once; when the card was left `CST_UNCONFIRMED` it recovers the card and runs the
+transfer **once more**; and a write that was ended with a block possibly finished with filler is
+run once more even with the card confirmed, because the sector's content is unknown until it
+is. A second attempt that leaves the card unconfirmed again is `CST_NEEDS_POWER_CYCLE`
+(`CSRN_RETRY_FAILED`). An operation the card left confirmed idle whose failure concerns the
+request (out of range, a CRC error after the existing CRC retries, a CMD13 status with error
+bits) is not retried and keeps its code. `getRecoveryCounts()` returns the recoveries proven,
+the recoveries that failed and the operations repeated; `getRecoveryDetail()` the finer counts
+and `getLastRecovery()` the reason that called for the last recovery, the step it ended at and
+its status, readable after the state is `CST_READY` again.
+
+**A recovery** re-uses init's start-up sequence and does not run the whole `initCard()` (which
+would reset the handles, the caches and the probes): it ends the card, drops to the
+identification clock, runs CMD0, CMD8, ACMD41, CMD58 (and CMD16 on a standard-capacity card),
+restores the host clock, sends CMD59 in the mode held before, restores high speed when it was
+active (a failure there continues at default speed and is counted, not failed), and then
+**proves** the card: a CMD13 that reads `$00` exactly and a read of sector 0 into a buffer of
+its own that matches the CRC held for it. Only that proof lowers the state. The mount, the
+handles and the caches survive it.
+
+A command that no wrapper reaches (a register read, the CMD6 queries, the CRC setter, the
+diagnostics) meets a **catch-all** at the end of the command that recovers a card left
+`CST_UNCONFIRMED` and runs the command once more; an unmount, a stop, the idle flush and a mount
+are recovered and not run again.
+
+**The entry gate.** A command that may talk to the card, taken by the worker while the state is
+`CST_NEEDS_POWER_CYCLE`, takes **one line sample** (one `$FF` clocked with CS low). A card that
+answers `$FF` has released its line: a recovery is tried, and the command goes on when it is
+proven. Any other byte refuses the command with `E_CARD_NEEDS_POWER_CYCLE` and no frame sent.
+`mount()` and `initCardOnly()` take no sample: a card that has just been power-cycled is still
+in SD mode until CMD0 and a sample cannot tell it from a busy one, so they run the full
+`initCard()`, whose first CMD0 and busy check are the check, and whose full success lowers the
+state. An `unmount()` in the state runs in a no-traffic form: it discards every handle's
+unwritten data, drops the caches and clears the volume, sends nothing, and returns
+`E_CARD_NEEDS_POWER_CYCLE`, because data was lost and the call says so.
+
+### The recovery budget
+
+A failure episode is bounded as a whole, so a wait near its ceiling early in the episode
+shortens the ones after it. The budget is `2 * busy ceiling + 12 s` (16 s at the default
+ceiling, up to 132 s at 60 s), counted per top-level call (or per idle-flush pass) in whole
+milliseconds. Every end-the-card step and recovery of the call, the gate's included, draws on
+it, and each wait inside them is clipped to what is left. A primary command's own transfer is
+never shortened. When the budget runs out the state goes to `CST_NEEDS_POWER_CYCLE`
+(`CSRN_EPISODE_DEADLINE`). A call runs at most one recovery of its own (a second need goes
+straight to `CST_NEEDS_POWER_CYCLE`) plus the gate's.
+
+### The pins after stop()
+
+See *Handing the card back idle*, above: after `stop()` all four pins are high-Z, and the
+card sees chip select at its own CD/DAT3 pull-up.
 
 ## Where the Driver Departs from the SD Specification
 
@@ -1524,8 +1719,8 @@ the driver is written to the SPI-mode rules:
   CMD8's CRC is always checked.
 - **The specification is silent** on whether a later CMD0 clears the CMD59 setting, on
   using chip-select deassert plus clocks as an abort, and on retry counts or clock counts.
-  `recoverToIdle()` works inside that silence, and `stop()` returns the card to its
-  power-up CRC mode before its `CMD0` rather than assume the reset would.
+  The end-the-card step's CS-high clocks work inside that silence, and `stop()` returns the
+  card to its power-up CRC mode before its `CMD0` rather than assume the reset would.
 
 ## Cluster Allocation
 
@@ -1793,13 +1988,13 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_BAD_RESPONSE` | -3 | Unexpected response from card |
 | `E_CRC_ERROR` | -4 | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 |
 | `E_WRITE_REJECTED` | -5 | Card rejected write operation |
-| `E_CARD_BUSY` | -6 | Card busy timeout |
+| `E_CARD_BUSY` | -6 | **Reserved -- never returned.** A busy that outlasts its ceiling is `E_CARD_NEEDS_POWER_CYCLE`; the code and its value stand |
 | `E_IO_ERROR` | -7 | General I/O error |
-| `E_NO_CARD` | -8 | No card, or a card that does not respond: if a card is inserted, power-cycle it. The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way, and so does a card wedged before this session or in a way it did not witness; the Edge socket has no card-detect line to tell them apart) |
-| `E_CARD_WEDGED` | -11 | From the session's history, never a pin level: a card that went busy mid-write and has not answered since. `unmount()` then `mount()` or `initCardOnly()` initialises it again; if it persists, power-cycle the card (not reseat it), then check the volume |
+| `E_NO_CARD` | -8 | No card, or a card that does not respond: if a card is inserted, power-cycle it. The card did not answer CMD0 and the driver's card state is not `CST_NEEDS_POWER_CYCLE` (an empty socket reads this way, and so does a card left busy before this session or in a way it did not witness; the Edge socket has no card-detect line to tell them apart) |
+| `E_CARD_NEEDS_POWER_CYCLE` | -11 | The card could not be returned to a known state: a busy outlasted its ceiling, a recovery failed, the retry after one failed again, or a command's recovery budget ran out. Read from the driver's card state (`cardState()`), never a pin level. Call `unmount()` (it sends the card nothing in this state), remove power from the card (reseating alone does not help), then `mount()` or `initCardOnly()` again, and check the volume. `E_CARD_WEDGED` is its former name, the same value |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
 | `E_DIR_FULL` | -49 | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
-| `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
+| `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_NEEDS_POWER_CYCLE`, `E_BAD_RESPONSE`, `E_TIMEOUT`, `E_IO_ERROR`). |
 | `E_NOT_FAT32` | -22 | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (see Mount Validation) |
 | `E_BAD_SECTOR_SIZE` | -23 | Sector size not 512 bytes |
 | `E_BAD_FSINFO` | -24 | FSInfo sector signatures invalid (free-space hint cannot be updated) |
@@ -1840,7 +2035,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 |--------|-------------|
 | `mount(cs, mosi, miso, sck)` | Initialize card and mount filesystem |
 | `unmount()` | Flush all handles, update FSInfo, release every handle, unmount |
-| `stop()` | Queued like any call (the commands other cogs queued before it finish first): final unmount, card handed back idle (CMD0, 16 clocks, pin modes cleared), cogs queued behind it answered `E_NOT_MOUNTED`, worker cog stopped, both hardware locks returned; returns the final unmount's status |
+| `stop()` | Queued like any call (the commands other cogs queued before it finish first): final unmount, card handed back idle (line sample or end-the-card step, busy wait, CMD59(0), CMD0, 16 clocks, pin modes cleared), cogs queued behind it answered `E_NOT_MOUNTED`, worker cog stopped, both hardware locks returned; returns the final unmount's failure if it failed, otherwise the hand-back's status (`SUCCESS`, or `E_CARD_NEEDS_POWER_CYCLE` when the card was not left idle); `lastHandBackStatus()` reads that status afterwards |
 | `error()` | Last error code for calling cog |
 | `handleError(handle)` | Why the last read/write on this handle came up short |
 | `lastFlushError()` | First failure of an automatic background flush (sticky) |

@@ -446,6 +446,8 @@ Original bug for reference:
 ### Decision
 **Use timeouts at SPI level; let callers decide on retries.** Fix the `readSector()` timeout bug immediately (Sprint Task 2.4).
 
+*Amended by Decision 16:* the one retry the driver makes is behind the interface and follows a proven recovery of the card, never a blind repeat; a caller's own retry policy is unchanged.
+
 ---
 
 ## Decision 9: Multi-Block Operations (CMD18/CMD25)
@@ -1074,7 +1076,7 @@ The driver validates every write with CMD13 (SEND_STATUS) immediately after `wai
 ```spin2
 ' In writeSector():
 if waitBusyComplete() < 0
-  result := E_CARD_BUSY
+  result := E_CARD_NEEDS_POWER_CYCLE
 
 if result == SUCCESS
   if checkCardStatus(@"writeSector") < 0
@@ -1249,6 +1251,25 @@ The correct optimization is not to make the worker signal earlier, but to let th
 
 ---
 
+## Decision 16: The Driver Owns the Card's State and Recovers Behind the Interface
+
+### The Question
+A fault can leave the card inside a transfer or holding its line. Who ends that, and what does the caller see?
+
+### The Alternatives
+1. **Return the fault and leave the card as it is** (the earlier behavior). The next call meets a card that answers wrongly or not at all, and reports its own error. The caller cannot end a card's transfer: it cannot see the bus, and a stray byte from it is a command to the card.
+2. **Recover in the driver, inside the call.** The driver alone knows what the bus carried, so it alone can end the transfer, judge the end, re-initialise the card and prove it.
+
+### Rationale
+The driver keeps one record of whether it knows the card to be idle (`CST_READY`, `CST_UNCONFIRMED`, `CST_NEEDS_POWER_CYCLE`), raised only by a fault and lowered only by a proof. One rule judges every end (the stop's R1 exactly `$00` or `$04`, and a CMD13 of `$00`), so no failure path has a private idea of "recovered". A recovery is proved by a status check and a read of a known sector before the call is run once more. A wait that outlasts the specification's figure is counted and goes on; only a busy that reaches the ceiling (2000 ms by default, settable to 60000) gives up, and it gives up as `E_CARD_NEEDS_POWER_CYCLE` with nothing more sent to the card. A failure episode is bounded as a whole, so nothing waits without limit. The retry is one per call, so a card that fails twice is reported rather than retried forever.
+
+`stop()` hands the card back idle and reports it: the final unmount's failure if any, otherwise the hand-back's status. On the P2 Edge the microSD socket shares pins with the boot flash, so a reset toggles the card's chip select, and a card left mid-transfer can fail the next program.
+
+### Decision
+**The driver recovers and repeats once, inside the call, and reports `E_CARD_NEEDS_POWER_CYCLE` only when it cannot.** Remedy for that code is power removed from the card, handled once by the application as for a pulled card.
+
+---
+
 ## Summary: Why This Architecture
 
 | Component | Decision | P2-Specific Reason |
@@ -1267,6 +1288,7 @@ The correct optimization is not to make the worker signal earlier, but to let th
 | Card detection | P_HIGH_15K pull-up + CMD0 probe | P2 built-in pull resistors eliminate external hardware |
 | **Write busy** | **Immediate, not deferred** | **Data integrity over throughput; non-blocking API recovers the lost cycles** |
 | **Early signal** | **No early signal on reads or writes** | **CRC, CMD13, FAT chain all mandatory before caller can use results** |
+| **Card state** | **Driver owns recovery; one retry after a proven recovery** | **The card is not idle after some faults; only the driver sees the bus, and a caller cannot end a card's transfer** |
 
 ### Overarching Principle: P2 Architecture Mental Model
 

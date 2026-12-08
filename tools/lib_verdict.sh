@@ -374,6 +374,12 @@ rv_scan_markers() {
 #              line or an "EXPECT: asserts=" line and no "EXPECT: tests=" line lost its head, which
 #              is not the same as declaring nothing
 # and a totals line of 0 tests fails in every suite, declared or not.
+#   card probe a suite that declares the driver's end-of-test card check (declareCardProbe()) prints
+#              "* CARD PROBE: <p> probed, <f> failed (first after test #<n>: <status> <detail>)" at its
+#              totals, and one failure is already in the totals line when f is above 0. A build with no
+#              test hooks prints "* CARD PROBE: none build=SD_INCLUDE_TEST_HOOKS" when it declares, and
+#              that line fails when the build's -D set holds the symbol, or the log records no set
+#              (as a NOT RUN for build does), or the line is printed twice or names another symbol
 #
 # THE BALANCE. Every suite, declared or not, whose last whole totals line reads Fail: 0 is held to
 # what its own lines add up to, so a framework that loses a score without counting a failure cannot
@@ -502,6 +508,12 @@ BEGIN {
         if (kv[1] == "has") cardHas[kv[2]] = 1; else cardLacks[kv[2]] = 1
     } else if (line ~ /^Cog[0-7] +\* CARD: name=/) {
         cardNamed = 1
+    } else if (line ~ /^Cog[0-7] +\* CARD PROBE: none build=/) {
+        # The suite was built without the hooks that hold the probe (declareCardProbe(0)): judged
+        # against the -D set of the build in END.
+        probeNone++
+        probeSym = substr(line, index(line, "build=") + 6)
+        sub(/ .*/, "", probeSym)
     } else if (line ~ /^Cog[0-7] +\* NOT RUN: [0-9_]+/) {
         nrLine = num(substr(line, index(line, "NOT RUN: ") + 9))
     } else if (line ~ /^Cog[0-7] +SUB-CHECK COUNT CHANGED LATE: test #[0-9_]+/) {
@@ -563,6 +575,13 @@ END {
         if (fixedBare + 0 != expBare) why(fixedBare + 0 " bare score(s) in the fixed tests, " expBare " declared")
     }
     if (offList != "") why("NOT RUN outside the card-dependent list:" offList)
+    # A card probe reported absent for a symbol the build defines was available: the suite did not check its card.
+    if (probeNone > 1) why("the card probe is reported absent " probeNone " times")
+    if (probeNone > 0) {
+        if (probeSym != "SD_INCLUDE_TEST_HOOKS") why("the card probe is reported absent for build symbol " probeSym ", and only SD_INCLUDE_TEST_HOOKS holds it")
+        else if (definesRecorded + 0 != 1) why("the card probe is reported absent for build symbol " probeSym ", and the log records no -D set to judge it by (run_test.sh BUILD defines=)")
+        else if (probeSym in defSet) why("the card probe is reported absent for build symbol " probeSym ", which the build defines")
+    }
     # Every entry names what its NOT RUN stands for, and a run is declared only for a listed test,
     # once. In test order, so the reasons read the same on every awk.
     for (n = 1; n <= expTests; n++) {

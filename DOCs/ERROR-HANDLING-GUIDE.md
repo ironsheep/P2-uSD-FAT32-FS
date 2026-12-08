@@ -508,7 +508,8 @@ anything is queued.
 ## Lifecycle calls that find the driver busy
 
 A `start()` made while a `stop()` is under way (posted and queued, running its final unmount and
-card hand-back, or closing its queue) waits up to 100 ms (`STOP_TAIL_MS`) for the session to end,
+card hand-back (a line sample or the end-the-card step, a busy wait, CMD59 and CMD0), or closing
+its queue) waits up to 100 ms (`STOP_TAIL_MS`) for the session to end,
 and likewise for the recovery of a worker stopped some other way. It never reports a stopping
 worker as started. A `stop()` that ends inside the bound is followed by a normal start of a new
 worker. A `stop()` with a final unmount and a card hand-back to run, or queued behind another
@@ -535,12 +536,12 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
 | -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 (`setCommandCRCChecking()` returns it then, with the checking state unchanged). A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC and the block could not be written again (see *A multi-block write that meets a refused block stops with CMD12, and a CRC refusal is written again*, below), and `lastRawSectorCount()` says how many landed |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation. A single-block write the card refused for a bad CRC -- on the data block or on the write command itself -- has already been sent again (up to 3 attempts) before you see it |
-| -6 | `E_CARD_BUSY` | Card busy |
+| -6 | `E_CARD_BUSY` | **Reserved** — never returned. A busy that outlasts its ceiling is `E_CARD_NEEDS_POWER_CYCLE`; the code and its value stand, and nothing produces it, so testing for it will never match |
 | -7 | `E_IO_ERROR` | General I/O error during read or write |
-| -8 | `E_NO_CARD` | **No card, or a card that does not respond: if a card is inserted, power-cycle it.** The card did not answer any of init's CMD0s, and this driver session has no history of a write that ended with the card busy (see `E_CARD_WEDGED`). An empty socket reads this way; so does a card that stopped answering for another reason, including a card that was wedged before this session started or in a way this session did not witness. The driver cannot tell these apart: on the P2 Edge's microSD socket the chip-select pin (P60) is also the on-board flash's clock, so there is no card-detect line to read, and a pin-level test of the data line reads an empty socket and a wedged card alike |
+| -8 | `E_NO_CARD` | **No card, or a card that does not respond: if a card is inserted, power-cycle it.** The card did not answer any of init's CMD0s, and the driver's card state is not `CST_NEEDS_POWER_CYCLE` (see `E_CARD_NEEDS_POWER_CYCLE`). An empty socket reads this way; so does a card that stopped answering for another reason, including a card left busy before this session started or in a way this session did not witness. The driver cannot tell these apart: on the P2 Edge's microSD socket the chip-select pin (P60) is also the on-board flash's clock, so there is no card-detect line to read, and a pin-level test of the data line reads an empty socket and a card that holds its line alike |
 | -9 | `E_BAD_PIN_CONFIG` | A pin number above 63, or SPI pins too far apart: SCK must be within 3 pins of both MOSI and MISO (the smart pins take their inputs from a neighbour up to 3 pins away) |
 | -10 | `E_NOT_SUPPORTED` | The card was asked and would not do it: it refused the command, or took it and then misbehaved. Distinct from `E_BAD_RESPONSE`, which means the card answered wrongly rather than declined |
-| -11 | `E_CARD_WEDGED` | The card stopped answering after a write left it busy. It comes from the session's history: `mount()` and `initCardOnly()` return it **instead of** `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with anything but idle gets), and a read or write whose card gives no answer returns it instead of `E_TIMEOUT` or `E_BAD_RESPONSE`, when this driver session had a card that answered (a mount or `initCardOnly()` succeeded), a write then ended with the card still busy past its timeout, and the card has not answered CMD0 with idle, or delivered a sector, since. **What to do: `unmount()` then `mount()` or `initCardOnly()`, which initialises the card again, and if it still returns `E_CARD_WEDGED`, power-cycle the card (not reseat it); then treat the volume as possibly inconsistent and check it (the fsck utility)**, because the write that caused it may not have landed. See *When a card wedges* below |
+| -11 | `E_CARD_NEEDS_POWER_CYCLE` | The card could not be returned to a known state: a busy line outlasted its ceiling, a recovery failed, the retry after a recovery failed again, or a command's recovery budget ran out. It comes from the driver's own card state (`cardState()` reads `CST_NEEDS_POWER_CYCLE`): `mount()` and `initCardOnly()` return it **instead of** `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with anything but idle gets), and a read or write whose card gives no answer returns it instead of `E_TIMEOUT` or `E_BAD_RESPONSE`, while the state stands. `stop()` returns it when the card was not left idle. `E_CARD_WEDGED` is its former name, the same value. **What to do, handled once as for a pulled card: `unmount()` (in this state it sends the card nothing), remove power from the card (reseating alone does not help), then `mount()` or `initCardOnly()` again; then treat the volume as possibly inconsistent and check it (the fsck utility)**, because the write that caused it may not have landed. See *When the card needs a power cycle* below |
 
 ### Filesystem level (-20 … -26)
 
@@ -548,7 +549,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 |---|---|---|
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted; also any queued call made with no driver session running, such as `setDate()` before `start()` or after `stop()` (it sets nothing), or `getDate()` then (it returns the mount default) |
 | -49 | `E_DIR_FULL` | Directory has no free entry slot and is at its size limit (65,536 entries), so it cannot grow. A full directory below the limit grows when a create needs room; one that needs a cluster the volume lacks returns `E_DISK_FULL`. **The path is valid** — there is simply nowhere to put the new entry. Distinct from `E_FILE_NOT_FOUND`, which means the path was not found. `setVolumeLabel()` returns it when the root has no label entry and is full at its size limit. |
-| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). Testing for it will never match. |
+| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_CARD_NEEDS_POWER_CYCLE`, `E_BAD_RESPONSE`, `E_TIMEOUT`, `E_IO_ERROR`). Testing for it will never match. |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or the volume's boot sector describes a geometry the driver cannot mount: a FAT count other than 2, a sectors-per-cluster that is not a nonzero power of 2, **a root directory cluster that is not a cluster of the volume, or whose FAT entry is free, marked bad or links outside the volume** (a root may start at any cluster of the volume, not only 2), an MBR partition entry that starts at sector 0 (the MBR's own sector), a total sector count larger than the MBR partition the volume sits in, or one that leaves no data cluster or describes more clusters than the FAT has cells for, or a boot sector that breaks a FAT32 rule: a reserved sector count of 0, a boot signature other than $55,$AA at bytes 510/511, a filesystem version other than 0:0, a nonzero root entry count, 16-bit total sector count or 16-bit FAT size, or `BPB_ExtFlags` bit 7 set (FAT mirroring disabled, one FAT live) |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo signatures invalid; the free-space hint cannot be updated |
@@ -559,36 +560,65 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 `E_BAD_CHAIN` and `E_STACK_OVERFLOW` both mean *the driver's own state is wrong*, not that
 the card failed. Treat them as reasons to stop and investigate, not to retry.
 
-#### When a card wedges (`E_CARD_WEDGED`, -11)
+#### When the card needs a power cycle (`E_CARD_NEEDS_POWER_CYCLE`, -11)
 
-`E_CARD_WEDGED` means the card stopped answering after a write left it busy, and comes from the
-session's history of that write.
+`E_CARD_NEEDS_POWER_CYCLE` means the driver could not return the card to a known state. It
+comes from the driver's own record of the card (`cardState()`), and it is the one card-level
+condition an application handles by changing something outside the driver: power.
 
-**A failed call returns its own error, and the next call starts afresh.** Every wait the driver
-makes on the card is bounded: a command's R1, a read's start token, a write's busy, a streamer
-burst. A call that meets a fault returns that fault's error (`E_TIMEOUT`, `E_BAD_RESPONSE`,
-`E_CRC_ERROR`, `E_IO_ERROR` and so on), raises CS, and the next call talks to the card as it
-would have. The only recovery inside the failed call is on the line: the transaction ends with
-CS raised and one byte clocked, and a write whose burst expired, which got no data response, or
-whose busy wait ran out, or a read whose stop went unanswered, first clocks the card with CS
-high (80 clocks or more). That ends nothing on the card: a card left inside a transfer may still
-be in it at the next call. The driver runs no recovery of its own between calls. A card that a fault has left
-out of step answers the next call wrongly or not at all, and that call returns its own error in
-turn. `unmount()` then `mount()` (or `initCardOnly()`) initialises the card again from CMD0.
+**The driver ends and recovers inside the call.** Every wait the driver makes on the card is
+bounded: a command's R1, a read's start token, a write's busy, a streamer burst. A call that
+meets a fault which leaves the card not idle ends what the card may be doing with one bounded
+step (a stop, a busy wait and a status check; a block a write may have partly clocked is
+finished with a deliberately wrong CRC), re-initialises the card, proves it with a status
+check and a read of a known sector, and runs the call once more. The mount, the handles and the
+caches survive it. The caller sees the second attempt's status, and sees an error only when
+that attempt fails too. A call that failed for a reason of its own (a CRC error after the
+existing CRC retries, a rejected block, a request out of range) keeps its code and is not
+retried. `getRecoveryCounts()` shows how many recoveries were proven and how many failed, and
+how many operations were repeated; a recovery that worked is otherwise invisible.
+
+**The card states.** `cardState()` returns `state, reason`:
+
+| state | meaning |
+|---|---|
+| `CST_READY` | the last transaction ended and its end was confirmed |
+| `CST_UNCONFIRMED` | an end could not confirm that the card is idle; it lasts only until the call's recovery runs, so an application does not see it between calls |
+| `CST_NEEDS_POWER_CYCLE` | a recovery failed, a busy line outlasted its ceiling, the retry after a recovery failed again, or the command's recovery budget ran out |
+
+The reason is one of the `CSRN_*` codes (the stop that was not confirmed, a data phase left in
+an unknown place, a busy ceiling, a failed re-initialisation, a failed proof, a failed retry, an
+R1 of `$01` mid-session, the hand-back's abandoned write, a spent budget); it is `CSRN_NONE`
+while the state is `CST_READY`. The state is only raised by a fault and lowered by a proven
+recovery or a fully successful initialisation.
+
+**What a call in `CST_NEEDS_POWER_CYCLE` does.** It sends the card no frame. An ordinary call
+takes one line sample (one `$FF` clocked with CS low, which no card takes as a command or as data):
+if the card has released the line, the driver tries a recovery and the call goes on when it is
+proven; if the line is still held, the call returns `E_CARD_NEEDS_POWER_CYCLE` at once.
+`mount()` and `initCardOnly()` take no sample and run the full initialisation (a card that has
+just been power-cycled is still in SD mode until CMD0, and a sample cannot tell it from a busy
+one), so the remedy below works on a card that has just been powered. `unmount()` in the state
+frees every handle (data a handle had not written is lost, and the call says so by returning
+`E_CARD_NEEDS_POWER_CYCLE`), drops the caches and sends the card nothing.
 
 **What the driver notes in the card's traffic.** The driver takes the replies by the rules it
 has always used, and records three unusual ones without changing what the call returns:
 - an R1 is the first byte after the command with bit 7 clear. A byte with bit 7 set before it is
   passed over, and recorded when it is not `$FF` (`RF_OFF_GRID`). A card that sends one such byte
   before every R1 is read correctly and needs no flag;
-- the CMD12 stop of a multi-block read whose reply was not a clean R1 while every sector arrived:
-  the read stands (`RF_READ_STOP`);
+- the CMD12 stop of a multi-block read whose reply was not a clean R1 while every sector arrived
+  (`RF_READ_STOP`): the read does not stand on a stop that cannot be confirmed; it fails on its
+  path 3, the card is recovered and the read is made once more;
 - a byte after a read counted with CMD23 that says the card was still sending: CMD23 is not used
   again in the session (`RF_CMD23_STRAY`).
 
 Before each command the driver also looks at the byte the line gives with CS low: a busy level
-is waited out, for up to 500 ms (specification 7.2.4: a selected busy card rejects every
-command), and the command is then sent in every case.
+is waited out, for up to the busy ceiling (2000 ms by default; specification 7.2.4: a selected
+busy card rejects every command), and the command is sent only once the line is released. A
+line that stays held to the ceiling leaves the card in `CST_NEEDS_POWER_CYCLE` with no frame sent,
+and a byte that shows the card is sending, not holding busy, raises `CST_UNCONFIRMED` and sends no
+frame.
 
 `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) reports the last thing noted: which, the command, the
 byte, how many since the last init, and how many commands found the line busy and waited.
@@ -606,29 +636,34 @@ as `cmd25FailStatus()` reads it) and `lastRawSectorCount()` stops before that bl
 resumed `CMD25` that fails returns its own code (`E_TIMEOUT`, or `E_WRITE_REJECTED` when the
 card refuses it), with the count including the block that landed. A block answered `$0D` (a write error, the card's own
 fault) is never sent again: the write returns `E_WRITE_REJECTED`. When no R1 comes after the CMD12,
-or the busy does not end, the card is also deselected and given clocks with CS high, and no
-status check follows. A multi-block write whose every block was accepted ends with the `$FD` stop
+or its R1 is not `$00` or `$04`, the end is not confirmed and the card state is raised; when the
+busy does not end by the ceiling the card is left in `CST_NEEDS_POWER_CYCLE`; no status check
+follows either. A multi-block write whose every block was accepted ends with the `$FD` stop
 token, and so does one that ends on a block the card answered with anything but `$0B` or `$0D`.
 
-**The session's history.** A card that goes busy in the middle of a write and never releases walks
-`-6 E_CARD_BUSY` → `-3 E_BAD_RESPONSE` → `-8 E_NO_CARD` → `-8 …`. The driver recognizes that from
-its own record of the session and says so, as below.
+**The card state and the busy ceiling.** A card that goes busy in the middle of a write and
+never releases is met first by the write's own busy wait. The wait gives up at the busy ceiling
+(2000 ms by default; `getBusyCeiling()` reads it, `setBusyCeiling()` sets it between 2000 and
+60000 ms, and `start()` returns it to the default), the card state goes to
+`CST_NEEDS_POWER_CYCLE`, and the call returns `E_CARD_NEEDS_POWER_CYCLE`. A busy that runs past
+the specification's figure (250 ms, 500 ms on SDXC) but ends before the ceiling is a slow
+card, not a failed one; the driver counts it and goes on.
 
-- **How it is recognized.** From the driver's own session history, never from a pin level (an
-  empty socket and a wedged card read alike on the MISO line, and a pin-level detector measured
-  backwards): a write ended with the card still busy past its timeout (a write is only possible
-  after a `mount()` or `initCardOnly()` succeeded in the session), and the card has not answered
-  CMD0 with idle, or completed a sector transfer, since.
-- **What changes.** In that state `mount()` and `initCardOnly()` return `E_CARD_WEDGED` where
-  they would return `E_NO_CARD` (the card silent) or `E_BAD_RESPONSE` (a CMD0 reply that was not
-  idle). `error()` agrees. The state clears when CMD0 is answered idle or a sector transfer
-  completes, and nothing else clears it (a retry or a re-init that gets no idle answer does
-  not). `stop()` ends it: a new session starts with no history, so an empty socket at power-up
-  is never called wedged and a silent card with no write behind it is still `E_NO_CARD`.
-- **What to do.** First initialise the card again: `unmount()` followed by `mount()` (or
-  `initCardOnly()`) starts it from CMD0. If the card still returns `E_CARD_WEDGED`, **power-cycle the card (not reseat it)**. Then treat the volume as
-  possibly inconsistent and check it with the fsck utility, because the write that caused it may
-  not have landed.
+- **How it is recognized.** From the driver's own card state, never from a pin level (an empty
+  socket and a card that holds its line read alike on the MISO line, and a pin-level detector
+  measured backwards).
+- **What changes.** In that state `mount()` and `initCardOnly()` return
+  `E_CARD_NEEDS_POWER_CYCLE` where they would return `E_NO_CARD` (the card silent) or
+  `E_BAD_RESPONSE` (a CMD0 reply that was not idle). `error()` agrees. Only a proven recovery or
+  an initialisation that fully succeeded lowers the state; a retry that gets no idle answer
+  does not. `start()` keeps the state, so a new session meets it at its first call that reaches
+  the card, and an empty socket at power-up, with no write behind it, is still `E_NO_CARD`.
+- **What to do.** Call `unmount()` (it sends the card nothing in this state), **remove power
+  from the card (reseating alone does not help)**, then `mount()` (or `initCardOnly()`) again;
+  its full initialisation lowers the state. Then treat the volume as possibly inconsistent and
+  check it with the fsck utility, because the write that caused it may not have landed. A call
+  that the driver refuses in the state returns `E_CARD_NEEDS_POWER_CYCLE` with nothing sent; the
+  application handles it once, as it handles a pulled card.
 - **A card removed during a write reads the same**, and the remedy, power, is the same.
 - **What the specification says, and does not.** SD Physical Layer Simplified Specification 9.10
   §4.2.1: CMD0 sets a card to Idle State regardless of its current state, but "Cards in Inactive
@@ -640,18 +675,45 @@ its own record of the session and says so, as below.
   stronger is claimed.
 - **A read or write in this state.** While the state stands, a read or write whose card gives no
   usable answer (no R1, start token or data response, or the line held low where one was awaited)
-  returns `E_CARD_WEDGED` instead of `E_TIMEOUT` or `E_BAD_RESPONSE`, and `error()` agrees. The
-  first call after the busy timeout is often a read that meets the held-low line and would have
-  returned `E_BAD_RESPONSE` (-3). Only that case changes: a session without the history keeps
-  both codes, and a failure where the card did answer (a CRC refusal, a rejected block, a real
-  error token) or a streamer expiry keeps its own code. `readSectorsRaw()` is not covered for the
-  held-low case: it reports it as `E_IO_ERROR`. A completed transfer clears the state. The same rule applies to a file handle: a `readHandle()` or `writeHandle()` the silent
-  card left unanswered latches `E_CARD_WEDGED` in `handleError()` (and in the handle's first-failure
-  record that `closeFileHandle()` reports), and a read that transferred nothing returns it. A
-  flush the driver makes on its own, the background idle flush included, records the same code
-  for `lastFlushError()` and for the handle's close.
-- **What does not start it.** A busy timeout during a read, an erase, or any command that is not
-  a write is not this state.
+  returns `E_CARD_NEEDS_POWER_CYCLE` instead of `E_TIMEOUT` or `E_BAD_RESPONSE`, and `error()`
+  agrees. Only that case changes: with the state `CST_READY` the driver keeps both codes, and a
+  failure where the card did answer (a CRC refusal, a rejected block, a real error token) or a
+  streamer expiry keeps its own code. `readSectorsRaw()` is not covered for the held-low case: it
+  reports it as `E_IO_ERROR`. The same rule applies to a file handle: a `readHandle()` or
+  `writeHandle()` the silent card left unanswered latches `E_CARD_NEEDS_POWER_CYCLE` in
+  `handleError()` (and in the handle's first-failure record that `closeFileHandle()` reports), and
+  a read that transferred nothing returns it. A flush the driver makes on its own, the
+  background idle flush included, records the same code for `lastFlushError()` and for the
+  handle's close; in the state the idle flush sends nothing and takes no sample.
+- **What reaches the state.** A busy wait of any class that reaches its ceiling with the line
+  held (a write's, the busy after a stop, a line held before a command, the busy `stop()` waits
+  out), a recovery whose re-initialisation or proof failed, a retry that left the card
+  unconfirmed again, and a command whose recovery budget (twice the busy ceiling plus 12 s, per
+  call) ran out. A card that answers a CMD0 with an R1 of `$01` in the middle of a session was
+  reset under the driver: that raises `CST_UNCONFIRMED`, and the call's recovery follows.
+
+**Reading the driver's record of the card.** These are pure accessors: they issue no command,
+leave `ERROR()` as it was, and answer with the worker stopped.
+
+| call | returns |
+|---|---|
+| `cardState()` | `state, reason`: the `CST_*` state and the `CSRN_*` reason |
+| `getRecoveryCounts()` | recoveries proven, recoveries failed, operations repeated, since `start()` |
+| `getRecoveryDetail()` | the finer counts: gate recoveries and refusals, retries that failed, budgets that ran out, status checks skipped, proofs with no reference, recoveries that continued at default speed, initialisations that took a card out of `CST_NEEDS_POWER_CYCLE` |
+| `getLastRecovery()` | the reason that called for the last recovery, the step it ended at, its status, and what its high-speed restore returned; readable after the state is `CST_READY` again |
+| `getLongestWaitMs(waitClass)`, `getLastWaitMs(waitClass)` | the longest and latest wait of a class (`WC_READ_TOKEN`, `WC_WRITE_BUSY`, `WC_STOP_BUSY`, `WC_PRESELECT`, `WC_INIT_READY`, `WC_HANDBACK`), in whole milliseconds; -1 for a class that does not exist |
+| `getOverSpecCount(waitClass)` | waits past the specification's figure (the mark), and waits that reached the ceiling |
+| `clearWaitRecords()` | zeroes the wait records and the recovery counts, so a long run can read a window; a queued command, `SUCCESS` or the usual worker errors |
+| `getBusyCeiling()`, `setBusyCeiling(ms)` | the ceiling of the write, stop, preselect and hand-back waits (2000 ms by default; 2000 to 60000 accepted, otherwise `E_INVALID_PARAM`) |
+| `lastHandBackStatus()` | what `stop()`'s hand-back ended as: `SUCCESS`, the code of the first step that failed, or `HAND_BACK_NOT_RUN` (1) before the session's first stop; valid after `stop()` returned |
+
+**`stop()` returns the hand-back's outcome.** `stop()` returns the final unmount's failure if
+there was one, and otherwise the hand-back's status: `SUCCESS` when the card was left idle,
+`E_CARD_NEEDS_POWER_CYCLE` when it was not (the card still held its line, or a busy reached its
+ceiling and the CMD0 that followed abandoned a write). A caller that discards the return does not
+learn that the card needs power removed; the demo programs and the utilities check it.
+- **What does not start it.** A busy timeout during an erase, or any command that is not a write
+  and not one of the waits above, is not this state.
 
 `E_METADATA_PROTECTED` is different from both: **nothing is wrong.** The card is fine, the
 driver is fine, and the call you made is a supported one. It means only that a filesystem is

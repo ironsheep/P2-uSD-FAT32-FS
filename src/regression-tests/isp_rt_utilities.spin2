@@ -127,6 +127,10 @@ CON
   ' Kept as a named constant rather than a bare -2 so the two files can be grepped together.
   NO_STACK_INSTRUMENTATION = -2
 
+  ' Mirrors micro_sd_fat32_fs.E_NOT_MOUNTED, the status probeCardIdle() answers with no session:
+  ' the probe was not made and counts as not probed (see declareCardProbe()).
+  PROBE_NO_SESSION = -20
+
   ' *** NEWCOG'S CHOICE (P2KB documents none; this is the hardware's behaviour). *** A NEWCOG
   ' launch takes a free cog whose even/odd pair partner is running, the lowest such; when no
   ' free cog has a running partner, it takes the lowest free cog. The choice does not depend on
@@ -499,6 +503,21 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   expBare           LONG    -1
   fixedAsserts      LONG    0
   fixedBare         LONG    0
+
+  ' The end-of-test card probe (declareCardProbe()): the driver's check of the card on the wire,
+  ' made as each test after the first opens, for the test before it, and scored once at the totals.
+  ' Written by the suite cog (probeCog) and read by the observer once the suite cog is done, so it
+  ' is no part of the ledger block the observer fingerprints, and none of it is a test or a check.
+  probeMethod       LONG    0            ' Pointer to the driver's probeCardIdle(), 0 = none declared (or declared absent)
+  probeCog          LONG    -1           ' The cog that declared it and the only one that probes
+  probeDeclared     LONG    0            ' declareCardProbe() calls accepted
+  probeRan          LONG    0            ' Probes that answered, a test's card checked
+  probeSkipped      LONG    0            ' Probes that found no session (the driver's E_NOT_MOUNTED): not probed
+  probeFailed       LONG    0            ' Probes that did not answer as expected
+  probeFirstTest    LONG    0            ' The test the first failed probe was for
+  probeFirstStatus  LONG    0            ' Its status
+  probeFirstDetail  LONG    0            ' Its detail
+  probeExpect       LONG    0            ' The status the next probe must answer (0 = SUCCESS), set by expectCardProbe()
 
   ' The open test's records as endCheckRecord() closed them (see endCheckRecord()).
   recordsEnded      LONG    0            ' Records closed so far
@@ -1059,6 +1078,7 @@ PUB startTest(pTestDescription)
 
     initIfNotAlready()
     showSubTestResults()
+    probePriorTest()
     subTestPer := 1     ' reset AFTER the flush so the prior test scores with its own divisor
     subTestRecords := 1
     recordsEnded := 0
@@ -1281,6 +1301,14 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
     ' Every cog the run started has ended by now: the driver's worker at the suite's closing stop(),
     ' the suite's own cogs when it reaped them. One still running adds a failure (checkCogsEnded()).
     failCount += checkCogsEnded()
+
+    ' The card, checked on the wire as each test after the first opened (declareCardProbe()), is
+    ' scored once, here, and outside every count: a clean probe adds nothing to the passes, and one
+    ' or more failed probes add one failure.
+    if probeMethod <> 0
+      noteValues5(@"* CARD PROBE: %u probed, %u failed (first after test #%u: %d %x)", probeRan, probeFailed, probeFirstTest, probeFirstStatus, probeFirstDetail)
+      if probeFailed > 0
+        failCount++
 
     ' The clock once more, at the end: a clock word changed during the run fails here as well as
     ' on the tick lines the host reads. A suite that declared a change (declareClockChange()) ends
@@ -1647,6 +1675,52 @@ PUB declareClockChange(otherHz)
         return
     clkDeclaredHz := otherHz
     noteValues2(@"* CLOCK CHANGE DECLARED: other_hz=%u build_hz=%u", otherHz, RT_CLKFREQ)
+
+PUB declareCardProbe(pProbe)
+'' Declare the driver's check of the card on the wire, from the suite cog once, before the suite's
+'' second test opens (the suites do it at the top of their body, where the pointer needs no running
+'' driver)
+''
+'' @param pProbe - the driver's probeCardIdle() as a method pointer (@sd.probeCardIdle), inside
+''                 #ifdef SD_INCLUDE_TEST_HOOKS; 0 in a build without the hooks, which has no probe
+''
+'' From then on startTest() of test n, for n of 2 or more, calls the probe for test n-1: the probe
+'' answers (status, detail), and the status must be SUCCESS, or the one expectCardProbe() named for
+'' this probe. An answer of E_NOT_MOUNTED (PROBE_NO_SESSION: no worker, or no session) is a test
+'' that left no session to probe, and counts as not probed. A test that is NOT RUN or skipped sent
+'' nothing, so the probe after it checks the card the test before it left. The last test of a suite
+'' is its scored unmount and stop(), which is not probed. The probe is made by the declaring cog
+'' only. It is no test and no check: at the totals ShowTestEndCounts() prints "* CARD PROBE: <p>
+'' probed, <f> failed (first after test #<n>: <status> <detail>)" and adds one failure when f is
+'' above 0, and a clean probe adds nothing, so no suite's declared counts move.
+''
+'' With pProbe 0 it prints "* CARD PROBE: none build=SD_INCLUDE_TEST_HOOKS", which the host fails
+'' when the build's -D set holds the symbol (tools/lib_verdict.sh). A second call, or one made after
+'' a second test opened, is refused, prints no declaration and fails the open test once; the first
+'' declaration stands.
+
+    initIfNotAlready()
+    noteScorer()
+    probeDeclared++
+    if probeDeclared > 1 OR numberTests > 1
+        noteValues2(@"  CARD PROBE DECLARATION REFUSED: call %u after %u test(s); it is made once, from the suite cog before the second test opens", probeDeclared, numberTests)
+        failCurrentTest(@txtWhyDeclare, @txtTitleDeclare)
+        return
+    if pProbe == 0
+        note(@"* CARD PROBE: none build=SD_INCLUDE_TEST_HOOKS")
+        return
+    probeMethod := pProbe
+    probeCog := cogid()
+
+PUB expectCardProbe(status)
+'' Name the status the next probe must answer, from a test that leaves the card in
+'' CST_NEEDS_POWER_CYCLE on purpose, before it closes
+''
+'' @param status - the status the next probe answers (the driver's E_CARD_NEEDS_POWER_CYCLE)
+''
+'' The expectation is spent by the next probe, whatever it answers, so it never reaches a later test.
+
+    probeExpect := status
 
 PUB noteCard(pName, hasMask, lacksMask) | code
 '' Record what the card in the socket is known to have and to lack, from the card table, so a
@@ -3698,6 +3772,31 @@ PRI noteRefusedResult(executed, declared)
 ' @param declared - The sub-checks the test declared, records times checks
 
     noteValues2(@"  Sub-Test Results: refused [exec=%u decl=%u]", executed, declared)
+
+PRI probePriorTest() | status, detail, want
+' The card check of the test before the one opening (declareCardProbe()): called by startTest()
+' on the declaring cog, once a test exists. It reads the wire and prints nothing; the totals
+' score it.
+'
+' @local status - What the probe answered
+' @local detail - The probe's detail word
+' @local want - The status this probe had to answer
+
+    if probeMethod == 0 OR numberTests < 1 OR cogid() <> probeCog
+        return
+    want := probeExpect
+    probeExpect := 0
+    status, detail := probeMethod() : 2
+    if status == PROBE_NO_SESSION
+        probeSkipped++
+        return
+    probeRan++
+    if status <> want
+        if probeFailed == 0
+            probeFirstTest := numberTests
+            probeFirstStatus := status
+            probeFirstDetail := detail
+        probeFailed++
 
 PRI noteArgs(pFormat, pValues, nValues) | pLine, pOut, pLimit, ch, nextArg, value, pText, bDone, bCut
 ' Build one line from a format and the values it names (see noteValue()), then print it. A line

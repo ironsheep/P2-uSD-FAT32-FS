@@ -68,7 +68,7 @@
 '' any other card, tests 25, 28, 29 and the closing test do not assume what the card will do:
 '' the answer is judged against the setter's contract, SUCCESS with checking now as asked, or
 '' E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT with checking as it was and ERROR() naming the
-'' status. A status outside those four, E_CARD_WEDGED and E_NOT_MOUNTED
+'' status. A status outside those four, E_CARD_NEEDS_POWER_CYCLE and E_NOT_MOUNTED
 '' (which the setter also documents) included, fails on every card. Test 33
 '' runs where the driver's getCmd23Supported() is TRUE; the table's
 '' CMD23 answer is stated to the framework, so a NOT RUN on a card the table records CMD23 working
@@ -269,6 +269,8 @@ CON
      '   CRC16 example (section 4.5, page 94): 512 bytes of $FF -> $7FA1
      SPEC_R1_ILLEGAL_CMD    = $04
      SPEC_R1_CRC_ERROR      = $08
+     SPEC_R1_ERASE_RESET    = $02
+     SPEC_R1_START_BIT      = $80
      SPEC_CMD_SEND_IF_COND  = 8
      SPEC_CMD_READ_SINGLE   = 17
      SPEC_CMD_WRITE_BLOCK   = 24
@@ -332,7 +334,7 @@ CON
      ' limb that releases before the driver's ceiling and in the one that outlasts it, and the byte
      ' a card streaming data could send, which is no held-low line
      INIT_HELD_MS      = 40
-     INIT_PAST_MS      = 700
+     INIT_PAST_MS      = 2_400                                                  ' past the busy ceiling's default (2000 ms) with margin; setTestInitLine() holds at most 10000 ms
      INIT_STREAM_BYTE  = $3C
 
 ' SD_INCLUDE_ALL does not imply TEST_HOOKS -- this suite
@@ -477,7 +479,7 @@ crcScratchSec   LONG    0
 ' request the gate made succeeded. A failed request is scored at the gate and ends the run there.
 scratchReadStatus LONG  0
 
-' The first call that returned E_CARD_WEDGED, as latchLost() keeps it: the call's name (0 while
+' The first call that returned E_CARD_NEEDS_POWER_CYCLE, as latchLost() keeps it: the call's name (0 while
 ' none has), and the card sector it addressed (-1 for a CMD59). Once set, cardLostBefore() stops the run.
 cardLostCall    LONG    0
 cardLostSector  LONG    0
@@ -494,12 +496,12 @@ CON { suite declaration }
   ' source; the first transcript after a change, of a run on a card that runs everything (one
   ' the card table holds, with a scratch sector in the data area), confirms them. Test by test:
   ' 2: 2, 3: 2, 4: 3, 6: 6, 7: 5, 8: 2, 9: 7, 10: 11, 11: 5, 12: 4, 15: 17, 23: 6, 24: 3, 25: 10,
-  ' 26: 2, 31: 4, 32: 6, 36: 2, 37: 2 and the closing test 38: 5 -- 104.
+  ' 26: 2, 31: 4, 32: 6, 36: 2, 37: 2, 38: 10 and the closing test 39: 5 -- 114.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not in cardDependentTests,
   ' to utils.declareScores(): every test of this suite that is not on the list scores by
   ' sub-check records, and the suite makes no bare recordPass() or recordFail() call.
-  EXPECT_TESTS         = 38
-  EXPECT_FIXED_CHECKS  = 104
+  EXPECT_TESTS         = 39
+  EXPECT_FIXED_CHECKS  = 114
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
@@ -515,7 +517,7 @@ DAT { suite declaration }
 '     could not read or a card-size query the driver failed (before test 5), a failed re-init
 '     after test 5, and a failed restoreRawSession() in the command-rejection and init-refusal
 '     groups each end the run. No test but the closing test opens after it, and the closing test
-'     then opens at a number other than 38;
+'     then opens at a number other than 39;
 '   - a failed read of the card's CID is one scored test before test 1, and the run goes on with
 '     the card unknown to the table, so every test after it opens one number later than listed;
 '   - a failed multi-block reference read is one scored test in place of tests 9, 10 and 11, and
@@ -736,6 +738,11 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
     sd.setTestLineTiming(sd.LT_NO_TOKEN_GAP | sd.LT_BARE_DESELECT)  ' the whole run without the gap byte before a write token or the byte after a transaction's end
     utils.note(@"  line timing: no token gap, bare deselect (OLD_LINE_TIMING)")
 #endif
+#ifdef SD_INCLUDE_TEST_HOOKS
+    utils.declareCardProbe(@sd.probeCardIdle)           ' the card is checked on the wire as each test opens
+#else
+    utils.declareCardProbe(0)
+#endif
     runTests()
     bWorkerRuns := utils.workerRunning() <> 0
     if bWorkerRuns
@@ -822,7 +829,7 @@ PRI sendCmd59(bRequest) : status, errCode, bBefore, bAfter
     bAfter := sd.commandCRCChecking()
 
 PRI latchLost(status, pCall, sector) : keep
-' Pass a raw read, write or CMD59 call's status through, and keep the first E_CARD_WEDGED one for
+' Pass a raw read, write or CMD59 call's status through, and keep the first E_CARD_NEEDS_POWER_CYCLE one for
 ' cardLostBefore(): a card that answered it does not answer the calls after it, and each of those
 ' waits out its timeout.
 '
@@ -832,22 +839,22 @@ PRI latchLost(status, pCall, sector) : keep
 ' @returns keep - status, unchanged
 
     keep := status
-    if status == sd.E_CARD_WEDGED AND cardLostCall == 0
+    if status == sd.E_CARD_NEEDS_POWER_CYCLE AND cardLostCall == 0
         cardLostCall := pCall
         cardLostSector := sector
 
 PRI cardLostBefore(pLastRun, pNext) : bLost
-' Whether a call of the suite has returned E_CARD_WEDGED: if one has, print one line that names it
+' Whether a call of the suite has returned E_CARD_NEEDS_POWER_CYCLE: if one has, print one line that names it
 ' and the test or group that ran last, and the caller ends the run there, so the closing test
 ' hands the session back and the run does not wait out the timeout of every call that follows.
 '
 ' @param pLastRun - the title of the test or group that has just run, where the card was lost
 ' @param pNext - the title of the test or group the run stops before
-' @returns bLost - TRUE when a call returned E_CARD_WEDGED
+' @returns bLost - TRUE when a call returned E_CARD_NEEDS_POWER_CYCLE
 
     bLost := cardLostCall <> 0
     if bLost
-        utils.noteValues4(@"  [card wedged] the card answered E_CARD_WEDGED (-11) at %s (card sector %d, -1 = none), in or just after: %s; the rest of the suite is not run, from: %s", cardLostCall, cardLostSector, pLastRun, pNext)
+        utils.noteValues4(@"  [card needs a power cycle] the card answered E_CARD_NEEDS_POWER_CYCLE (-11) at %s (card sector %d, -1 = none), in or just after: %s; the rest of the suite is not run, from: %s", cardLostCall, cardLostSector, pLastRun, pNext)
 
 PRI driverRefusesCmd59(bRequest) : bRefuses
 ' Whether the setter refuses this request itself and sends nothing: an enable on a card flagged
@@ -863,9 +870,10 @@ PRI cmd59Holds(bRequest, bBefore, status, errCode, bAfter) : bHolds
 ' Whether one real CMD59 was answered as setCommandCRCChecking() documents. For a request the
 ' driver refuses itself: E_NOT_SUPPORTED, with checking as it was. For a CMD59 it sends, whatever
 ' the card does: SUCCESS (a clean R1) with checking now as asked, or E_CRC_ERROR (refused on its
-' CRC-7), E_NOT_SUPPORTED (refused with a fatal bit) or E_TIMEOUT (no R1) with checking as it was;
-' ERROR() names the status on every one. Any other status is not accepted: E_CARD_WEDGED (a reply
-' did not come under a standing wedge history) and E_NOT_MOUNTED, which the setter also documents, are failures of the run here, and so is a
+' CRC-7), E_NOT_SUPPORTED (refused with a fatal bit), E_TIMEOUT (no R1) or E_BAD_RESPONSE (an R1 that
+' is no clean answer: the idle one, or a value with no refusal bit the setter names) with checking as it was;
+' ERROR() names the status on every one. Any other status is not accepted: E_CARD_NEEDS_POWER_CYCLE (the
+' card state is CST_NEEDS_POWER_CYCLE and no reply came) and E_NOT_MOUNTED, which the setter also documents, are failures of the run here, and so is a
 ' status the setter does not document.
 '
 ' @param bRequest - the state asked for
@@ -879,7 +887,7 @@ PRI cmd59Holds(bRequest, bBefore, status, errCode, bAfter) : bHolds
         bHolds := status == sd.E_NOT_SUPPORTED AND errCode == status AND (bAfter <> 0) == (bBefore <> 0)
     elseif status == sd.SUCCESS
         bHolds := errCode == status AND (bAfter <> 0) == (bRequest <> 0)
-    elseif status == sd.E_CRC_ERROR OR status == sd.E_NOT_SUPPORTED OR status == sd.E_TIMEOUT
+    elseif status == sd.E_CRC_ERROR OR status == sd.E_NOT_SUPPORTED OR status == sd.E_TIMEOUT OR status == sd.E_BAD_RESPONSE
         bHolds := errCode == status AND (bAfter <> 0) == (bBefore <> 0)
     else
         bHolds := FALSE
@@ -926,7 +934,7 @@ PRI scoreCmd59(pCall, bRequest, bBefore, status, errCode, bAfter)
         if driverRefusesCmd59(bRequest)
             utils.evaluateSubValue(status, @"the setter refuses an enable on a CW_NO_CMD_CRC card itself, sending nothing: E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
         else
-            utils.evaluateSubBool(status == sd.SUCCESS OR status == sd.E_CRC_ERROR OR status == sd.E_NOT_SUPPORTED OR status == sd.E_TIMEOUT, @"the status is one the setter answers a CMD59 the card handled with: SUCCESS, E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT (E_CARD_WEDGED and E_NOT_MOUNTED, which it also documents, fail the run)", true)
+            utils.evaluateSubBool(status == sd.SUCCESS OR status == sd.E_CRC_ERROR OR status == sd.E_NOT_SUPPORTED OR status == sd.E_TIMEOUT OR status == sd.E_BAD_RESPONSE, @"the status is one the setter answers a CMD59 the card handled with: SUCCESS, E_CRC_ERROR, E_NOT_SUPPORTED, E_TIMEOUT or E_BAD_RESPONSE (E_CARD_NEEDS_POWER_CYCLE and E_NOT_MOUNTED, which it also documents, fail the run)", true)
         utils.evaluateSubValue(errCode, @"and ERROR() names that status", status)
         utils.evaluateSubBool(bAfter, @"checking reads the state asked for after SUCCESS, and the state it was in after any other status", (status == sd.SUCCESS) ? bRequest : bBefore)
 
@@ -2586,12 +2594,68 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         ifnot restoreRawSession()
             return
 
+    ' A CMD59 answered with an R1 that is neither clean nor a refusal the setter names. Only an R1
+    ' of exactly $00 is a card that took the command; $02 (the erase-reset bit) and $80 (the bit
+    ' that is always 0 in a real R1) carry none of the CRC-7, illegal-command, address or parameter
+    ' bits, so a setter that read only those would take them for a clean answer.
+    if cardLostBefore(@"A collapsed CMD8 refuses the init rather than downgrading the card", @"A CMD59 answered with an R1 that is not exactly $00")
+        return
+    oddR1Cmd59Test()
+
     ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
     sd.clearTestErrors()
 
     debug(" ")
+
+PRI oddR1Cmd59Test() | bBefore, bTarget
+' One test: a CMD59 whose R1 is a value other than $00 that names no refusal is not taken. The R1
+' is forged on CMD59 (the frame is not sent), $02 and then $80, each for one call. The setter
+' returns E_BAD_RESPONSE with ERROR() naming it, commandCRCChecking() reads as it did, and
+' getTestCrcModeKnown() reads FALSE: the card was not shown to be in the mode asked for. The
+' request is the opposite of the state in force where the setter sends it, so a setter that
+' recorded the request would be seen to move the state; on a CW_NO_CMD_CRC card, whose enable the
+' setter refuses without sending, the request is a disable.
+
+    utils.startTest(@"A CMD59 answered with an R1 that is not exactly $00 and names no refusal ($02, $80) returns E_BAD_RESPONSE, leaves checking as it was and leaves the card's CRC mode not known")
+    utils.setCheckCountPerTest(10)
+    bBefore := sd.commandCRCChecking()
+    bTarget := NOT bBefore
+    if driverRefusesCmd59(bTarget)
+        bTarget := FALSE
+    utils.noteValues2(@"  [cmd59 odd R1] checking before %d, requested %d", bBefore, bTarget)
+    oddR1Arm(SPEC_R1_ERASE_RESET, bTarget, bBefore)
+    oddR1Arm(SPEC_R1_START_BIT, bTarget, bBefore)
+    utils.showSubTestResults()
+
+PRI oddR1Arm(r1, bTarget, bBefore) | status, errCode, used, bAfter, bKnown
+' Force one CMD59's R1 to r1 and score five checks of the setter's answer.
+'
+' @param r1 - the R1 byte forged for the one CMD59
+' @param bTarget - the state the CMD59 asks for
+' @param bBefore - commandCRCChecking() before the call
+' @local status - the setter's status
+' @local errCode - ERROR() straight after the call
+' @local used - forged replies the hook counted
+' @local bAfter - commandCRCChecking() after the call
+' @local bKnown - getTestCrcModeKnown() after the call
+
+    sd.clearTestErrors()
+    sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, r1, 1)
+    status := latchLost(sd.setCommandCRCChecking(bTarget), @"a CMD59", -1)
+    errCode := sd.ERROR()
+    used := sd.getTestErrorCount()
+    bAfter := sd.commandCRCChecking()
+    bKnown := sd.getTestCrcModeKnown()
+    sd.setTestForceR1(-1, 0, 0)
+    sd.clearTestErrors()
+    utils.noteValues5(@"  [cmd59 odd R1] forged R1 %d: status %d, ERROR() %d, checking after %d, mode known %d", r1, status, errCode, bAfter, bKnown)
+    utils.evaluateSubValue(used, @"precondition: the CMD59's R1 was forged once, with an odd value (the frame is not sent)", 1)
+    utils.evaluateSubValue(status, @"a CMD59 whose R1 is not exactly $00 and names no refusal returns E_BAD_RESPONSE (the R1 is the value in the line above)", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(errCode, @"and ERROR() names it", sd.E_BAD_RESPONSE)
+    utils.evaluateSubBool(bAfter, @"and checking is as it was before the request: the CMD59 was not recorded", bBefore)
+    utils.evaluateSubBool(bKnown, @"and the card's CRC mode is not known: the card was not shown to take the command", false)
 
 PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firstStatus, stopsBefore, stops, secondStatus, forcedStatus, bNoAnswer, stopR1, fired, thirdStatus
 ' One test: the read that follows a write refused on every attempt is not left stranded. Some
@@ -2715,9 +2779,9 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
 PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs, bStored
 ' One test of the init's busy check, which runs with the card selected only when the init's first
 ' CMD0 drew an R1 of $00 (a card still programming an earlier write holds the line there): it
-' waits while the line reads $00, up to sd.INIT_BUSY_CEILING_MS, and never on any other byte (a
+' waits while the line reads $00, up to sd.getBusyCeiling() (2000 ms by default), and never on any other byte (a
 ' card left streaming data is stopped by the init's CMD12); the CMD0 retries follow.
-' getLastInitProbe() bits [31..8] report what it waited, in microseconds, counted from the
+' getLastInitProbe() bits [31..8] report what it waited, in whole milliseconds times 1000, counted from the
 ' card's selection, the instant setTestInitLine()'s window starts too.
 '   1. A write whose busy wait is made to run out at once (setTestForceBusyTimeout()), so it
 '      returns while the card may still be programming, then a re-init straight away: the init
@@ -2753,7 +2817,7 @@ PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs,
     utils.initGuard(@writeBuffer_guard)
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_INIT_BUSY)
     sd.setTestForceBusyTimeout(1)
-    writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
+    writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)               ' not latchLost(): E_CARD_NEEDS_POWER_CYCLE (-11) is the status this limb forces, and the re-init below proves the card answers
     sd.setTestForceBusyTimeout(0)
     sd.unmount()                                                                ' ends the raw session; writes nothing
     initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
@@ -2765,7 +2829,7 @@ PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs,
     utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
     bStored := readStatus == sd.SUCCESS AND utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_INIT_BUSY)
     utils.noteValues4(@"  [init busy] after the write whose busy wait ran out (status %d): init %d, busy check waited %u us, read-back %d", writeStatus, initStatus, busyUs, readStatus)
-    utils.evaluateSubValue(writeStatus, @"armed: the write's busy wait runs out at once: E_CARD_BUSY", sd.E_CARD_BUSY)
+    utils.evaluateSubValue(writeStatus, @"armed: the write's busy wait runs out at once: E_CARD_NEEDS_POWER_CYCLE", sd.E_CARD_NEEDS_POWER_CYCLE)
     utils.evaluateSubValue(initStatus, @"the re-init straight after it succeeds", sd.SUCCESS)
     utils.evaluateSubBool(bStored, @"and the write is stored (read back raw)", true)
 
@@ -2776,7 +2840,7 @@ PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs,
     busyUs := sd.getLastInitProbe() >> 8
     utils.noteValues3(@"  [init busy] line held low for %u ms: init %d, busy check waited %u us", INIT_HELD_MS, initStatus, busyUs)
     utils.evaluateSubValue(initStatus, @"held low, then released: the init succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(busyUs >= INIT_HELD_MS * 1000 AND busyUs < sd.INIT_BUSY_CEILING_MS * 1000, @"and the check waited out the hold, short of its ceiling", true)
+    utils.evaluateSubBool(busyUs >= INIT_HELD_MS * 1000 AND busyUs < sd.getBusyCeiling() * 1000, @"and the check waited out the hold, short of its ceiling", true)
 
     ' 3. The line held low past the ceiling
     sd.unmount()
@@ -2785,7 +2849,7 @@ PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs,
     busyUs := sd.getLastInitProbe() >> 8
     utils.noteValues3(@"  [init busy] line held low for %u ms: init %d, busy check waited %u us", INIT_PAST_MS, initStatus, busyUs)
     utils.evaluateSubValue(initStatus, @"held low past the ceiling: the init goes on and succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(busyUs >= sd.INIT_BUSY_CEILING_MS * 1000 AND busyUs < INIT_PAST_MS * 1000, @"and the check stopped at its ceiling, not at the end of the hold", true)
+    utils.evaluateSubBool(busyUs >= sd.getBusyCeiling() * 1000 AND busyUs < INIT_PAST_MS * 1000, @"and the check stopped at its ceiling, not at the end of the hold", true)
 
     ' 4. Data on the line, which is no held-low line
     sd.unmount()
