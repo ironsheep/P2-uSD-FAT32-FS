@@ -1257,6 +1257,8 @@ CON ' the card state, the wait classes and the recovery vocabulary
   RIF_PROOF_COMPARE        = 9
 
   CMD13_R1_STREAM          = -2                                               ' The R1 value sendCmd13Transaction() returns when the line showed a card sending data instead of a reply (-1 is no reply at all)
+  CMD_R1_LOST              = -1                                               ' cmd_r1_ms after a frame that went out, or may have, and drew no R1: the card may have taken the command
+  CMD_NOT_SENT             = -2                                               ' cmd_r1_ms when no frame was sent (the entry gate, the line before the frame, the silent-card hook): the card took nothing
   HS_RESTORE_NOT_RUN       = 1                                                ' getLastRecovery()'s high-speed status when the recovery had no high-speed mode to restore
   HAND_BACK_NOT_RUN        = 1                                                ' lastHandBackStatus() before the session's first stop(): positive, as CSTAT_NOT_CHECKED is
 
@@ -1266,6 +1268,7 @@ CON ' the card state, the wait classes and the recovery vocabulary
   EPISODE_FIXED_MS         = 12_000                                           ' The part of a command's recovery budget that is one recovery's own waits: CMD8's lost replies, the ACMD41 loop, the proof's token and the reply windows, rounded up. The budget is this plus twice the busy ceiling
   HELD_STREAM              = 2                                                ' waitIfHeld()'s status for a byte that is neither released nor a busy: positive, so no `< 0` test takes it for an error
   BUSY_DONE_RUN            = 2                                               ' Consecutive $FF bytes that end a busy wait: a busy that starts one byte late is not taken for done
+  WAIT_MARK_MIN_MS         = 100                                             ' The smallest mark markMs() gives any class (WC_READ_TOKEN's): a wait no longer is over no mark
   READ_TOKEN_FLOOR_MS      = 400                                              ' The shortest a read's start-token wait is allowed to be: four times the 100 ms Physical Layer 4.6.2.1 allows
   INIT_READY_MS            = 4_000                                            ' The ACMD41 loop's ceiling: four times the 1 s Physical Layer 4.2.3 allows
   SDXC_SECTORS             = 67_108_864                                       ' A card of more sectors than this (more than 32 GB) is SDXC
@@ -1613,6 +1616,12 @@ DAT  ' ---- Singleton Control ----
         cmd12_capture                           BYTE    0[16]                    ' Raw byte stream after CMD12 stuff byte (for framing analysis)
 #ifdef SD_INCLUDE_DEBUG
         cmd12_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD12 command transmission (full-duplex)
+        unconf_stop_capture                     BYTE    0[16]                    ' cmd12_capture[] of the last stop judged unconfirmed, kept when later stops overwrite it (getLastUnconfirmedStop())
+        unconf_stop_pre                         BYTE    0[7]                     ' cmd12_pre_capture[] of that stop
+        unconf_stop_len                         BYTE    0                        ' cmd12_capture_len of that stop
+        unconf_stop_r1                          BYTE    0                        ' last_cmd12_r1 of that stop
+        unconf_stop_busy                        BYTE    0                        ' last_cmd12_busy of that stop
+        unconf_stop_count                       LONG    0                        ' Stops judged unconfirmed since start() or clearWaitRecords() (clearRecords())
 #endif
         last_cmd23_r1                           BYTE    0                        ' Last R1 from CMD23 (SET_BLOCK_COUNT): $00=accepted, $FF=not sent
         last_cmd23_verify                       BYTE    0                        ' Post-read verification byte: $FF=card stopped, other=still streaming
@@ -2147,7 +2156,6 @@ DAT  ' ---- Singleton Control ----
         dir_sec_in_buf                          LONG    -1                       ' Directory sector currently in dir_buf
         fat_sec_in_buf                          LONG    -1                       ' FAT sector currently in fat_buf
         sec_in_buf                              LONG    -1                       ' Data sector currently in buf
-        bit_delay                               LONG    0                        ' SPI bit delay
         hcs                                     LONG    0                        ' High capacity support flag
         fsinfo_sec                              LONG    0                        ' FSInfo sector number
         bkboot_sec                              LONG    0                        ' Backup boot record sector (BPB_BkBootSec), 0 = none
@@ -2342,7 +2350,7 @@ DAT  ' ---- Singleton Control ----
         ' discriminator read across initCard/readSector/readSectors/writeSector/
         ' writeSectors/probeCmd23/fetchSCR/fetchSDStatus. Renamed off the diag_
         ' prefix on purpose -- do NOT gate it behind DEBUG_MASK or SD_INCLUDE_DEBUG.
-        cmd_r1_ms                               LONG    0                        ' Whole elapsed ms (lower-long counter differences) in last cmd() between command-end and R1-received (-1 if timed out)
+        cmd_r1_ms                               LONG    0                        ' Whole elapsed ms (lower-long counter differences) in last cmd() between command-end and R1-received (CMD_R1_LOST -1 if timed out, CMD_NOT_SENT -2 if no frame was sent)
 
 #ifdef SD_INCLUDE_DEBUG
         diag_cmd_r1_polls                       LONG    0                        ' Bytes polled in last cmd() before R1 arrived (or timeout)
@@ -7572,7 +7580,8 @@ PUB clearWaitRecords() : status
 '' Zero the wait records and the recovery counts (the arrays and counts getLongestWaitMs(),
 '' getLastWaitMs(), getOverSpecCount(), getRecoveryCounts() and getRecoveryDetail() report, and the
 '' last recovery getLastRecovery() reports), so a long run can read a window. In a test-hook build it
-'' zeroes the path counts and the frame counts too.
+'' zeroes the path counts and the frame counts too, and in a DEBUG build the count
+'' getLastUnconfirmedStop() reports.
 ''
 '' A queued command, served by the worker in turn and accepted in every mode: the worker writes
 '' those fields, so the clear runs there. It touches nothing on the card.
@@ -7661,7 +7670,7 @@ PUB getCmdR1Diag() : r1_ms, polls, op
 '' promptly to a command word, or whether it stalls (returning $FF on MISO
 '' for many polls before producing a valid R1 with bit 7 = 0).
 ''
-'' @returns r1_ms - Whole elapsed ms from R1-polling start to R1-received, counted from lower-long counter differences (so up to 1 ms below the true time); -1 if timed out at 1s
+'' @returns r1_ms - Whole elapsed ms from R1-polling start to R1-received, counted from lower-long counter differences (so up to 1 ms below the true time); -1 when the frame went out and no R1 came (timed out at 1 s), -2 when no frame was sent
 '' @returns polls - Number of byte polls executed before R1 (or timeout)
 '' @returns op    - CMD opcode of the last cmd() call (which command this is for)
 
@@ -8135,6 +8144,29 @@ PUB getLastCMD12PreCapture(p_dest)
 '' @param p_dest - Pointer to 7-byte destination buffer
 
   bytemove(p_dest, @cmd12_pre_capture, 7)
+
+PUB getLastUnconfirmedStop(p_cap, p_pre) : count, r1, outcome, stops
+'' The reply of the last CMD12 stop whose reply did not confirm the end of the card, kept when
+'' later stops (a recovery's, a retry's) overwrite getLastCMD12Capture(). A stop is confirmed by an
+'' R1 of exactly $00 or $04, or the start token of the card's own block, with its busy ended; any
+'' other reply is kept here, the bytes as the poll read them. A reply read a few bits late shows
+'' as bytes with leading ones ($80..$FE) where the R1 should be.
+''
+'' @param p_cap - Pointer to a 16-byte buffer: the bytes after the stop's stuff byte, as
+''                getLastCMD12Capture() gives them
+'' @param p_pre - Pointer to a 7-byte buffer: the bytes received during the stop's frame and stuff
+''                byte, as getLastCMD12PreCapture() gives them
+'' @returns count - Bytes captured through R1, as getLastCMD12Capture() counts them
+'' @returns r1 - The R1 the stop read
+'' @returns outcome - The stop's outcome: 0 ok, 1 no R1, 2 R1 error bits, 3 busy timeout
+'' @returns stops - Stops not confirmed since start() or clearWaitRecords()
+
+  bytemove(p_cap, @unconf_stop_capture, 16)
+  bytemove(p_pre, @unconf_stop_pre, 7)
+  count := unconf_stop_len
+  r1 := unconf_stop_r1
+  outcome := unconf_stop_busy
+  stops := unconf_stop_count
 
 PUB getLastCMD23Used() : used
 '' Get whether the last multi-block read that addressed the card took the CMD23 path and kept it.
@@ -12152,11 +12184,13 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
     ' any card traffic: a command that may talk to a card in CST_NEEDS_POWER_CYCLE is refused here
     ' with no frame sent, unless one line sample finds the line released and the recovery proves
     ' the card (cardGate()). The unmount is never refused: it runs, and sends nothing while the
-    ' state stays raised.
-    if cardGate(cur_cmd) <> SUCCESS AND cur_cmd <> CMD_UNMOUNT
-      wk_status := E_CARD_NEEDS_POWER_CYCLE
-      wk_data := E_CARD_NEEDS_POWER_CYCLE
-      cur_cmd := CMD_NONE
+    ' state stays raised. cardGate()'s own first test, the state, is taken here, so a command
+    ' that finds the card in any other state pays no call.
+    if card_state == CST_NEEDS_POWER_CYCLE
+      if cardGate(cur_cmd) <> SUCCESS AND cur_cmd <> CMD_UNMOUNT
+        wk_status := E_CARD_NEEDS_POWER_CYCLE
+        wk_data := E_CARD_NEEDS_POWER_CYCLE
+        cur_cmd := CMD_NONE
 
     ' Dispatch command
     case cur_cmd
@@ -12729,7 +12763,13 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
     ' parameters, its second answer being the one published (the pass back to the top of the loop
     ' skips the queue: bRedo).
     wk_status := wedgedStatus(wk_status)
-    wk_status := catchAll(cur_cmd, wk_status)
+    catch_redo := FALSE                                                         ' catchAll()'s first test, the state, is taken here: a command that ends READY pays no call
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if card_state == CST_UNCONFIRMED OR cur_cmd == test_leave_unconfirmed       ' the hook that leaves a command unconfirmed is armed inside catchAll()
+#else
+    if card_state == CST_UNCONFIRMED
+#endif
+      wk_status := catchAll(cur_cmd, wk_status)
     if catch_redo
       bRedo := TRUE
       next
@@ -14573,7 +14613,8 @@ PRI do_probe_idle() : status, detail | r1, st, tail
 
 PRI cardGate(cmdCode) : status
 ' The entry gate of a worker command that may talk to the card. In CST_READY it costs one
-' compare. In CST_NEEDS_POWER_CYCLE an ordinary command takes one line sample (sampleLine()):
+' compare: the worker's dispatch makes that compare itself and calls this only in
+' CST_NEEDS_POWER_CYCLE, while the stop's final unmount calls it in any state. In CST_NEEDS_POWER_CYCLE an ordinary command takes one line sample (sampleLine()):
 ' $FF is followed by a recovery that is the gate's own and does not spend the command's, and the
 ' command goes on when it is proven; any other reading refuses the command with no frame sent. A
 ' command that starts with no mode (nothing mounted, no raw session) never recovers here. A mount
@@ -14717,6 +14758,9 @@ PRI clearRecords()
   gate_refusals := 0
   retries_failed := 0
   episode_deadline_hits := 0
+#ifdef SD_INCLUDE_DEBUG
+  unconf_stop_count := 0                                ' getLastUnconfirmedStop()'s count; its bytes stand until the next unconfirmed stop
+#endif
   proof_cmd13_skipped := 0
   proof_unverified := 0
   end_cmd13_skipped := 0
@@ -21713,26 +21757,6 @@ PRI calcCommandCRC(op, arg) : crcByte | frame_hi, frame_lo, crc_acc, bit_ctr
               MOV       crcByte, crc_acc
   END
 
-PRI sp_transfer(txData, bits) : rxData | rxExpired
-' Smart pin SPI transfer (variable bits) - dispatches to 8-bit or 32-bit transfer.
-' For now, only support 8-bit and 32-bit transfers.
-'
-' @param txData - Data to transmit
-' @param bits - Number of bits to transfer (8 or 32)
-' @returns rxData - Received data; for 8 bits, RX_EXPIRED if no byte arrived
-' @local rxExpired - sp_transfer_32's expiry flag, DROPPED here: every 32-bit call through
-'                    this wrapper transmits a command argument and discards the reply. The
-'                    one 32-bit reply that is consumed, the R3/R7 tail in cmdWithCRC, calls
-'                    sp_transfer_32 directly so it can see the flag.
-
-  if bits == 8
-    rxData := sp_transfer_8(txData)
-  elseif bits == 32
-    rxData, rxExpired := sp_transfer_32(txData)
-  else
-    ' Fallback to bit-bang for unsupported sizes
-    rxData := transfer(txData, bits)
-
 #ifdef SD_INCLUDE_INSTRUMENT
 #ifdef SD_INCLUDE_DEBUG
 PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z, rx_x
@@ -22328,7 +22352,10 @@ PRI recoverCard(bGate) : status | rstep, reason, bFail, bEntryNpc, was_hs, saved
 ' mode held before, always sent so the mode is known whatever CMD0 did. R6, the high-speed
 ' restore, when high speed was active and the driver is not being unmounted or stopped: a failure
 ' here is not a failed recovery, the recovery goes on at default speed (hs_mode_active clears and
-' the reason is kept in last_recovery_hs). R7, a CMD13 answered in frame with R1 and STATUS both
+' the reason is kept in last_recovery_hs). A failed restore may still have switched the card (its
+' answer can fail after the switch took), so the card is switched back (applyDefaultSpeedMode()),
+' and the proof steps that follow, read at default-mode timing, are the switch back's
+' confirmation. R7, a CMD13 answered in frame with R1 and STATUS both
 ' $00 (skipped on a card whose CMD13 is unreliable). R8, sector 0 read into proof_buf, a buffer
 ' of its own, and its CRC compared with proof_crc; with no reference, the read's own CRC check
 ' must have run and passed, or the read is counted in proof_unverified. R9, the state is lowered
@@ -22451,8 +22478,7 @@ PRI recoverCard(bGate) : status | rstep, reason, bFail, bEntryNpc, was_hs, saved
         applySPISpeed(50_000_000)
         hs_read_delay := saved_delay                                            ' the delay the mount chose; no new sweep
       else
-        hs_mode_active := FALSE                                                 ' the recovery goes on at default speed, with no settleDefaultSpeed() and no init
-        hs_read_delay := 0
+        applyDefaultSpeedMode()                                                 ' a failed restore may still have switched the card: it is switched back, and R7 and R8 are its confirmation; no settleDefaultSpeed() and no init
         hs_lost_count++
       last_recovery_hs := st
 #endif
@@ -22646,8 +22672,7 @@ PRI initCardReset() | card_holds_miso
   ' STEP 2: Configure SPI pins and slow clock
   ' Spec: Use 100-400 kHz during initialization
   ' ============================================
-  bit_delay := clkfreq / 100_000                                                '  ~50kHz for init (conservative)
-  DEBUG[CH_INIT]("    [initCard] Step 2: SPI config, bit_delay=", udec(bit_delay), " (~50kHz)")
+  DEBUG[CH_INIT]("    [initCard] Step 2: SPI config")
 
   ' SD card SPI mode 0: CPOL=0, CPHA=0
   ' Data sampled on rising edge, changed on falling edge
@@ -23209,7 +23234,7 @@ PRI initCardIdentify() : bOk
   setOptimalSpeed()                                                             '  set speed based on card type
   ' Send dummy clocks with CS HIGH to stabilize new clock rate
   repeat POST_INIT_DUMMY_REPS
-    sp_transfer(-1, 8)                                                          '  8 dummy bytes = 64 clocks (using smart pins)
+    sp_transfer_8($FF)                                                          '  8 dummy bytes = 64 clocks (using smart pins)
   DEBUG[CH_INIT]("    [initCard] Dummy clocks sent, CS HIGH")
   bOk := TRUE
 
@@ -23311,8 +23336,11 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
 '   On R1 timeout this PRI returns 0 (false), which is byte-identical to a clean
 '   R1=$00 success. Callers that treat resp==$00 (or any "resp <> error" check)
 '   as success MUST first check `cmd_r1_ms < 0` to disambiguate timeout
-'   from real success. The marker is set to -1 by this PRI on timeout and to a
-'   non-negative latency on every successful R1 byte.
+'   from real success. The marker is set by this PRI to CMD_R1_LOST (-1) when the frame went
+'   out, or may have, and no R1 came; to CMD_NOT_SENT (-2) when no frame was sent; and to a
+'   non-negative latency on every successful R1 byte. A lost R1 does not say the card did not
+'   take the command, so a data command's caller ends the card on CMD_R1_LOST (endCard()); on
+'   CMD_NOT_SENT the card took nothing and the transaction is already ended.
 '
 '   Failing to consult cmd_r1_ms after cmd() causes a silent error: a
 '   timeout is taken for success. Every cmd() call site whose return value is
@@ -23326,7 +23354,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
 '     a selected busy card rejects every command (7.2.4): the command waits for it to let go,
 '     bounded by busy_ceiling_now (preselectReady()). The command is sent once the line is
 '     released. A byte that is no busy level, an expired receive, or a busy that reaches
-'     the ceiling sends no frame: the call ends as an unanswered command (cmd_r1_ms -1).
+'     the ceiling sends no frame: the call ends as an unanswered command (cmd_r1_ms CMD_NOT_SENT).
 '   - THE R1 IS THE FIRST BYTE AFTER THE FRAME WITH BIT 7 CLEAR (spec 7.3.2.1). Bytes with
 '     bit 7 set are passed over, as a card that sends one before its R1 needs, and each one
 '     that is not $FF is recorded for getLastReplyFault() [SD_INCLUDE_HEALTH] (RF_OFF_GRID).
@@ -23351,10 +23379,13 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
 ' @local tail_expired - The R3/R7 tail's expiry flag
 
   ' THE ENTRY GATE: in CST_NEEDS_POWER_CYCLE, outside an init, a recovery and the hand-back, no
-  ' frame is sent. The reply is the shape every caller already handles for no R1 at all.
-  if gateClosed()
-    cmd_r1_ms := -1
-    return 0
+  ' frame is sent. The reply is the shape every caller already handles for no R1 at all. The
+  ' state is compared here first, so a card in any other state pays no call (gateClosed()'s own
+  ' first test).
+  if card_state == CST_NEEDS_POWER_CYCLE
+    if gateClosed()
+      cmd_r1_ms := CMD_NOT_SENT
+      return 0
 
   ' The chain check, before the clock settles: every card command passes here, so the worker's
   ' readings stay under a counter wrap apart.
@@ -23373,10 +23404,10 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] CS before assert: ", udec_(pinr(cs)))
 #ifdef SD_WRITE_TRACE
-  response := sp_transfer(-1,8)                                                     '  required for certain cards (a 512MB card fails without it); the byte is held in `response`, which is assigned again before it is read
+  response := sp_transfer_8($FF)                                                    '  required for certain cards (a 512MB card fails without it); the byte is held in `response`, which is assigned again before it is read
   LONG[trace_rec][WT_HI_BYTE] := response                                           '  stored with CS still high
 #else
-  sp_transfer(-1,8)                                                                 '  required for certain cards (a 512MB card fails without it)
+  sp_transfer_8($FF)                                                                '  required for certain cards (a 512MB card fails without it)
 #endif
   pinl(cs)                                                                          '  CS LOW = selected (standard active-LOW)
   if op == CMD0
@@ -23444,18 +23475,19 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
   timed_out := false                                                                '  a forged reply never times out; the shared tail below reads this either way
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: a card that answers nothing. The frame is not sent, and the outcome is the
-  ' one a real R1 timeout leaves -- CS raised, the response false, cmd_r1_ms the -1 marker --
-  ' reached at once instead of after the 1 s wait. It follows the forged-R1 block, so it wins
-  ' over it; everything downstream (the post-R1 tail, the callers' cmd_r1_ms checks) runs as
-  ' for a real timeout. Mode 2 is a line held low instead: nothing is sent, and the R1 reads as
-  ' the $00 a held-low line gives (an R1 that arrived, clean), with CS left low for the
+  ' one a real R1 timeout leaves -- CS raised, the response false -- reached at once instead of
+  ' after the 1 s wait, with cmd_r1_ms CMD_NOT_SENT: the card took nothing, so a data command's
+  ' caller ends no data phase, where a real lost R1 (CMD_R1_LOST) has it end the card. It
+  ' follows the forged-R1 block, so it wins over it; everything downstream (the post-R1 tail,
+  ' the callers' cmd_r1_ms < 0 checks) runs as for a real timeout. Mode 2 is a line held low
+  ' instead: nothing is sent, and the R1 reads as the $00 a held-low line gives (an R1 that arrived, clean), with CS left low for the
   ' token wait that follows, which the same mode reads as $00 (see readSector()).
   if test_force_no_answer == 1
     bForged := true                                                                 '  the frame is not sent
     endTransaction()                                                                '  ended as the real timeout below ends its transaction
     response := false
     timed_out := true
-    cmd_r1_ms := -1
+    cmd_r1_ms := CMD_NOT_SENT                                                       '  no frame went out, so no caller ends a data phase the card never entered
     card_no_answer := TRUE                                                             '  as a real R1 timeout records it
   elseif test_force_no_answer == 2
     bForged := true                                                                 '  nothing is sent
@@ -23466,15 +23498,22 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
     ' BEFORE THE FRAME: the preselect byte, judged by preselectReady(). $FF is the idle line. A
     ' busy level is waited out, and the frame goes out only when the line is released. Any other
     ' byte, an expired receive, or a busy that reached its ceiling sends NO frame: the transaction
-    ' ends and the command reads as one the card never answered (cmd_r1_ms -1), while the card
-    ' state records which it was. CMD0 and a command sent while send_unjudged is set do not wait.
+    ' ends and the command reads as one the card never answered (cmd_r1_ms CMD_NOT_SENT), while
+    ' the card state records which it was. CMD0 and a command sent while send_unjudged is set do
+    ' not wait. An idle byte is preselectReady()'s first answer, so it is taken here and an idle
+    ' line pays no call; a test-hook build also calls it while a held line is armed.
     if op <> CMD0 AND NOT send_unjudged
-      if preselectReady(op, response) <> SUCCESS
-        endTransaction()                                                            '  CS HIGH = deselected, one byte clocked after
-        response := false
-        timed_out := true
-        cmd_r1_ms := -1                                                             '  as an R1 that never arrived
-        bForged := true                                                             '  no frame, and no R1 wait
+#ifdef SD_INCLUDE_TEST_HOOKS
+      if response <> $FF OR test_hold_ms > 0
+#else
+      if response <> $FF
+#endif
+        if preselectReady(op, response) <> SUCCESS
+          endTransaction()                                                          '  CS HIGH = deselected, one byte clocked after
+          response := false
+          timed_out := true
+          cmd_r1_ms := CMD_NOT_SENT                                                 '  as an R1 that never arrived, for a frame that was never sent
+          bForged := true                                                           '  no frame, and no R1 wait
     ifnot bForged
       frameStart(op)                                                                '  the command byte
       response, tail_expired := sp_transfer_32(parm)                                '  the argument
@@ -23484,7 +23523,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
         endTransaction()
         response := false
         timed_out := true
-        cmd_r1_ms := -1                                                             '  as an R1 that never arrived
+        cmd_r1_ms := CMD_R1_LOST                                                    '  as an R1 that never arrived: the frame may have gone out
         bForged := true                                                             '  no R1 wait
         raiseState(CST_UNCONFIRMED, CSRN_PHASE_UNKNOWN)
       else
@@ -23552,7 +23591,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
         endTransaction()                                                          '  CS HIGH = deselected (standard active-LOW), one byte clocked after
         response := false
         timed_out := true
-        cmd_r1_ms := -1                                                        '  marker for timeout
+        cmd_r1_ms := CMD_R1_LOST                                               '  marker for timeout: the frame went out
         card_no_answer := TRUE                                                         '  the card gave no R1: see the finalization in fs_worker()
         quit
 #ifdef SD_INCLUDE_DEBUG
@@ -23591,7 +23630,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
         if tail_expired
           response := false
           timed_out := true
-          cmd_r1_ms := -1
+          cmd_r1_ms := CMD_R1_LOST
           card_no_answer := TRUE                                                    '  as an R1 that never arrived records it: the reply was not completed
 #ifdef SD_INCLUDE_TEST_HOOKS
         elseif test_force_ocr_count > 0 AND op == CMD58
@@ -23789,8 +23828,9 @@ PRI readSector(sector, buf_type) : status
 ' @param buf_type - BUF_DIR, BUF_FAT or BUF_DATA
 ' @returns status - readSectorOnce()'s status, or E_CARD_NEEDS_POWER_CYCLE
 
-  if gateClosed()
-    return E_CARD_NEEDS_POWER_CYCLE
+  if card_state == CST_NEEDS_POWER_CYCLE                ' gateClosed()'s own first test, taken here: a card in any other state pays no call
+    if gateClosed()
+      return E_CARD_NEEDS_POWER_CYCLE
   status := readSectorOnce(sector, buf_type)
   if card_state == CST_UNCONFIRMED
     if recoverCard(FALSE) <> SUCCESS
@@ -23914,12 +23954,17 @@ PRI readSectorOnce(sector, buf_type) : status | _sck, _miso, stream_mode, clk_co
       ' Without this check, a card that fails to acknowledge CMD17 leaves the
       ' driver spinning on the data-start-token wait, mis-classifying the
       ' failure as "no start token" when the actual problem was "command
-      ' never acknowledged." Bail with E_TIMEOUT immediately - no retry can
-      ' help if the card never received CMD17.
+      ' never acknowledged." The read fails with E_TIMEOUT at once. A reply that never came
+      ' does not say the card did not take the command: one whose R1 was lost may be sending
+      ' its block, so the read is stopped as a card that may be streaming
+      ' (endCard(PH_READ_STREAM)), which sends the stop once more in the idle form when the
+      ' card sends nothing, and raises the state when the end is not confirmed. A frame that
+      ' was never sent (CMD_NOT_SENT) left nothing to stop: cmd() has ended the transaction.
       if cmd_r1_ms < 0
         DEBUG[CH_SECTOR]("  [readSector] CMD17 R1 NEVER ARRIVED (cmd() timed out) attempt ", udec_(attempt))
-        pinh(cs)
         status := E_TIMEOUT
+        if cmd_r1_ms == CMD_R1_LOST
+          endCard(PH_READ_STREAM)
         quit                                                                  ' break retry loop
 
       ' *** THE R1 ITSELF MUST BE CHECKED, NOT JUST ITS ARRIVAL. *** Asking only whether an
@@ -23972,6 +24017,8 @@ PRI readSectorOnce(sector, buf_type) : status | _sck, _miso, stream_mode, clk_co
       ' card_read_timeout_ms is 100 ms for SDHC/SDXC, and 100 x TAAC clamped to 100 ms - 5 s for SDSC (parseTimeouts()).
       timeout := GETCT()                                                        ' the wait's start
       span := clkfreq / 1000 * ceilingMs(WC_READ_TOKEN)                         ' CSD-based timeout (ms), never under READ_TOKEN_FLOOR_MS, in clocks
+      if end_depth > 0
+        span := clkfreq / 1000 * ((episodeTick() <# ceilingMs(WC_READ_TOKEN)) #> 0)  ' inside a recovery (the proof read): no longer than the recovery budget has left
       loop_ctr := 0
       repeat
         rxByte := sp_transfer_8($FF)
@@ -24357,10 +24404,11 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read
 ' @param p_buffer - Pointer to the buffer (at least count * 512 bytes)
 ' @returns sectors_read - readSectorsOnce()'s count, or 0 when the card state refused the call
 
-  if gateClosed()
-    last_cmd18_fail := 6
-    last_cmd18_sread := 0
-    return 0
+  if card_state == CST_NEEDS_POWER_CYCLE                ' gateClosed()'s own first test, taken here: a card in any other state pays no call
+    if gateClosed()
+      last_cmd18_fail := 6
+      last_cmd18_sread := 0
+      return 0
   sectors_read := readSectorsOnce(start_sector, count, p_buffer)
   if card_state == CST_UNCONFIRMED
     if recoverCard(FALSE) <> SUCCESS
@@ -24374,7 +24422,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read
       last_cmd18_fail := 6
       last_cmd18_sread := 0
 
-PRI readSectorsOnce(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, xfi_wait, xfi_late, resp, inject_fail, bUseCmd23, stop_status, bCrcDeferred, bBurstExpired
+PRI readSectorsOnce(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, xfi_wait, xfi_late, resp, inject_fail, bUseCmd23, stop_status, bCrcDeferred, bBurstExpired, tokenSpan
 ' Read multiple consecutive sectors using CMD18 (READ_MULTIPLE_BLOCK).
 ' More efficient than individual readSector() calls because:
 ' - Only one CMD18 command instead of N CMD17 commands
@@ -24410,6 +24458,7 @@ PRI readSectorsOnce(start_sector, count, p_buffer) : sectors_read | _sck, _miso,
 ' @local stop_status - sendStopTransmission()'s status: the CMD12 path's stop, or the stop of a read moved off the CMD23 path
 ' @local bCrcDeferred - TRUE when the last block's data CRC is still to be checked after CMD12
 ' @local bBurstExpired - TRUE when a block's streamer burst did not finish: the card is mid-block, and its end starts with the byte grid put back (endCard(PH_READ_STREAM))
+' @local tokenSpan - Each block's start-token wait in clocks, worked out once for the transfer: between blocks every sysclk spent is time the card waits
 
   last_cmd18_fail := 0                                                         ' Clear failure path, so a count of 0 cannot report the last transfer's failure
   if count > 0 AND pastCardEnd(start_sector, count)                             ' refused before CMD18: nothing is read, p_buffer is not written
@@ -24471,7 +24520,11 @@ PRI readSectorsOnce(start_sector, count, p_buffer) : sectors_read | _sck, _miso,
       last_cmd18_fail := 6                                                      ' Path 6: R1 timeout (CMD18 never acknowledged)
       last_cmd18_sread := 0                                                     ' no block was read
       DEBUG[CH_SECTOR]("  [readSectors] CMD18 R1 NEVER ARRIVED (cmd() timed out)")
-      pinh(cs)
+      ' A reply that never came does not say the card did not take the command: an open-ended
+      ' read whose R1 was lost sends block after block, so the read is stopped as for a card
+      ' that is sending, as below for a refused CMD18. A frame never sent left nothing to stop.
+      if cmd_r1_ms == CMD_R1_LOST
+        endAbandonedRead(FALSE)
     elseif resp <> $00
       last_cmd18_fail := 1                                                      ' Path 1: R1 reject
       last_cmd18_sread := 0                                                     ' no block was read
@@ -24486,6 +24539,7 @@ PRI readSectorsOnce(start_sector, count, p_buffer) : sectors_read | _sck, _miso,
       ' Read each sector
       sectors_read := 0
       bCrcDeferred := FALSE
+      tokenSpan := clkfreq / 1000 * ceilingMs(WC_READ_TOKEN)                    ' CSD-based timeout (ms), never under READ_TOKEN_FLOOR_MS, in clocks
       repeat count
         ' The chain check, before the clock settles: one CMD18 moves any number of blocks. No test
         ' reaches it: a read must outlast a quarter counter wrap (3.4 s at 320 MHz, tens of MB at
@@ -24495,7 +24549,7 @@ PRI readSectorsOnce(start_sector, count, p_buffer) : sectors_read | _sck, _miso,
         p_buf := p_buffer + (sectors_read * SECTOR_SIZE)                        ' Calculate buffer position
 
         ' Wait for data token ($FE) for this sector
-        if waitDataToken() < 0
+        if waitDataToken(tokenSpan) < 0
           last_cmd18_fail := 2                                                  ' Path 2: data token fail
           DEBUG[CH_SECTOR]("  [readSectors] No data token for sector ", udec_(start_sector + sectors_read))
           quit                                                                  ' Exit loop on error
@@ -25115,8 +25169,9 @@ PRI writeSector(sector, buf_type) : status
 ' @param buf_type - BUF_DIR, BUF_FAT or BUF_DATA
 ' @returns status - writeSectorOnce()'s status of the last attempt, or E_CARD_NEEDS_POWER_CYCLE
 
-  if gateClosed()
-    return E_CARD_NEEDS_POWER_CYCLE
+  if card_state == CST_NEEDS_POWER_CYCLE                ' gateClosed()'s own first test, taken here: a card in any other state pays no call
+    if gateClosed()
+      return E_CARD_NEEDS_POWER_CYCLE
   retry_owed := FALSE
   status := writeSectorOnce(sector, buf_type)
   if card_state == CST_UNCONFIRMED
@@ -25315,8 +25370,14 @@ PRI writeSectorOnce(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode
 #ifdef SD_INCLUDE_HEALTH
       diag_write_result := 8                                                    ' 8 = R1 timeout (not the same as R1-with-fatal-bits)
 #endif
-      pinh(cs)
+      ' A reply that never came does not say the card did not take the command: a card whose R1
+      ' was lost may be waiting for the start token, in the write's data phase, so the card is
+      ' ended with the phase left open (endCard(PH_UNKNOWN)): the state is raised when the end
+      ' is not confirmed, and a confirmed end owes the write once more (retry_owed). A frame
+      ' never sent (CMD_NOT_SENT) opened nothing: cmd() has ended the transaction.
       status := E_TIMEOUT
+      if cmd_r1_ms == CMD_R1_LOST
+        endCard(PH_UNKNOWN)
     elseif resp & R1_FATAL_MASK                                                 ' Fatal R1 bits: illegal cmd ($04), address err ($20), parameter err ($40)
       DEBUG[CH_SECTOR]("  [writeSector] CMD24 FATAL, R1=", uhex_byte_(resp))
 #ifdef SD_INCLUDE_HEALTH
@@ -25847,9 +25908,10 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written
 ' @param p_buffer - Pointer to the data (at least count * 512 bytes)
 ' @returns sectors_written - writeSectorsOnce()'s count of the last attempt, or 0 when the card state refused the call
 
-  if gateClosed()
-    last_cmd25_fail := 5
-    return 0
+  if card_state == CST_NEEDS_POWER_CYCLE                ' gateClosed()'s own first test, taken here: a card in any other state pays no call
+    if gateClosed()
+      last_cmd25_fail := 5
+      return 0
   retry_owed := FALSE
   sectors_written := writeSectorsOnce(start_sector, count, p_buffer)
   if card_state == CST_UNCONFIRMED
@@ -26051,7 +26113,8 @@ PRI writeSectorsOnce(start_sector, count, p_buffer) : sectors_written | _sck, _m
     if cmd_r1_ms < 0                                                       ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
       failure_msg_ptr := @msg_ws_cmd25_no_resp
       last_cmd25_fail := 1                                                       ' CMD25 R1 never arrived; nothing was transferred
-      pinh(cs)
+      if cmd_r1_ms == CMD_R1_LOST
+        endCard(PH_UNKNOWN)                                                      ' a card whose R1 was lost may be waiting for a $FC token: the phase is left open
     elseif resp <> $00
       failure_msg_ptr := @msg_ws_cmd25_fatal
       last_cmd25_r1 := resp
@@ -26240,7 +26303,8 @@ PRI writeSectorsOnce(start_sector, count, p_buffer) : sectors_written | _sck, _m
                   if sectors_written + 1 < count
                     resp := cmd(CMD25, (start_sector + sectors_written + 1) << hcs) ' the rest of the range, from the next block
                     if cmd_r1_ms < 0
-                      pinh(cs)                                                  ' the resumed CMD25's R1 never arrived: the refusal stays the failure, and the block is not counted
+                      if cmd_r1_ms == CMD_R1_LOST
+                        endCard(PH_UNKNOWN)                                     ' the resumed CMD25's R1 never arrived: the card may wait for a $FC token (path 4 sends nothing after the loop); the refusal stays the failure, and the block is not counted
                     elseif resp <> $00
                       endTransaction()                                          ' the resumed CMD25 refused: the refusal stays the failure, and the block is not counted
                     else
@@ -26626,7 +26690,7 @@ PRI cmd25FailStatus() : status
     other: status := E_IO_ERROR                                                 ' short count with no recorded path -- still a failure
 #endif
 
-PRI waitDataToken() : status | timeout, resp, span
+PRI waitDataToken(span) : status | timeout, resp
 ' Wait for data start token ($FE) - polls for data token before sector data.
 ' Error tokens: $01-$0F indicate read errors. The first byte that is not $FF decides: a byte
 ' that is neither $FE nor an error token (high nibble set) still returns E_BAD_RESPONSE, and so
@@ -26634,14 +26698,17 @@ PRI waitDataToken() : status | timeout, resp, span
 ' also marks the card as giving no answer. Every such byte is left in last_cmd18_token. A receive
 ' that expired ends the wait with E_TIMEOUT, as the wait running out does; the wait does not end
 ' the card, and its caller does.
-' Timeout: card_read_timeout_ms from the CSD (100 ms for SDHC/SDXC; for SDSC 100 x TAAC, clamped to 100 ms - 5 s; see parseTimeouts()), raised to READ_TOKEN_FLOOR_MS (400 ms) when it is lower.
-' Inside a recovery (the proof read) it is also clipped to what the recovery's budget has left.
+' Timeout: the caller's span, worked out once per transfer (readSectorsOnce(), its only caller):
+' card_read_timeout_ms from the CSD (100 ms for SDHC/SDXC; for SDSC 100 x TAAC, clamped to
+' 100 ms - 5 s; see parseTimeouts()), raised to READ_TOKEN_FLOOR_MS (400 ms) when it is lower.
+' No end or recovery reads through here, so no recovery budget applies; the proof read's own
+' token wait, in readSectorOnce(), is the one a recovery's budget clips.
 '
+' @param span - The wait in clocks
 ' @returns status - 0 on success (got $FE); E_TIMEOUT on a timeout or an expired receive;
 '                   E_BAD_RESPONSE on an error token or any other byte that is not $FF or $FE
 ' @local timeout - GETCT() at the start of the wait
 ' @local resp - Received byte
-' @local span - The wait in clocks
 
   ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
   ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
@@ -26651,9 +26718,6 @@ PRI waitDataToken() : status | timeout, resp, span
   last_cmd18_token := $FF                                                       ' Default: no token received
   last_cmd18_result := 1                                                        ' Default: timeout
   timeout := GETCT()                                                            ' the wait's start
-  span := clkfreq / 1000 * ceilingMs(WC_READ_TOKEN)                             ' CSD-based timeout (ms), never under READ_TOKEN_FLOOR_MS, in clocks
-  if end_depth > 0
-    span := clkfreq / 1000 * ((episodeTick() <# ceilingMs(WC_READ_TOKEN)) #> 0)  ' inside a recovery (the proof read): no longer than the recovery budget has left
   ' Polled TOKEN_POLL_BATCH bytes per call: sp_poll_ff() stops at the first byte that is not
   ' $FF and returns it, so the tests below see exactly the byte a poll of single calls would
   ' have seen. A returned $FF means the whole batch was $FF: the deadline is read and the
@@ -26795,6 +26859,8 @@ PRI ceilingMs(waitClass) : ms
       ms := busy_ceiling_now
 
 PRI markMs(waitClass) : ms
+' No mark is below WAIT_MARK_MIN_MS, which waitBusyLine() tests before it calls this: a mark
+' added below it moves that constant with it.
 ' The specification's longest time for a wait of this class, in whole milliseconds: a wait that
 ' runs past it is counted in over_mark (the card is out of specification, though not yet declared
 ' dead). A card of more than SDXC_SECTORS sectors is SDXC, whose writes may take 500 ms
@@ -26891,7 +26957,7 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
 ' @local waited - Whole milliseconds waited so far, counted from the lower long
 ' @local run - Consecutive $FF bytes so far
 ' @local ceil - the class's ceiling
-' @local mark_ms - the class's mark
+' @local mark_ms - the class's mark, read only for a wait longer than WAIT_MARK_MIN_MS
 ' @local polls - HEALTH only: bytes read
 ' @local started_ct - HEALTH only: GETCT() bracket onset -- see last_busy_ticks below
 ' @local wt_i - SD_WRITE_TRACE only: bytes read so far
@@ -26914,7 +26980,6 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
     if left < ceil
       ceil := left #> 0
       bBudget := TRUE
-  mark_ms := markMs(waitClass)
   run := 0
 #ifdef SD_INCLUDE_HEALTH
   polls := 0                                                                  ' poll count and the GETCT bracket below feed only the HEALTH record
@@ -27033,8 +27098,10 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
   last_wait_ms[waitClass] := waited                                             ' the records are kept in every build
   if waited > longest_wait_ms[waitClass]
     longest_wait_ms[waitClass] := waited
-  if waited > mark_ms
-    over_mark[waitClass]++
+  if waited > WAIT_MARK_MIN_MS                                                  ' no class's mark is below it: a shorter wait is over none, and pays no markMs() call
+    mark_ms := markMs(waitClass)
+    if waited > mark_ms
+      over_mark[waitClass]++
 #ifdef SD_INCLUDE_HEALTH
   last_busy_ms    := waited
   last_busy_polls := polls
@@ -27166,8 +27233,9 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
 ' @local pre_late - The argument transfer expired
 ' @local bOorPassed - The out-of-range error token has been passed over
 
-  if gateClosed()
-    return E_CARD_NEEDS_POWER_CYCLE                     ' the entry gate: no frame in CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back
+  if card_state == CST_NEEDS_POWER_CYCLE                ' gateClosed()'s own first test, taken here: a card in any other state pays no call
+    if gateClosed()
+      return E_CARD_NEEDS_POWER_CYCLE                   ' the entry gate: no frame in CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back
 
   ' Send the CMD12 frame and its stuff byte. Both arms put the same seven bytes on the wire;
   ' a DEBUG build also keeps the MISO bytes received during them (full-duplex: the card
@@ -27380,8 +27448,8 @@ PRI endTokenlessRead(rxByte)
 ' the command with cmd() and poll for the token themselves (the two init probes and the DEBUG
 ' slow read). The rule is the single-block read's own (readSector()), by the last byte the
 ' wait read:
-'   - the command drew no R1: cmd() has already ended the transaction (endTransaction()), so CS
-'     is only confirmed high; nothing else is sent;
+'   - the command drew no R1: a reply that never came does not say the card did not take the
+'     command, so the read is stopped as for a card that may be sending its block;
 '   - $00, the line held low: the card is deselected (one idle byte with CS high) and nothing is
 '     sent into it;
 '   - $FF, or a receive that expired (the wait ran out), or a data error token ($01..$0F): the
@@ -27396,7 +27464,8 @@ PRI endTokenlessRead(rxByte)
   op_count := 0                                                                 ' these reads are no sector transfer: no range ends on the card's last sector
   op_write := FALSE
   if cmd_r1_ms < 0
-    pinh(cs)                                                                    ' cmd() ended the transaction when no R1 came
+    if cmd_r1_ms == CMD_R1_LOST
+      endAbandonedRead(FALSE)                                                   ' an R1 that was lost may belong to a read the card took; a frame never sent left nothing
   elseif rxByte == 0
     endTransaction()
   else
@@ -27423,7 +27492,7 @@ PRI do_debug_raw_command(op, arg) : r1 | st
     r1, st := sendCmd13Transaction()                    ' -1 when no R1 arrived; CS is already high
   else
     pinh(cs)                                            ' deselected for the byte before the frame, whatever came before
-    sp_transfer(-1, 8)                                  ' as cmd() does before every frame
+    sp_transfer_8($FF)                                  ' as cmd() does before every frame
     pinl(cs)
     sp_transfer_8($FF)                                  ' the byte before the frame: clocked, not looked at
     sendStopTransmission(FALSE)                         ' the stuff byte passed over, as a read stream's stop takes it
@@ -27638,11 +27707,22 @@ PRI stopConfirmed() : bOk
 ' Whether the stop the last CMD12 sent is confirmed by its own reply: an R1 of exactly $00 with
 ' the busy after it ended, or the start token of the card's own block clocked out and the busy
 ' ended, or exactly $04 (illegal command: the card had nothing to stop, having left the operation
-' already). Anything else, a window that expired and a short capture are not confirmed.
+' already). Anything else, a window that expired and a short capture are not confirmed. In an
+' SD_INCLUDE_DEBUG build the reply bytes of a stop not confirmed are kept for
+' getLastUnconfirmedStop(), so the recovery's and the retry's own stops do not overwrite them.
 '
 ' @returns bOk - TRUE when the stop's reply confirms it
 
   bOk := (last_cmd12_busy == 0 AND (last_cmd12_r1 == $00 OR last_cmd12_r1 == TOKEN_START_BLOCK)) OR (last_cmd12_r1 == $04 AND last_cmd12_busy == 2)
+#ifdef SD_INCLUDE_DEBUG
+  ifnot bOk
+    bytemove(@unconf_stop_capture, @cmd12_capture, 16)
+    bytemove(@unconf_stop_pre, @cmd12_pre_capture, 7)
+    unconf_stop_len := cmd12_capture_len
+    unconf_stop_r1 := last_cmd12_r1
+    unconf_stop_busy := last_cmd12_busy
+    unconf_stop_count++
+#endif
 
 PRI endBusy(waitClass) : kind
 ' One busy wait of an end, with CS low: waitBusyLine() of the class, its result as the end reads it.
@@ -27678,7 +27758,9 @@ PRI endCard(phase) : status | ph, bOk, bCeil, bPhase, dRes, dByte, stopSt, c13, 
 ' the end then rests on (a), and the skipped check is counted in end_cmd13_skipped.
 '
 ' A busy that reaches its ceiling ends the sequence at once: NEEDS_POWER_CYCLE is raised by the
-' wait, E_CARD_NEEDS_POWER_CYCLE returns, and nothing more is sent but the closing byte. A CMD13
+' wait, E_CARD_NEEDS_POWER_CYCLE returns, and nothing more is sent but the closing byte. A card
+' already in CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back (gateClosed())
+' is sent only the closing byte, as is one whose recovery budget is spent. A CMD13
 ' that shows a stream, a short capture or an expired receive raises CST_UNCONFIRMED and returns
 ' E_TIMEOUT; no end is ever nested inside another.
 '
@@ -27718,6 +27800,9 @@ PRI endCard(phase) : status | ph, bOk, bCeil, bPhase, dRes, dByte, stopSt, c13, 
     return
   if episodeExpired()
     endTransaction()                                    ' the recovery budget is spent: no step is started, and the card is left with CS high and one byte clocked
+    return E_CARD_NEEDS_POWER_CYCLE
+  if gateClosed()
+    endTransaction()                                    ' a card that needs a power cycle is sent nothing but the closing byte (a busy reached its ceiling before the command's frame)
     return E_CARD_NEEDS_POWER_CYCLE
   end_depth++
   bOk := TRUE
@@ -27906,8 +27991,9 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout, pre_long, pre_late
 ' @local bWire - The byte this pass of the R1 window was clocked (FALSE for a hook's lead byte)
 ' @local bStream - The line showed a stream
 
-  if gateClosed()
-    return -1, 0                                        ' the entry gate: no frame in CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back
+  if card_state == CST_NEEDS_POWER_CYCLE                ' gateClosed()'s own first test, taken here: a card in any other state pays no call
+    if gateClosed()
+      return -1, 0                                      ' the entry gate: no frame in CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back
 
 ' Initialize capture buffers
 
@@ -27943,10 +28029,15 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout, pre_long, pre_late
   pinl(cs)
   resp := sp_transfer_8($FF)                            '  the byte before the frame, and the first look at the line
   r1 := -1
-  if preselectReady(CMD13, resp) <> SUCCESS
-    endTransaction()                                    '  no frame goes to a card that is not idle
-    last_cmd13_r1 := r1
-    return
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if resp <> $FF OR test_hold_ms > 0                    '  an idle byte is preselectReady()'s first answer, taken here; a held-line hook is judged there
+#else
+  if resp <> $FF                                        '  an idle byte is preselectReady()'s first answer, taken here: an idle line pays no call
+#endif
+    if preselectReady(CMD13, resp) <> SUCCESS
+      endTransaction()                                  '  no frame goes to a card that is not idle
+      last_cmd13_r1 := r1
+      return
   resp := frameStart(CMD13)                             '  command byte
   pre_long, pre_late := sp_transfer_32(0)               '  argument (ignored for CMD13)
   timeout := sp_transfer_8(CMD13_CRC)                   '  CRC7 + stop bit for CMD13 (timeout holds its MISO byte until the wait starts)
@@ -28978,37 +29069,6 @@ PRI noteStatusCheck(site, result) : checkResult
     status_unverified &= !site
   checkResult := result
 
-PRI transfer(txData,bits) : rxData | _cs, _mosi, _miso, _sck, delay
-' Transfer data to/from SD card - bit-bang fallback for unsupported sizes.
-'
-' @param txData - Data to transmit
-' @param bits - Number of bits to transfer
-' @returns rxData - Received data
-' @local _cs - Local copy of CS pin
-' @local _mosi - Local copy of MOSI pin
-' @local _miso - Local copy of MISO pin
-' @local _sck - Local copy of SCK pin
-' @local delay - Bit delay value
-
-  longmove(@_cs,@cs,4)
-  delay := bit_delay
-  rxData := txData << (32-bits)                           '  move data to MSB
-  ORG
-              REP       @.end_rep, bits
-               RCL      rxData, #1              wc      '  send from msb of rxData, receive into lsb of rxData
-               DRVL     _sck
-               DRVC     _mosi
-               WAITX    delay
-               DRVH     _sck
-               WAITX    delay
-               TESTP    _miso                   wc
-.end_rep
-              DRVH      _mosi
-              RCL       rxData, #1
-  END
-  if bits < 32                                          '  mask to requested bit count
-    rxData &= (1 << bits) - 1                           '  (skip for 32 bits - mask would wrap)
-
 PRI fetchDataRegister(cmd_num, arg, p_buf, byte_count) : status | attempt
 ' Register read WITH CRC validation - up to MAX_REG_CRC_ATTEMPTS transactions.
 '
@@ -29844,15 +29904,18 @@ PRI applyDefaultSpeedMode() : backFn | cmd6_status[16]
 ' the card's mode. The answer's function group 1 is returned, and every caller hands it to
 ' the confirmation that follows, which asks the card which mode it is in: settleDefaultSpeed()
 ' for the driver's own exits, which re-initialises a card it cannot confirm, and
-' defaultSpeedConfirmed() for the switch-result read, which reports it. An
+' defaultSpeedConfirmed() for the switch-result read, which reports it. A recovery whose
+' high-speed restore failed confirms its switch back by its own proof steps instead (a CMD13
+' and a CRC-checked read of sector 0), which fail the recovery when the card is unreadable. An
 ' SD_INCLUDE_INSTRUMENT build also stores the status and that function for
 ' debugGetLastSwitchBack().
 '
 ' This is the one place a CMD6 takes the card out of high-speed mode. Every exit from
 ' high speed by command routes here -- the attempt's failed-switch and failed-verify exits, a
-' user speed change, unmount, and the switch-result read (CMD_READ_SWITCH_RESULT) undoing a
-' switch it asked for. A CMD0 also returns the card to default mode (spec 4.3.10), and
-' the one method that sends one in a session, initCard(), clears hs_mode_active itself.
+' user speed change, unmount, the switch-result read (CMD_READ_SWITCH_RESULT) undoing a
+' switch it asked for, and a recovery whose high-speed restore failed. A CMD0 also returns the
+' card to default mode (spec 4.3.10): initCard() clears hs_mode_active itself, and a recovery,
+' whose re-initialisation starts with CMD0, restores high speed or leaves it (recoverCard(), R6).
 '
 ' hs_mode_active is cleared and the read delay goes back to the default-mode rule
 ' (hs_read_delay 0) whatever the card answered: the host is at default-mode timing from here,
@@ -29887,17 +29950,21 @@ PRI defaultSpeedConfirmed(backFn) : bConfirmed | cmd6_status[16], fn
 ' switch-result read (CMD_READ_SWITCH_RESULT). The verdict is all this method gives; what is
 ' done about an unconfirmed card is its caller's.
 '
-' THE RULE: confirmed only when the query reports function 0. Every other case is unconfirmed,
-' the safe direction: a query that cannot be read, one that reports another function ($F
-' included) and one that reports function 1 after a switch back that reported function 0 (two
-' readings of the card that disagree: neither is taken). An unconfirmed verdict raises
-' CST_UNCONFIRMED: where the caller is settleDefaultSpeed() its whole-init fallback settles
-' the card, and for the switch-result read the end of the command recovers the card and runs
-' the command again.
+' THE RULE: confirmed when the query reports function 0, or reports function 1 after a switch
+' back that itself reported function 0. Some cards go on answering this query with function 1
+' after a switch back that took: measured with a logic analyzer, their output is at default-mode
+' timing on the wire, the same as a card never switched, while every in-spec form of the query
+' still reads function 1 until the next CMD0. On such a card the switch back's own answer, read
+' with its CRC checked, is the reading that tells the mode. Every other case is unconfirmed, the
+' safe direction: a query that cannot be read, one that reports another function ($F included),
+' and function 1 after a switch back that did not report function 0 or could not be read. An
+' unconfirmed verdict raises CST_UNCONFIRMED: where the caller is settleDefaultSpeed() its
+' whole-init fallback settles the card, and for the switch-result read the end of the command
+' recovers the card and runs the command again.
 '
 ' @param backFn - The switch back's own answer for function group 1 (applyDefaultSpeedMode()'s
 '                 return): 0 when it reported the switch taken, -1 when it could not be read.
-'                 It is recorded by the instrument tier and no longer decides the verdict
+'                 It decides the verdict when the query reports function 1
 ' @returns bConfirmed - TRUE when the query was read and function group 1 reports function 0,
 '                       or function 1 after a switch back that itself reported function 0
 ' @local cmd6_status - CMD6 status structure (16 longs = 64 bytes)
@@ -29912,7 +29979,7 @@ PRI defaultSpeedConfirmed(backFn) : bConfirmed | cmd6_status[16], fn
   if issueCMD6($00FFFFFF, @cmd6_status) == SUCCESS
     fn := cmd6_status.BYTE[16] & $0F
 #endif
-  bConfirmed := fn == 0
+  bConfirmed := fn == 0 OR (fn == 1 AND backFn == 0)
 #ifdef SD_INCLUDE_TEST_HOOKS
   if test_force_switch_unconfirmed
     test_force_switch_unconfirmed := 0                  ' one-shot: the card was asked as usual, and the verdict is read as unconfirmed

@@ -74,7 +74,7 @@ CALIBRATION = [
     {'label': 'worker high-water (raw write on a mounted volume)',
      'build': 'src/regression-tests/SD_RT_mount_tests.spin2',
      'chain': ['fs_worker', 'storeSector', 'markVolumeDirty', 'writeVolumeFlags', 'writeSector',
-               'cmd', 'cmdWithCRC', 'sp_transfer', 'sp_transfer_8'],
+               'cmd', 'cmdWithCRC', 'sp_transfer_8'],
      'measured': None, 'previous_measured': 144, 'band': 2},
 ]
 SUITE_MEASURED = [

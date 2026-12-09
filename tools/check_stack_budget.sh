@@ -102,7 +102,7 @@
 # or above the measured depth. Nothing is trusted before that.
 #
 # A second worker point, the raw write on a mounted volume (storeSector > markVolumeDirty >
-# writeVolumeFlags > writeSector > cmd > cmdWithCRC > sp_transfer > sp_transfer_8), is computed and
+# writeVolumeFlags > writeSector > cmd > cmdWithCRC > sp_transfer_8), is computed and
 # printed but held to no band: the board measured 144 for this path when the mark sat inside
 # writeSector(), a shape the code no longer has, and no board figure exists for the present shape.
 # The chain must still resolve. Its row says AWAITING RE-MEASUREMENT until a figure replaces it.

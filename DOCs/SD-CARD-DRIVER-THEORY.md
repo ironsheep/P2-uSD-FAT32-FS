@@ -796,9 +796,12 @@ verification-failure paths, a user `setSPISpeed()`, and `unmount()` — route th
 the same switch-back.
 
 **The switch back is confirmed, and a card that does not confirm it is re-initialised.**
-The switch-back's own reply is not taken as proof: with the host clock at the default-mode
-rate, the driver asks the card which function it has selected (a CMD6 mode 0 query, which
-changes nothing). Only a reply naming the default function confirms it. Any other reply, and
+The switch-back's own reply is not taken as proof by itself: with the host clock at the
+default-mode rate, the driver asks the card which function it has selected (a CMD6 mode 0
+query, which changes nothing). A reply naming the default function confirms it. So does a reply
+naming high speed when the switch back's own reply named the default function: some cards go on
+reporting high speed to this query until the next CMD0, while a logic analyzer shows their output
+already at default-mode timing, the same as a card never switched. Any other reply, and
 a query that cannot be read, leaves a card that may still be timing its data for high speed
 while the host samples it for default speed, so the driver re-initialises the card: CMD0
 returns a card to the default function (Physical Layer 4.3.10). There is one confirmation and
@@ -1657,7 +1660,8 @@ its status, readable after the state is `CST_READY` again.
 would reset the handles, the caches and the probes): it ends the card, drops to the
 identification clock, runs CMD0, CMD8, ACMD41, CMD58 (and CMD16 on a standard-capacity card),
 restores the host clock, sends CMD59 in the mode held before, restores high speed when it was
-active (a failure there continues at default speed and is counted, not failed), and then
+active (a failure there continues at default speed and is counted, not failed; the card is
+switched back first, since a switch can take even when its answer fails), and then
 **proves** the card: a CMD13 that reads `$00` exactly and a read of sector 0 into a buffer of
 its own that matches the CRC held for it. Only that proof lowers the state. The mount, the
 handles and the caches survive it.

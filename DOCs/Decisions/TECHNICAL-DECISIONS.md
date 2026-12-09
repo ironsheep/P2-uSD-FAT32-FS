@@ -357,7 +357,8 @@ After establishing baseline benchmarks (see `DOCs/Reference/BENCHMARK-RESULTS.md
 **Key Technical Details**:
 - MSB-first handling: Use `REV` instruction before TX, after RX (single-cycle)
 - Keep `wrfast`/`rdfast` for hub streaming (unchanged)
-- Keep bit-bang fallback during development for A/B testing
+- Keep bit-bang fallback during development for A/B testing (removed 2026-12-09, together with `bit_delay` and the
+  `sp_transfer()` dispatcher: no path reached it, and every byte now goes through the smart pins)
 
 **Performance Targets**:
 

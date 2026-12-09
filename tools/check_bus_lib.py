@@ -161,19 +161,14 @@ def has_call(text, name):
 C1_METHODS = ("endtransaction", "endtransactionclocked", "endcard", "recovertoidle", "sampleline")
 
 # key: (method lowercase, ordinal of the pinh(cs) within that method, from 1) -> reason.  A key that no longer
-# matches a pinh(cs) fails as stale.  Filled by the classification below.
-_AFTER_CMD = "raised after cmd() drew no R1, which has already ended the transaction (hygiene, CS is already high)"
+# matches a pinh(cs) fails as stale.  Filled by the classification below.  No entry may rest on "the command
+# drew no R1, so the card did not take it": a lost R1 can belong to a command the card carried out, so a data
+# command's no-R1 exit ends the card with endCard() and is never a bare raise.
 C1_ALLOW = {
     ("fs_worker", 1): "the worker's own pin set-up at start: CS driven high once, before any transaction exists",
     ("initspipins", 1): "pin set-up: CS made an output and driven high, before any transaction exists",
     ("initcardreset", 1): "init's start-up clocks: CS high for the 74+ power-up clocks the card needs, which this routine sends itself",
     ("initcardidentify", 1): "CS is already high after init's last end; the raise is hygiene ahead of the CID/CSD read, which selects the card itself",
-    ("readsectoronce", 1): _AFTER_CMD,
-    ("readsectorsonce", 1): _AFTER_CMD,
-    ("writesectoronce", 1): _AFTER_CMD,
-    ("writesectorsonce", 1): _AFTER_CMD,
-    ("writesectorsonce", 2): _AFTER_CMD + " (the resumed CMD25)",
-    ("endtokenlessread", 1): _AFTER_CMD,
     ("do_debug_raw_command", 1): "the deselect for the byte before a hand-rolled CMD12 frame: eight clocks with CS high follow at once, then CS falls and the frame is sent",
     ("sendcmd13transaction", 1): "the two clocks with CS high before the CMD13 frame (the pre-frame clocks; they are not the end of a transaction)",
     ("do_release_card", 1): "the hand-back's last step: CS raised and RELEASE_CLOCK_BYTES bytes clocked with MOSI high in the next statements, on every path",
@@ -218,8 +213,8 @@ C2_RECOVER_CARD_FROM = ("readsector", "readsectors", "writesector", "writesector
 C2_HANDBACK_FORBIDDEN = ("readsector", "writesector", "readsectors", "writesectors", "recovercard", "catchall")
 
 # (b)'s site table: (method lowercase, ordinal of the failure assignment, from 1) -> (phases, scope, reason).
-#   phases: None = request-level, no data phase owed (the frame was refused or never answered and its transaction is
-#           ended; the block was fully taken; the status check is its own request; past the card's end; the
+#   phases: None = request-level, no data phase owed (the frame was refused and its transaction is ended; never "it
+#           drew no R1", which a card that carried the command out can also show; the block was fully taken; the status check is its own request; past the card's end; the
 #           metadata floor).  Otherwise a tuple of items, each of which must be found: 'READ_IDLE' is an
 #           endCard(... PH_READ_IDLE ...) call, '@endAbandonedRead(' is that literal call text.
 #   scope:  'block' = the item is in the assignment's own block (the lines around it, none indented less than it),
@@ -232,7 +227,8 @@ def _site(phases, scope, reason):
     return (None if phases is None else tuple(phases), scope, reason)
 
 
-_REQ_NO_R1 = "the command drew no R1: cmd() has ended the transaction and no data phase was opened"
+_NO_R1_READ = "the command drew no R1, which does not say the card did not take it: the read is stopped as a card that may be sending"
+_NO_R1_WRITE = "the command drew no R1, which does not say the card did not take it: the card may wait for its token, so the phase is left open"
 _REQ_REFUSED = "the command was refused (a refused R1, or a CRC-refused frame the card did not execute): its transaction is ended and no data phase was opened"
 _REQ_RETRY = "the card refused the frame on its command CRC; the transaction is ended and clocked, and the frame was not executed"
 _REQ_CMD13 = "the status check is its own request, after the transfer was ended (checkCardStatus() ends its own transaction)"
@@ -242,7 +238,7 @@ _WS_POST_LOOP = "quits the write loop; the post-loop arm ends the card from fail
 _UNIFIED_END = "the one end at the method's foot ends the card from the status decided here"
 
 C2_SITES.update({
-    ("readsectoronce", 1): _site(None, "block", _REQ_NO_R1),
+    ("readsectoronce", 1): _site(("READ_STREAM",), "block", _NO_R1_READ),
     ("readsectoronce", 2): _site(("READ_STREAM",), "block", "fatal R1: the read is stopped as a streaming card is"),
     ("readsectoronce", 3): _site(None, "block", _REQ_RETRY + "; the CRC retries are spent"),
     ("readsectoronce", 4): _site(None, "block", _REQ_REFUSED),
@@ -254,7 +250,7 @@ C2_SITES.update({
     ("readsectoronce", 10): _site(None, "block", "the block and its CRC were fully taken and disagreed: the transaction was ended and clocked, the card is idle"),
     ("readsectoronce", 11): _site(None, "block", _REQ_CMD13),
     ("readsectorsonce", 1): _site(None, "block", "refused before CMD18 (past the card's end): nothing was sent"),
-    ("readsectorsonce", 2): _site(None, "block", _REQ_NO_R1),
+    ("readsectorsonce", 2): _site(("@endAbandonedRead(",), "block", _NO_R1_READ),
     ("readsectorsonce", 3): _site(("@endAbandonedRead(",), "block", "CMD18 refused: endAbandonedRead() is endCard(PH_READ_STREAM) or PH_READ_IDLE by its argument"),
     ("readsectorsonce", 4): _site(("READ_STREAM",), "method", _POST_LOOP_RS + " (no data token)"),
     ("readsectorsonce", 5): _site(("READ_STREAM",), "method", _POST_LOOP_RS + " (burst expired)"),
@@ -265,7 +261,7 @@ C2_SITES.update({
     ("readsectorsonce", 10): _site(("READ_STREAM",), "method", _END_LATER_OUTER + " (the CMD12 arm, all sectors received)"),
     ("readsectorsonce", 11): _site(("READ_STREAM",), "method", _END_LATER_OUTER + " (the CMD12 arm, incomplete read)"),
     ("readsectorsonce", 12): _site(None, "block", _REQ_CMD13),
-    ("writesectoronce", 1): _site(None, "block", _REQ_NO_R1),
+    ("writesectoronce", 1): _site(("UNKNOWN",), "block", _NO_R1_WRITE),
     ("writesectoronce", 2): _site(None, "block", _REQ_REFUSED),
     ("writesectoronce", 3): _site(None, "block", _REQ_RETRY),
     ("writesectoronce", 4): _site(None, "block", _REQ_REFUSED),
@@ -281,7 +277,7 @@ C2_SITES.update({
     ("writesectorsonce", 1): _site(None, "block", "refused before the session's mark: nothing was sent"),
     ("writesectorsonce", 2): _site(None, "block", "refused before CMD25 (past the card's end): nothing was sent"),
     ("writesectorsonce", 3): _site(None, "block", "the volume mark's own write failed before any block of this call was sent"),
-    ("writesectorsonce", 4): _site(None, "block", _REQ_NO_R1),
+    ("writesectorsonce", 4): _site(("UNKNOWN",), "block", _NO_R1_WRITE),
     ("writesectorsonce", 5): _site(None, "block", _REQ_REFUSED),
     ("writesectorsonce", 6): _site(("UNKNOWN",), "method", _WS_POST_LOOP + " (the $FC token's receive expired)"),
     ("writesectorsonce", 7): _site(("UNKNOWN",), "method", _WS_POST_LOOP + " (the $FC token's receive expired)"),

@@ -304,8 +304,8 @@ CON
      EXPIRY_TOKEN_CASES           = 3     ' the expiries in that wait found before the sweep stops
      EXPIRY_BISECT_TOP            = 16384 ' the n above every transfer a read makes
      EXPIRY_CRC_WINDOW            = 48    ' the n tried below the last that fires, for the two CRC bytes
-     EXPIRY_WRITE_SWEEP           = 24    ' the n tried for a write's gap byte, start token and CRC bytes
-     EXPIRY_WRITE_CASES           = 4     ' the expiries that ended a write found before the sweep stops: gap, token, two CRC bytes
+     EXPIRY_WRITE_SWEEP           = 24    ' the n tried for a write's R1, gap byte, start token and CRC bytes
+     EXPIRY_WRITE_CASES           = 5     ' the expiries that ended a write found before the sweep stops: the R1 the card sent, gap, token, two CRC bytes
      POS_EXP_A                    = 9728  ' the run's pattern position of the block the sector holds before an armed write
      POS_EXP_B                    = 10240 ' ... of the block the armed write carries
      POS_EXP_C                    = 10752 ' ... of the write that follows it
@@ -465,7 +465,7 @@ ttlTraffic2     BYTE    "the line before a command: a busy, held or a release sh
 ttlTraffic3     BYTE    "a write's busy that begins one byte late is waited out; a stream byte in it ends the wait without a ceiling, and the next write succeeds", 0
 ttlTraffic4     BYTE    "a status check waits out a held line; one leading byte before its reply is passed over, and two are a stream that is no reply", 0
 ttlTraffic7     BYTE    "a write whose burst expires is finished with a wrong CRC the card refuses, and the card is ended and confirmed idle", 0
-ttlTraffic8     BYTE    "an expired byte of a write's gap, start token or CRC ends the card with its phase unknown: drained, stopped, and the sector holds its old or new block", 0
+ttlTraffic8     BYTE    "an expired byte of a write's R1, gap, start token or CRC ends the card with its phase unknown: drained, stopped, and the sector holds its old or new block", 0
 ttlTraffic9     BYTE    "a data response of $00 ends a write as a held line, not as silence; a $0D whose busy reaches the ceiling sends no status check, and one whose busy ends does", 0
 ttlTraffic10    BYTE    "a CMD17 answered with a stale R1 bit is refused with no data phase: nothing is ended, stopped or recovered, and the next read succeeds", 0
 ttlTraffic11    BYTE    "a lost status reply after a good write is asked for once more and the write succeeds; two lost replies fail it", 0
@@ -2667,6 +2667,25 @@ PRI noteArmedRead(pTag, status) | state, reason, lastReason, stepId, recStatus, 
     if status == sd.E_CARD_NEEDS_POWER_CYCLE
         sampleStatus, sample := sd.probeCardIdle()
         utils.noteValues3(@"  [%s] the card probe's line sample %w (probe status %d; $FF = released, $1FF = expired)", pTag, sample, sampleStatus)
+    noteLastUnconfirmedStop(pTag)
+
+PRI noteLastUnconfirmedStop(pTag) | count, r1, outcome, stops, cap[4], pre[2]
+' Print the reply of the last CMD12 stop the driver judged unconfirmed (getLastUnconfirmedStop()):
+' its R1 and outcome, the bytes after its stuff byte and those received during its frame. An R1
+' read a few bits late shows as bytes with leading ones ($80 to $FE) before or in place of $04 or
+' $00. Notes only: nothing is scored.
+'
+' @param pTag - Text naming the call, for the lines
+' @local count - Bytes captured through the R1
+' @local r1 - The stop's R1 (outcome and stops alongside: getLastUnconfirmedStop())
+' @local cap - The 16 bytes after the stuff byte
+' @local pre - The 7 bytes received during the frame and the stuff byte
+
+    count, r1, outcome, stops := sd.getLastUnconfirmedStop(@cap, @pre)
+    utils.noteValues5(@"  [%s] last unconfirmed stop: R1 %b, outcome %d (1 no R1, 2 error bits, 3 busy), %d bytes through R1; %d such stops since start()", pTag, r1, outcome, count, stops)
+    utils.noteValues9(@"  [%s]   reply %b %b %b %b %b %b %b %b", pTag, cap.BYTE[0], cap.BYTE[1], cap.BYTE[2], cap.BYTE[3], cap.BYTE[4], cap.BYTE[5], cap.BYTE[6], cap.BYTE[7])
+    utils.noteValues9(@"  [%s]   then  %b %b %b %b %b %b %b %b", pTag, cap.BYTE[8], cap.BYTE[9], cap.BYTE[10], cap.BYTE[11], cap.BYTE[12], cap.BYTE[13], cap.BYTE[14], cap.BYTE[15])
+    utils.noteValues8(@"  [%s]   during the frame and stuff byte %b %b %b %b %b %b %b", pTag, pre.BYTE[0], pre.BYTE[1], pre.BYTE[2], pre.BYTE[3], pre.BYTE[4], pre.BYTE[5], pre.BYTE[6])
 
 PRI noteSite(pSite, status) | state, reason, lastReason, stepId, recStatus
 ' Print the status a call got at the named site of a test and what the driver's records say of the
@@ -3368,8 +3387,26 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
     ' Every cluster a test allocated has been freed again, by a delete or by returning
     ' what an injected failure left lost, so the count is the one the suite started with.
     checkFreeCount(@ttlClosing3, freeAtStart, FALSE)
+    noteFreeCounts(freeAtStart)
 
     debug(" ")
+
+PRI noteFreeCounts(freeAtStart) | freeMaintained, freeCounted, countedErr
+' After the free-count check is scored: print the driver's maintained count (freeSpace()) beside a
+' count of the FAT itself (freeSpaceExact()) and the count the suite began with, so a count that
+' differs tells a stale FSInfo count (the FAT agrees with the start) from a cluster the FAT still
+' holds (the FAT agrees with the maintained count). The scan runs after the score because a
+' completed scan replaces the maintained count. Notes only: nothing is scored.
+'
+' @param freeAtStart - The free count the card carried when the suite began, in clusters
+' @local freeMaintained - freeSpace(), in clusters
+' @local freeCounted - freeSpaceExact(), in clusters
+' @local countedErr - ERROR() after the scan
+
+    freeMaintained := sd.freeSpace() +/ (geoSecPerClus #> 1)                    ' both calls count sectors; the check and freeAtStart count clusters
+    freeCounted := sd.freeSpaceExact() +/ (geoSecPerClus #> 1)
+    countedErr := sd.ERROR()
+    utils.noteValues4(@"  [free count] in clusters: the driver's count %u, the FAT counted %u (scan status %d), the count at the suite's start %u", freeMaintained, freeCounted, countedErr, freeAtStart)
 
 PRI readJudged(handle, pBuf, length, pGuard) : count
 ' A handle read whose result a test judges: the receiving buffer is filled with the dirty pattern
@@ -3787,7 +3824,7 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
 '   - The busy waits of a write (setTestBusyLateStart(), setTestBusyByte()) and the status
 '     check's own preselect and leading bytes (setTestHoldLine(), setTestForceR1LeadRun()).
 '   - The ends of a write that fails after its command went out (trafficWriteStall(),
-'     trafficWriteExpiry(), trafficWriteResponse()): a burst that expires, an expired gap,
+'     trafficWriteExpiry(), trafficWriteResponse()): a burst that expires, an expired R1, gap,
 '     start-token or CRC byte, a data response of $00, and a $0D whose busy ends or reaches the
 '     ceiling. Each ends the card through endCard() and is judged by what that path alone does.
 '   - A CMD17 answered with a stale R1 bit (setTestForceR1()), a status reply lost after a good
@@ -4204,16 +4241,19 @@ PRI trafficWriteStall(testSector) : bCallFailed | status, control, readStatus, b
 
 PRI trafficWriteExpiry(testSector) : bCallFailed | letThrough, ended, control, status, injections, readStatus, endBefore, endAfter, drainBefore, drainAfter, stopsBefore, stops, bChecking, bHoldsB, badEnd, badContent, badRecover
 ' A single-block write in which the (letThrough + 1)th byte transfer expires, tried for each count in turn until the
-' expiries that end the card are found: the gap byte after CMD24's R1, the start token, and the two
-' CRC bytes after the block. The test is already started. Each is the end of a write whose place in
-' its block is not known (endCard(PH_UNKNOWN)): one end (TPC_END_CARD +1), the block drained
+' expiries that end the card are found: the byte that carried CMD24's R1, the gap byte after it, the
+' start token, and the two CRC bytes after the block. An R1 the expiry swallows leaves a card that
+' took CMD24 and waits for its start token, so the driver ends it as any write whose place is not
+' known; it is never left in its data phase for the next command to meet. The test is already
+' started. Each is the end of a write whose place in its block is not known
+' (endCard(PH_UNKNOWN)): one end (TPC_END_CARD +1), the block drained
 ' (TPC_DRAIN +1) and a CMD12 stop sent. The bytes of the failed transfer are clocked as ever, so
 ' the card holds the start token (and, for a CRC byte, the whole block) when the driver gives up;
 ' the block that may have finished with filler is owed one more attempt, which the write makes
 ' once and which succeeds, so the sector holds the armed write's own block, never the filler. An
-' expiry that falls anywhere else (before the command, in the R1 or data-response waits) ends no
-' card and the write goes through. Each probe first writes the old block so the sector's state
-' is known.
+' expiry that falls anywhere else (before the command, on an R1 wait byte that is not the R1, or in
+' the data-response wait) ends no card here, and the write goes through or is recovered. Each
+' probe first writes the old block so the sector's state is known.
 '
 ' @param testSector - The suite's scratch sector
 ' @returns bCallFailed - TRUE when a write or read the test expects to succeed did not

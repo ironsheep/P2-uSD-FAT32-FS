@@ -81,7 +81,7 @@ _t("gate", "endTransaction endTransactionClocked recoverToIdle",
    "the primitive whose own body is the end (CS high, then the clocks)")
 _t("inner", "cmd cmdWithCRC sendAppCmdPrefix sendStopTransmission stopWriteAfterError drainWriteBlock",
    "a step inside a transaction: it leaves CS low for its caller, which owns the end")
-_t("inner", "waitBusyLine waitIfHeld waitDataResponse waitDataToken sendStartToken sendTokenGap frameStart sp_transfer",
+_t("inner", "waitBusyLine waitIfHeld waitDataResponse waitDataToken sendStartToken sendTokenGap frameStart",
    "a wire primitive or wait: its caller owns CS")
 C4_WRAPPERS.update({"endabandonedread": "calls endCard on its one path", "endtokenlessread": "ends on every path through endTransaction or endAbandonedRead"})
 C4_EXTRA_ENDS["readr3r7"] = [(r"(?<![A-Za-z0-9_.])cmd[ \t]*\([ \t]*op\b",
