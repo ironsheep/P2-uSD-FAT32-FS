@@ -1227,6 +1227,7 @@ PRI switchResultRead(computedSpeed, scrStatus, sdSpec) | status, nibble, hzBefor
         status := sd.readSwitchResultRaw(@cmd6Buf)
         nibble := cmd6Buf[16] & $0F
         utils.noteValues5(@"  [cmd6 switch] check read %d, byte 13 bit 1 %d; switch status %d, group 1 result %d, clock before %u Hz", checkStatus, capBit, status, nibble, hzBefore)
+        noteSwitchRecord(@"cmd6 switch")
         utils.evaluateSubValue(status, @"readSwitchResultRaw() status", sd.SUCCESS)
         utils.evaluateSubValue(nibble, @"function group 1 result: 1 where the check offers High-Speed, $F where it does not (-1: no check-mode oracle)", want)
         utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after readSwitchResultRaw()", false)
@@ -1237,6 +1238,40 @@ PRI switchResultRead(computedSpeed, scrStatus, sdSpec) | status, nibble, hzBefor
         utils.evaluateSubValue(readStatus, @"sector 0 read at that clock after readSwitchResultRaw()", sd.SUCCESS)
     utils.checkGuard(@cmd6Buf_guard, @"cmd6Buf guard")
     utils.showSubTestResults()
+
+PRI noteSwitchRecord(pTag) | confirmFn, confirmStatus, controlFn, controlStatus, backFn, backStatus, state, stateReason, recReason, recStep, recStatus, recHs, gateRefusals, npcInits
+' Print the driver's record of a switch and of the card's recovery, in two note lines, straight after
+' a call that may have switched the card: in a build with the INSTRUMENT tier the switch's
+' confirmation (function group 1, status, and the control query's), and the switch back's (function
+' group 1, status); and in every build the card state and its reason, the last recovery (reason,
+' step, status, high-speed status) and the recoveries' npcInits and gateRefusals counts. It reads
+' the driver's records only and scores nothing.
+'
+' @param pTag - the name the lines carry, as @"..." text
+' @local confirmFn - debugGetLastSwitchConfirm() function group 1
+' @local confirmStatus - its status
+' @local controlFn - its control query's function group 1
+' @local controlStatus - its control query's status
+' @local backFn - debugGetLastSwitchBack() function group 1
+' @local backStatus - its status
+' @local state - cardState() state
+' @local stateReason - its reason
+' @local recReason - getLastRecovery() reason
+' @local recStep - its step
+' @local recStatus - its status
+' @local recHs - its high-speed status
+' @local gateRefusals - getRecoveryDetail() gateRefusals
+' @local npcInits - its npcInits
+
+#ifdef SPD_INSTR
+    confirmFn, confirmStatus, controlFn, controlStatus := sd.debugGetLastSwitchConfirm()
+    backFn, backStatus := sd.debugGetLastSwitchBack()
+    utils.noteValues7(@"  [%s] switch confirmation fn %d status %d, control fn %d status %d; switch back fn %d status %d", pTag, confirmFn, confirmStatus, controlFn, controlStatus, backFn, backStatus)
+#endif
+    state, stateReason := sd.cardState()
+    recReason, recStep, recStatus, recHs := sd.getLastRecovery()
+    _, gateRefusals, _, _, _, _, _, _, npcInits := sd.getRecoveryDetail()
+    utils.noteValues9(@"  [%s] card state %d reason %d; last recovery reason %d step %d status %d hs %d; gateRefusals %d npcInits %d", pTag, state, stateReason, recReason, recStep, recStatus, recHs, gateRefusals, npcInits)
 
 PRI noWorkerRefusals() | result
 ' One test: with no worker running, attemptHighSpeed(), checkHighSpeedCapability(),
@@ -1373,6 +1408,7 @@ PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errC
     errCode := sd.ERROR()
     hookCount := sd.getTestErrorCount()
     sd.clearTestErrors()
+    noteSwitchRecord(@"armed attempt")
     bActive := sd.isHighSpeedActive()
     hz := sd.getSPIFrequency()
     tranSpeed := readTranSpeed()
@@ -1668,6 +1704,7 @@ PRI switchBackUnconfirmed(computedSpeed, expHighSpeed, cardIdx) | status, errCod
     sd.clearTestErrors()
     catchAfter, catchReason := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     provenAfter, _, retriedAfter := sd.getRecoveryCounts()
+    noteSwitchRecord(@"confirmation CRC corrupted")
 #ifdef SPD_INSTR
     confirmFn, confirmStatus, _, _ := sd.debugGetLastSwitchConfirm()
     backFn, backStatus := sd.debugGetLastSwitchBack()
@@ -1678,6 +1715,7 @@ PRI switchBackUnconfirmed(computedSpeed, expHighSpeed, cardIdx) | status, errCod
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     bytefill(@cmd6Buf, 0, CMD6_STATUS_BYTES)
     controlStatus := sd.readSwitchResultRaw(@cmd6Buf)
+    noteSwitchRecord(@"unarmed call")
     utils.checkGuard(@cmd6Buf_guard, @"cmd6Buf guard")
 
     utils.evaluateSubValue(hookCount, @"both attempts of the confirmation query, the third CMD6 read, had their CRC corrupted (precondition)", REG_CRC_ATTEMPTS_DOC)
@@ -1751,6 +1789,7 @@ PRI switchBackForcedUnconfirmed(computedSpeed, expHighSpeed, cardIdx) | status, 
     provenAfter, _, retriedAfter := sd.getRecoveryCounts()
     lastReason, _, _, _ := sd.getLastRecovery()
     state, _ := sd.cardState()
+    noteSwitchRecord(@"confirmation forced unconfirmed")
     utils.checkGuard(@cmd6Buf_guard, @"cmd6Buf guard")
     utils.initGuard(@readBuffer_guard)
     readStatus := sd.readSectorRaw(0, @readBuffer)
@@ -1907,6 +1946,7 @@ PRI recoveryHsRestoreFails(computedSpeed, expHighSpeed, cardIdx) | hsResult, bSw
     provenAfter, failedAfter, _ := sd.getRecoveryCounts()
     _, _, _, _, _, _, _, hsLostAfter, _ := sd.getRecoveryDetail()
     _, stepId, _, hsStatus := sd.getLastRecovery()
+    noteSwitchRecord(@"restore forced to fail")
     readStatus := sd.readSectorRaw(0, @readBuffer)
     debug[utils.CH_DETAIL]("   recovery with the high-speed restore forced to fail: read ", sdec_(status), ", hsStatus ", sdec_(hsStatus), ", step ", sdec_(stepId), ", hsLost ", sdec_(hsLostBefore), "->", sdec_(hsLostAfter))
 

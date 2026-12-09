@@ -104,12 +104,16 @@ CON
      DF_CAP_MAX = 512
 
      ' The card-state group: where each write's block sits in this run's nonce pattern, how long a
-     ' write's busy is held under the ceiling, and how long a line is held past the default ceiling
+     ' write's busy is held under the ceiling (the card's write mark, 250 ms or 500 ms above
+     ' SDXC_SECTORS sectors, plus HELD_BUSY_MARGIN_MS: past the mark whichever card is seated, and
+     ' well under the default ceiling), and how long a line is held past the default ceiling
      ' (2,000 ms): 300 ms of the hold are left when the wait gives up.
      POS_STATE_A = $5100
      POS_STATE_B = $6200
      POS_STATE_C = $7300
-     HELD_BUSY_MS = 400
+     HELD_BUSY_MARGIN_MS = 150
+     MARK_WRITE_MS = 250
+     MARK_WRITE_SDXC_MS = 500
      NPC_HOLD_MS = 2300
     BUDGET_MS = 600                                     ' the shortened recovery budget of the budget test
     BUDGET_HOLD_MS = 1200                               ' the end's busy there: past BUDGET_MS and far under the busy ceiling
@@ -1183,25 +1187,28 @@ PRI multiMatchesSingles() : bMatch | s1, s2
     s2 := sd.readSectorRaw(fxSector + 1, @readBuffer2)
     bMatch := s1 == sd.SUCCESS AND s2 == sd.SUCCESS AND utils.bytesEqual(@multiBuf, @readBuffer, BUFFER_SIZE) AND utils.bytesEqual(@multiBuf + BUFFER_SIZE, @readBuffer2, BUFFER_SIZE)
 
-PRI heldBusyTest() | status, overBefore, overAfter, provenBefore, provenAfter, state, reason, longest
+PRI heldBusyTest() | status, overBefore, overAfter, provenBefore, provenAfter, state, reason, longest, heldMs
 ' TEST 1 of the group: a write whose busy is held past its mark and under the ceiling returns
 ' SUCCESS. The wait is counted past its mark, lasts the hold, runs no recovery and leaves the
-' state CST_READY.
+' state CST_READY. The hold is the card's write mark (the driver's: 250 ms, 500 ms for a card of
+' more than SDXC_SECTORS sectors, from cardSizeSectors()) and HELD_BUSY_MARGIN_MS.
 '
 ' @local status - The write's status
 ' @local overBefore - getOverSpecCount(WC_WRITE_BUSY) over-mark count before (overAfter after)
 ' @local provenBefore - Recoveries proven before (provenAfter after)
 ' @local state - cardState()'s state after (reason alongside)
 ' @local longest - getLongestWaitMs(WC_WRITE_BUSY)
+' @local heldMs - The hold: the card's write mark and the margin
 
     utils.startTest(@"A write held busy past the mark and under the ceiling returns SUCCESS: the wait is counted over its mark and lasts the hold, no recovery runs and the state is CST_READY")
     utils.setCheckCountPerTest(5)
     sd.clearTestErrors()
+    heldMs := ((sd.cardSizeSectors() > sd.SDXC_SECTORS) ? MARK_WRITE_SDXC_MS : MARK_WRITE_MS) + HELD_BUSY_MARGIN_MS
     sd.clearWaitRecords()
     overBefore, _ := sd.getOverSpecCount(sd.WC_WRITE_BUSY)
     provenBefore, _, _ := sd.getRecoveryCounts()
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STATE_A)
-    sd.setTestBusyHold(HELD_BUSY_MS)
+    sd.setTestBusyHold(heldMs)
     status := sd.writeSectorRaw(fxSector, @writeBuffer)
     sd.clearTestErrors()
     overAfter, _ := sd.getOverSpecCount(sd.WC_WRITE_BUSY)
@@ -1210,7 +1217,7 @@ PRI heldBusyTest() | status, overBefore, overAfter, provenBefore, provenAfter, s
     state, reason := sd.cardState()
     utils.evaluateSubValue(status, @"the write held busy under the ceiling", sd.SUCCESS)
     utils.evaluateSubValue(overAfter - overBefore, @"waits counted past the write mark (getOverSpecCount())", 1)
-    utils.evaluateSubBool(longest >= HELD_BUSY_MS - 50, @"the longest write wait lasted the hold (getLongestWaitMs())", true)
+    utils.evaluateSubBool(longest >= heldMs - 50, @"the longest write wait lasted the hold (getLongestWaitMs())", true)
     utils.evaluateSubValue(provenAfter - provenBefore, @"recoveries counted (getRecoveryCounts())", 0)
     utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE, @"cardState() reads CST_READY", true)
     utils.showSubTestResults()
@@ -1529,7 +1536,7 @@ PRI idleFlushNpcTest() | handle, status, closeStatus, framesBefore, inNpcBefore,
     utils.showSubTestResults()
     sd.deleteFile(@recWriteFile)
 
-PRI budgetTest() | status, ctlStatus, nextStatus, state, reason, hitsBefore, hitsAfter, hitsCtl, endBefore, endAfter, recBefore, recAfter, gateBefore, gateAfter, retriedBefore, retriedAfter
+PRI budgetTest() | status, ctlStatus, nextStatus, state, reason, hitsBefore, hitsAfter, hitsCtl, endBefore, endAfter, recBefore, recAfter, gateBefore, gateAfter, retriedBefore, retriedAfter, refBefore, refAfter, rfBefore, rfAfter, hitsNext, stateNext, reasonNext, lrReason, lrStep, lrStatus, lrHs
 ' TEST 11: a command's recovery budget. A single-block write whose burst stalls is ended by the
 ' driver, and the busy of that end is held for longer than a shortened budget
 ' (setTestEpisodeBudget()) and far under the busy ceiling: the wait is clipped to what the budget
@@ -1546,6 +1553,14 @@ PRI budgetTest() | status, ctlStatus, nextStatus, state, reason, hitsBefore, hit
 ' @local recBefore - getTestPathCount(TPC_RECOVER_CARD) before it (recAfter after)
 ' @local gateBefore - gateRecoveries after it (gateAfter after the next call)
 ' @local retriedBefore - Operations retried before the control (retriedAfter after)
+' @local refBefore - getRecoveryDetail() gateRefusals after the budgeted write (refAfter after the next call)
+' @local rfBefore - getRecoveryDetail() retriesFailed after the budgeted write (rfAfter after the next call)
+' @local hitsNext - getRecoveryDetail() deadlineHits after the next call
+' @local stateNext - cardState() after the next call (reasonNext alongside)
+' @local lrReason - getLastRecovery()'s reason after the next call
+' @local lrStep - its step
+' @local lrStatus - its status
+' @local lrHs - its high-speed restore's code
 
     utils.startTest(@"A busy held past a shortened recovery budget ends the call with E_CARD_NEEDS_POWER_CYCLE for CSRN_EPISODE_DEADLINE, deadlineHits +1 and no recovery started; the next call recovers; the same hold under the shipping budget is written again")
     utils.setCheckCountPerTest(6)
@@ -1564,10 +1579,15 @@ PRI budgetTest() | status, ctlStatus, nextStatus, state, reason, hitsBefore, hit
     _, _, _, hitsAfter, _, _, _, _, _ := sd.getRecoveryDetail()
     endAfter, _ := sd.getTestPathCount(sd.TPC_END_CARD)
     recAfter, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
-    gateBefore, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    gateBefore, refBefore, rfBefore, _, _, _, _, _, _ := sd.getRecoveryDetail()
     sd.clearTestErrors()                                                        ' the budget is the shipping one again
     nextStatus := sd.readSectorRaw(fxSector, @readBuffer)
-    gateAfter, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    gateAfter, refAfter, rfAfter, hitsNext, _, _, _, _, _ := sd.getRecoveryDetail()
+    stateNext, reasonNext := sd.cardState()
+    lrReason, lrStep, lrStatus, lrHs := sd.getLastRecovery()
+    utils.noteValues7(@"  [budget next call] status %d, state %d reason %d, gateRecoveries %d to %d, gateRefusals %d to %d", nextStatus, stateNext, reasonNext, gateBefore, gateAfter, refBefore, refAfter)
+    utils.noteValues4(@"  [budget next call] retriesFailed %d to %d, deadlineHits %d to %d", rfBefore, rfAfter, hitsAfter, hitsNext)
+    utils.noteValues4(@"  [budget next call] last recovery reason %d step %d status %d hs %d", lrReason, lrStep, lrStatus, lrHs)
     _, _, retriedBefore := sd.getRecoveryCounts()
     sd.setTestForceStreamerStall()
     sd.setTestBusyHold(BUDGET_HOLD_MS)

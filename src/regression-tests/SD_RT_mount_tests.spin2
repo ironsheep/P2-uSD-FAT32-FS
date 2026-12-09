@@ -4710,19 +4710,27 @@ PRI initRefusedByUnclassifiedCmd8() | status, errCount
     utils.showSubTestResults()
     reinitRaw()
 
-PRI initAsksCmd16Twice() | bSdsc, errTwice, statusTwice, errOnce, statusOnce
+PRI initAsksCmd16Twice() | bSdsc, errTwice, statusTwice, probeTwice, errOnce, statusOnce, probeOnce
 ' One test, on CMD16's judgement on a byte-addressed card: only an R1 of exactly $00 accepts it, a
 ' refusal is asked again once, and a second refusal fails the init with E_BAD_RESPONSE. CMD16 is
-' sent to an SDSC card only, so the expectations follow the card the OCR's CCS bit names: on an
-' SDHC or SDXC card the hook never fires (0 forged replies) and both inits succeed. Starts with
-' the RAW session ended; the card is initialized again between the two arms and afterwards.
-' Entered in RAW mode; left in RAW mode.
+' sent to an SDSC card only at step 7.5, so the expectations follow the card the OCR's CCS bit
+' names. The hook is not aimed at a step: it forges the next CMD16 sent, and the command-CRC
+' probe's control frame is a CMD16 as well, sent after step 7.5. On an SDSC card step 7.5 takes
+' the forged replies first (2 and 1 forged; two refusals fail the init before the probe runs, one
+' is asked again and the probe then meets the card's own replies). On an SDHC or SDXC card step 7.5
+' sends none, so the one forged reply in each arm is the probe's baseline control frame, which
+' leaves the probe at CRCP_NO_BASELINE (spec 7.2.3: CMD16 is ignored by such a card, so the
+' probe's frame is the only CMD16 on the wire); the hook's remainder is left unused and both inits
+' succeed. Starts with the RAW session ended; the card is initialized again between the two arms
+' and afterwards. Entered in RAW mode; left in RAW mode.
 '
 ' @local bSdsc - The card is byte-addressed (CCS clear)
 ' @local errTwice - Forged replies when two were armed
 ' @local statusTwice - The init's return then
+' @local probeTwice - The command-CRC probe's outcome then
 ' @local errOnce - Forged replies when one was armed
 ' @local statusOnce - The init's return then
+' @local probeOnce - The command-CRC probe's outcome then
 
     bSdsc := (sd.getOCR() & $4000_0000) == 0
     ifnot endRawSession()
@@ -4733,6 +4741,7 @@ PRI initAsksCmd16Twice() | bSdsc, errTwice, statusTwice, errOnce, statusOnce
     sd.setTestForceR1(sd.CMD16, sd.R1_ILLEGAL_CMD, 2)
     statusTwice := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     errTwice := sd.getTestErrorCount()
+    probeTwice := sd.getCommandCRCProbe()
     sd.setTestForceR1(-1, 0, 0)
     reinitRaw()
     sd.unmount()
@@ -4740,11 +4749,13 @@ PRI initAsksCmd16Twice() | bSdsc, errTwice, statusTwice, errOnce, statusOnce
     sd.setTestForceR1(sd.CMD16, sd.R1_ILLEGAL_CMD, 1)
     statusOnce := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     errOnce := sd.getTestErrorCount()
+    probeOnce := sd.getCommandCRCProbe()
     sd.setTestForceR1(-1, 0, 0)
-    utils.evaluateSubValue(errTwice, @"two refusals armed: the replies forged are two on a byte-addressed card, none on a block-addressed one", bSdsc ? 2 : 0)
+    utils.noteValues2(@"  [cmd16] command-CRC probe after the two-refusal arm %d, after the one-refusal arm %d", probeTwice, probeOnce)
+    utils.evaluateSubValue(errTwice, @"two refusals armed: the replies forged are two on a byte-addressed card (step 7.5), one on a block-addressed one (the probe's baseline CMD16)", bSdsc ? 2 : 1)
     utils.evaluateSubValue(statusTwice, @"and the init reports E_BAD_RESPONSE on a byte-addressed card, SUCCESS on a block-addressed one", bSdsc ? sd.E_BAD_RESPONSE : sd.SUCCESS)
-    utils.evaluateSubValue(errOnce, @"one refusal armed: one reply forged on a byte-addressed card, none on a block-addressed one", bSdsc ? 1 : 0)
-    utils.evaluateSubValue(statusOnce, @"and the init succeeds: the refusal was asked again", sd.SUCCESS)
+    utils.evaluateSubValue(errOnce, @"one refusal armed: one reply forged, step 7.5's on a byte-addressed card, the probe's baseline CMD16 on a block-addressed one", 1)
+    utils.evaluateSubValue(statusOnce, @"and the init succeeds: the refusal was asked again, or the probe took it", sd.SUCCESS)
     utils.showSubTestResults()
     reinitRaw()
 

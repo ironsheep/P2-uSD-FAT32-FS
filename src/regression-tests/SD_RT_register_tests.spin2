@@ -318,12 +318,15 @@ CON
      ' ERROR() that the call under test must replace
      BAD_DATA_PIN            = SD_SCK - 5
 
-' Enable register and raw access, and the fault-injection hooks the failure limbs use
+' Enable register and raw access, the fault-injection hooks the failure limbs use, and the
+' state and recovery records and the last-command readers the forced-read notes print
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
+#define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_DEBUG
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_REGISTERS
@@ -333,11 +336,17 @@ CON
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#define SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_HEALTH
+#define SD_INCLUDE_DEBUG
+#pragma exportdef SD_INCLUDE_DEBUG
 #else
 #ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_DEBUG
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -1345,7 +1354,38 @@ PRI registerForcedBadResponse() | which
         forcedR1One(which, $04, sd.E_BAD_RESPONSE)
     utils.showSubTestResults()
 
-PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refStatus, stopsBefore, stops
+PRI noteRecovery(which, provenBefore, failedBefore, retriedBefore) | state, stateReason, recReason, recStep, recStatus, recHs, proven, failed, retried
+' Print one note line of the driver's record straight after a register read whose R1 was forced:
+' the card state and its reason, the last recovery (reason, step, status, high-speed status), the
+' recoveries proven, failed and operations retried since the counts passed in; and, in a build
+' with SD_INCLUDE_DEBUG, a second line with the last CMD12 R1 and the last CMD13 word. It reads
+' the driver's records only and scores nothing.
+'
+' @param which - REG_CSD, REG_CID, REG_SCR or REG_SDS
+' @param provenBefore - getRecoveryCounts() proven before the read
+' @param failedBefore - its failed before the read
+' @param retriedBefore - its retried before the read
+' @local state - cardState() state
+' @local stateReason - its reason
+' @local recReason - getLastRecovery() reason
+' @local recStep - its step
+' @local recStatus - its status
+' @local recHs - its high-speed status
+' @local proven - getRecoveryCounts() proven now
+' @local failed - its failed now
+' @local retried - its retried now
+
+#ifdef SD_INCLUDE_HEALTH
+    state, stateReason := sd.cardState()
+    recReason, recStep, recStatus, recHs := sd.getLastRecovery()
+    proven, failed, retried := sd.getRecoveryCounts()
+    utils.noteValues10(@"  [%s forced read] state %d reason %d; last recovery reason %d step %d status %d hs %d; recoveries +%d proven +%d failed +%d retried", registerName(which), state, stateReason, recReason, recStep, recStatus, recHs, proven - provenBefore, failed - failedBefore, retried - retriedBefore)
+#endif
+#ifdef SD_INCLUDE_DEBUG
+    utils.noteValues3(@"  [%s forced read] last CMD12 R1 %b, last CMD13 %w", registerName(which), sd.getLastCMD12R1(), sd.getLastCMD13())
+#endif
+
+PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refStatus, stopsBefore, stops, provenBefore, failedBefore, retriedBefore
 ' FORCED_R1_CHECKS checks: one register read with its R1 forced for one attempt, then a clean read.
 ' The read must report the status the R1 implies, leave it in ERROR(), count the one substitution
 ' and nothing else, and end with a CMD12 stop: a register read that ends without its block
@@ -1364,16 +1404,23 @@ PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refSta
 ' @local refStatus - The clean read's return code
 ' @local stopsBefore - getTestCmd12StopCount() before the forced read
 ' @local stops - CMD12 stops the forced read sent
+' @local provenBefore - getRecoveryCounts() proven before the forced read
+' @local failedBefore - its failed before the forced read
+' @local retriedBefore - its retried before the forced read
 
     sd.clearTestErrors()
     utils.noteValues3(@"  %s with the R1 forced to %b, expecting status %d", registerName(which), r1Value, expectStatus)
     stopsBefore := sd.getTestCmd12StopCount()                                   ' never reset: the forced read's own stops are the difference
+#ifdef SD_INCLUDE_HEALTH
+    provenBefore, failedBefore, retriedBefore := sd.getRecoveryCounts()
+#endif
     sd.setTestForceRegisterR1(r1Value, 1)
     status := readFilled(which, @regGot, FILL_B)
     errCode := sd.ERROR()
     counted := sd.getTestErrorCount()
     stops := sd.getTestCmd12StopCount() - stopsBefore
     sd.clearTestErrors()                                                        ' disarm, should the substitution not have been used
+    noteRecovery(which, provenBefore, failedBefore, retriedBefore)
     utils.evaluateSubValue(status, @"the read with the R1 forced reports the status that R1 implies", expectStatus)
     utils.evaluateSubValue(errCode, @"ERROR() after the forced read carries it", expectStatus)
     utils.evaluateSubValue(counted, @"test errors counted by the forced read (the one substituted R1, no retry)", 1)

@@ -5267,6 +5267,794 @@
           "must_fail": ["Before any call the lock pair reads -1 and -1, and the first start() logs no lock return"]
         }
       }
+    },
+    {
+      "name": "rework-read-single-no-recovery",
+      "helper": "readSector (the wrapper)",
+      "edit": "an unconfirmed single-block read is not recovered: the recovery is skipped and the read is repeated on the card that is still unconfirmed",
+      "target": "    if recoverCard(FALSE) <> SUCCESS\n      return E_CARD_NEEDS_POWER_CYCLE\n    retried_ops++\n    status := readSectorOnce(sector, buf_type)",
+      "replacement": "    if FALSE\n      return E_CARD_NEEDS_POWER_CYCLE\n    retried_ops++\n    status := readSectorOnce(sector, buf_type)",
+      "note": "The retry runs with the state still CST_UNCONFIRMED, so the wrapper's own check after it fails the retry: E_CARD_NEEDS_POWER_CYCLE and CSRN_RETRY_FAILED where the tests expect SUCCESS and a proven recovery.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["setTestForceRxExpiry(32, 0): the next 32-bit transfer, a command's argument, expires, once: the unconfirmed state it raised is recovered and the read made again, and it returns the sector", "A one-shot TF_READ arming is recovered by the driver's retry: the read succeeds, a retry is counted, one injection fires"]
+        }
+      }
+    },
+    {
+      "name": "rework-read-single-no-retry",
+      "helper": "readSector (the wrapper)",
+      "edit": "a single-block read that was recovered is not made again: the first attempt's failure is returned with the card READY",
+      "target": "    retried_ops++\n    status := readSectorOnce(sector, buf_type)\n    if card_state <> CST_READY\n      status := failRetry()",
+      "replacement": "    retried_ops++",
+      "note": "The recovery is proven, so the state reads READY, but the caller gets the first attempt's E_TIMEOUT and no sector.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["A one-shot TF_READ arming is recovered by the driver's retry: the read succeeds, a retry is counted, one injection fires"]
+        }
+      }
+    },
+    {
+      "name": "rework-read-multi-no-recovery",
+      "helper": "readSectors (the wrapper)",
+      "edit": "an unconfirmed multi-block read is not recovered before its second attempt",
+      "target": "    if recoverCard(FALSE) <> SUCCESS\n      last_cmd18_fail := 6",
+      "replacement": "    if FALSE\n      last_cmd18_fail := 6",
+      "note": "The second attempt runs on a card still CST_UNCONFIRMED and the wrapper fails the retry; the recovery counts the tests assert (proven +1) stay at zero.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS, one recovery proven and one retry, the data equal to single reads, the state CST_READY, the reason CSRN_STOP_UNCONFIRMED"]
+        },
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["A multi-block read whose CMD12 and card end are reported unconfirmed, on the demoted CMD23 arm, is recovered and made again: SUCCESS, one recovery proven, the card READY, with the stop recorded", "The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-read-multi-no-retry",
+      "helper": "readSectors (the wrapper)",
+      "edit": "a multi-block read that was recovered is not made again: the first attempt's count is returned with the card READY",
+      "target": "    retried_ops++\n    sectors_read := readSectorsOnce(start_sector, count, p_buffer)\n    if card_state <> CST_READY\n      failRetry()\n      last_cmd18_fail := 6\n      last_cmd18_sread := 0",
+      "replacement": "    retried_ops++",
+      "note": "The first attempt's count (0 after an unconfirmed end) comes back although the recovery is proven.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS, one recovery proven and one retry, the data equal to single reads, the state CST_READY, the reason CSRN_STOP_UNCONFIRMED"]
+        },
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["A multi-block read whose CMD12 and card end are reported unconfirmed, on the demoted CMD23 arm, is recovered and made again: SUCCESS, one recovery proven, the card READY, with the stop recorded", "The CMD13 after a kept CMD23 read shows a stream: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-write-single-no-recovery",
+      "helper": "writeSector (the wrapper)",
+      "edit": "an unconfirmed single-block write is not recovered before its second attempt",
+      "target": "    if recoverCard(FALSE) <> SUCCESS\n      return E_CARD_NEEDS_POWER_CYCLE\n  elseif card_state == CST_NEEDS_POWER_CYCLE",
+      "replacement": "    if FALSE\n      return E_CARD_NEEDS_POWER_CYCLE\n  elseif card_state == CST_NEEDS_POWER_CYCLE",
+      "note": "The second attempt runs on a card still CST_UNCONFIRMED and the wrapper fails the retry. The unconfirmed write arises from a stream byte in the busy wait (setTestBusyByte).",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["setTestBusyByte(): a stream byte in the write's busy wait raises the state to UNCONFIRMED (CSRN_PHASE_UNKNOWN), the card is recovered and the write made again, and it and the next write succeed"]
+        }
+      }
+    },
+    {
+      "name": "rework-write-single-owed-ignored",
+      "helper": "writeSector (the wrapper)",
+      "edit": "a write owed a retry by retry_owed (a block possibly finished with filler bytes) on a card that is confirmed idle is not written again",
+      "target": "  elseifnot retry_owed\n    return\n  retried_ops++\n  retry_owed := FALSE\n  status := writeSectorOnce(sector, buf_type)",
+      "replacement": "  else\n    return\n  retried_ops++\n  retry_owed := FALSE\n  status := writeSectorOnce(sector, buf_type)",
+      "note": "A stalled burst is drained and confirmed idle with the state READY; only retry_owed makes the wrapper write again, so the sector keeps its old content and the write returns the first attempt's failure.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back", "A single-block write whose burst stalls on both attempts returns the retry's failure with the state CST_READY, one retry and no recovery: two attempts and never a third"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["setTestForceStreamerStallCount() stalls exactly its count of bursts: none unarmed, one is drained and the write retried, two fail the retry after two drains and never three, and nothing stalls once it is cleared"]
+        }
+      }
+    },
+    {
+      "name": "rework-write-single-retry-unbounded",
+      "helper": "writeSector (the wrapper)",
+      "edit": "a second attempt that is owed a retry again gets a third attempt",
+      "target": "  status := writeSectorOnce(sector, buf_type)\n  if card_state <> CST_READY\n    status := failRetry()",
+      "replacement": "  status := writeSectorOnce(sector, buf_type)\n  if retry_owed\n    retry_owed := FALSE\n    status := writeSectorOnce(sector, buf_type)\n  if card_state <> CST_READY\n    status := failRetry()",
+      "note": "The one-retry bound: two attempts and never a third (TPC_DRAIN +2). Under the edit a count-2 stall is followed by a clean third attempt, so the write succeeds and the drain count reads 2 only if the third attempt is not stalled.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A single-block write whose burst stalls on both attempts returns the retry's failure with the state CST_READY, one retry and no recovery: two attempts and never a third"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["setTestForceStreamerStallCount() stalls exactly its count of bursts: none unarmed, one is drained and the write retried, two fail the retry after two drains and never three, and nothing stalls once it is cleared"]
+        }
+      }
+    },
+    {
+      "name": "rework-write-multi-no-recovery",
+      "helper": "writeSectors (the wrapper)",
+      "edit": "an unconfirmed multi-block write is not recovered before its second attempt",
+      "target": "    if recoverCard(FALSE) <> SUCCESS\n      last_cmd25_fail := 5\n      return 0",
+      "replacement": "    if FALSE\n      last_cmd25_fail := 5\n      return 0",
+      "note": "The CMD12 forged to R1 $08 leaves the card unconfirmed; the test expects the card recovered and the range written again.",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["The CMD12 that stops a multi-block write after a refused block is confirmed by an R1 of $04 and a clean status check, and not by an R1 of $08: E_WRITE_REJECTED after $04, and after $08 the card recovered and the range written again"]
+        }
+      }
+    },
+    {
+      "name": "rework-write-multi-owed-ignored",
+      "helper": "writeSectors (the wrapper)",
+      "edit": "a multi-block write owed a retry by retry_owed on a card confirmed idle is not written again",
+      "target": "  elseifnot retry_owed\n    return\n  retried_ops++\n  retry_owed := FALSE\n  sectors_written := writeSectorsOnce(start_sector, count, p_buffer)",
+      "replacement": "  else\n    return\n  retried_ops++\n  retry_owed := FALSE\n  sectors_written := writeSectorsOnce(start_sector, count, p_buffer)",
+      "note": "A burst that expired or a block with no data response is ended, confirmed idle and READY; only retry_owed repeats the range.",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["A multi-block write whose first burst expired ends the card with a wrong CRC and a CMD12 (the drain's byte of the data-response form, one stop, one end, state READY), is made again, and succeeds", "A multi-block write with no data response for a block ends the card as a multi-block write's end: one end, one drain, one CMD12, no recovery; the write is made again whole and succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-gate-always-open",
+      "helper": "gateClosed",
+      "edit": "the entry gate never closes: a frame sender in CST_NEEDS_POWER_CYCLE goes on to send",
+      "target": "      ifnot handback_active\n        bClosed := TRUE",
+      "replacement": "      ifnot handback_active\n        bClosed := FALSE",
+      "note": "The dispatcher's cardGate() still refuses commands, so only the internal senders the gate guards (the unmount's sector writes, a frame sender reached by a path that skipped the dispatcher) differ; the unmount in NEEDS_POWER_CYCLE with the line held must send no frame.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["unmount() in CST_NEEDS_POWER_CYCLE with the line held returns E_CARD_NEEDS_POWER_CYCLE and sends no frame; after the release mount() succeeds with a full init (npcInits +1)"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["getTestFramesSent() counts a write's command frames, and none went out with the card in CST_NEEDS_POWER_CYCLE"]
+        }
+      }
+    },
+    {
+      "name": "rework-gate-skips-line-sample",
+      "helper": "cardGate",
+      "edit": "the gate recovers without taking the line sample first, so a card still holding its line is sent a recovery",
+      "target": "  if sampleLine() == $FF\n    if recoverCard(TRUE) == SUCCESS",
+      "replacement": "  if TRUE\n    if recoverCard(TRUE) == SUCCESS",
+      "note": "A call during the hold must be refused with no frame; the recovery's endCard() and re-init send frames into the held line.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A write held past the busy ceiling returns E_CARD_NEEDS_POWER_CYCLE; a call during the hold is refused with no frame; after the release the next call recovers the card through the gate and succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-gate-never-recovers",
+      "helper": "cardGate",
+      "edit": "the gate samples the line but never recovers: a card whose line was released stays refused",
+      "target": "    if recoverCard(TRUE) == SUCCESS\n      gate_recoveries++",
+      "replacement": "    if FALSE\n      gate_recoveries++",
+      "note": "After the release the next call must recover the card through the gate and succeed; gateRecoveries must move.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A write held past the busy ceiling returns E_CARD_NEEDS_POWER_CYCLE; a call during the hold is refused with no frame; after the release the next call recovers the card through the gate and succeeds", "A call made in CST_NEEDS_POWER_CYCLE with the line released, whose own read end is forged unconfirmed once, recovers twice and succeeds: gateRecoveries +1 and recoveries proven +2"]
+        }
+      }
+    },
+    {
+      "name": "rework-gate-recovery-spends-budget",
+      "helper": "recoverCard (the gate's own flag)",
+      "edit": "the gate's recovery spends the command's own recovery",
+      "target": "  if NOT bGate\n    recovery_spent := TRUE",
+      "replacement": "  recovery_spent := TRUE",
+      "note": "Item 36: a call that meets NEEDS_POWER_CYCLE with the line released and whose own read is then forged unconfirmed recovers twice; with the budget spent by the gate the second recovery is refused.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A call made in CST_NEEDS_POWER_CYCLE with the line released, whose own read end is forged unconfirmed once, recovers twice and succeeds: gateRecoveries +1 and recoveries proven +2"]
+        }
+      }
+    },
+    {
+      "name": "rework-catchall-never-recovers",
+      "helper": "catchAll",
+      "edit": "the end-of-command catch-all returns before it recovers an unconfirmed card",
+      "target": "  if card_state <> CST_UNCONFIRMED\n    return\n#ifdef SD_INCLUDE_TEST_HOOKS\n  test_path_count[TPC_CATCH_ALL]++",
+      "replacement": "  if TRUE\n    return\n#ifdef SD_INCLUDE_TEST_HOOKS\n  test_path_count[TPC_CATCH_ALL]++",
+      "note": "Every site that closes with the catch-all (dispatcher, idle flush, final unmount of stop()) then leaves the card CST_UNCONFIRMED.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]
+        },
+        "SD_RT_idle_worker_tests": {
+          "must_fail": ["An idle flush that ends unconfirmed is recovered by its catch-all and not run again: TPC_CATCH_ALL +1, one recovery proven, none retried, reason CSRN_PHASE_UNKNOWN, the card state CST_READY"]
+        },
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["stop() of a card its command left unconfirmed recovers it before the hand-back: one catch-all, one proven recovery, SUCCESS, CST_READY"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["setTestLeaveUnconfirmed() fires once, at the end of the command it names: the catch-all recovers it and the command is made again; the next call and a call with another command's code armed are untouched"]
+        }
+      }
+    },
+    {
+      "name": "rework-catchall-repeats-unmount",
+      "helper": "catchRetries",
+      "edit": "the catch-all runs the unmount again after it recovered the card (it is recovered, not repeated)",
+      "target": "    CMD_SET_CMD_CRC:\n      bYes := TRUE",
+      "replacement": "    CMD_SET_CMD_CRC, CMD_UNMOUNT:\n      bYes := TRUE",
+      "note": "Recovery #13: unmount() returns SUCCESS with proven +1 and retried +0.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]
+        }
+      }
+    },
+    {
+      "name": "rework-catchall-no-redo",
+      "helper": "catchAll",
+      "edit": "a command the catch-all recovered is not run again",
+      "target": "    catch_retried := TRUE\n    catch_redo := TRUE\n    retried_ops++",
+      "replacement": "    catch_retried := TRUE\n    retried_ops++",
+      "note": "Register reads, the CRC setter and the status test must be made again once after a proven recovery.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["setTestLeaveUnconfirmed() fires once, at the end of the command it names: the catch-all recovers it and the command is made again; the next call and a call with another command's code armed are untouched"]
+        }
+      }
+    },
+    {
+      "name": "rework-idle-flush-no-catchall",
+      "helper": "do_idle_flush",
+      "edit": "the idle flush does not close with the catch-all",
+      "target": "  catchAll(CMD_NONE, SUCCESS)",
+      "replacement": "  flush_done := flush_done",
+      "note": "An end the flush left unconfirmed must be recovered (TPC_CATCH_ALL +1, proven +1, retried +0).",
+      "suites": {
+        "SD_RT_idle_worker_tests": {
+          "must_fail": ["An idle flush that ends unconfirmed is recovered by its catch-all and not run again: TPC_CATCH_ALL +1, one recovery proven, none retried, reason CSRN_PHASE_UNKNOWN, the card state CST_READY"]
+        }
+      }
+    },
+    {
+      "name": "rework-stop-skips-final-catchall",
+      "helper": "fs_worker (CMD_STOP arm)",
+      "edit": "stop() does not run the catch-all after the final unmount",
+      "target": "            DEBUG[CH_API](\"  [fs_worker] Final unmount FAILED: \", sdec_(wk_status))\n        wk_status := catchAll(cur_cmd, wk_status)",
+      "replacement": "            DEBUG[CH_API](\"  [fs_worker] Final unmount FAILED: \", sdec_(wk_status))\n        wk_status := wk_status",
+      "note": "A final unmount that ended unconfirmed is then met unrecovered by the hand-back, which raises NEEDS_POWER_CYCLE for it.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["stop() of a card its command left unconfirmed recovers it before the hand-back: one catch-all, one proven recovery, SUCCESS, CST_READY"]
+        }
+      }
+    },
+    {
+      "name": "rework-idle-flush-ignores-card-state",
+      "helper": "do_idle_flush",
+      "edit": "the idle flush runs in a card state that is not READY instead of recording E_CARD_NEEDS_POWER_CYCLE",
+      "target": "  if card_state <> CST_READY\n    recordFlushError(E_CARD_NEEDS_POWER_CYCLE)",
+      "replacement": "  if FALSE\n    recordFlushError(E_CARD_NEEDS_POWER_CYCLE)",
+      "note": "The flush in NEEDS_POWER_CYCLE must send nothing and record the code in lastFlushError().",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["The idle flush in CST_NEEDS_POWER_CYCLE sends nothing and records E_CARD_NEEDS_POWER_CYCLE; the close after it recovers the card and succeeds"]
+        },
+        "SD_RT_idle_worker_tests": {
+          "must_fail": ["The idle flush in CST_NEEDS_POWER_CYCLE sends no frame and records E_CARD_NEEDS_POWER_CYCLE; the close after it recovers the card through the gate and succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-recover-failure-keeps-state",
+      "helper": "recoverCard",
+      "edit": "a failed recovery does not raise the state to NEEDS_POWER_CYCLE",
+      "target": "    raiseState(CST_NEEDS_POWER_CYCLE, reason)\n    recoveries_failed++",
+      "replacement": "    recoveries_failed++",
+      "note": "A step that fails leaves the state UNCONFIRMED (or whatever the step raised itself); the tests read CST_NEEDS_POWER_CYCLE with the step's CSRN_ reason.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A recovery that fails at each re-initialisation step returns E_CARD_NEEDS_POWER_CYCLE with that step's reason and failed +1, and the next call recovers through the gate"]
+        }
+      }
+    },
+    {
+      "name": "rework-recover-proof-compare-forced-ignored",
+      "helper": "recoverCard (R8 compare)",
+      "edit": "the proof's sector-0 compare step no longer fails when RIF_PROOF_COMPARE is forced",
+      "target": "    if reinitForced(RIF_PROOF_COMPARE) OR (proof_crc_valid AND got <> proof_crc)",
+      "replacement": "    if (proof_crc_valid AND got <> proof_crc)",
+      "note": "Removes the forced failure of the compare step, the only way a test reaches it: the per-step recovery test expects the step's reason and a failed recovery.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A recovery that fails at each re-initialisation step returns E_CARD_NEEDS_POWER_CYCLE with that step's reason and failed +1, and the next call recovers through the gate"]
+        }
+      }
+    },
+    {
+      "name": "rework-recover-proof-compare-dropped",
+      "helper": "recoverCard (R8 compare)",
+      "edit": "the proof read's CRC is not compared with the reference CRC of sector 0",
+      "target": "    if reinitForced(RIF_PROOF_COMPARE) OR (proof_crc_valid AND got <> proof_crc)",
+      "replacement": "    if reinitForced(RIF_PROOF_COMPARE)",
+      "note": "SURVIVOR EXPECTED: no test makes sector 0 differ from proof_crc across a recovery, so the compare itself is unproven; only its forced form is. The forced-failure test stays green.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "rework-recover-proof-read-not-judged",
+      "helper": "recoverCard (R8 read)",
+      "edit": "a proof read that failed is not judged",
+      "target": "    if reinitForced(RIF_PROOF_READ) OR st <> SUCCESS",
+      "replacement": "    if reinitForced(RIF_PROOF_READ)",
+      "note": "SURVIVOR EXPECTED: recoveries run on a healthy card, so the proof read always succeeds; only its forced failure is tested.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "rework-busy-ceiling-ignored",
+      "helper": "waitBusyLine",
+      "edit": "the ceiling is never reached: a line held past it is waited on until it is released",
+      "target": "    if waited >= ceil\n#ifdef SD_INCLUDE_HEALTH\n      last_busy_timed_out := 1",
+      "replacement": "    if FALSE AND waited >= ceil\n#ifdef SD_INCLUDE_HEALTH\n      last_busy_timed_out := 1",
+      "note": "A write held past the ceiling must return E_CARD_NEEDS_POWER_CYCLE; the forced busy timeout (waited #>= ceil) then also fails to end the wait.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A write held past the busy ceiling returns E_CARD_NEEDS_POWER_CYCLE; a call during the hold is refused with no frame; after the release the next call recovers the card through the gate and succeeds"]
+        },
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["A multi-block write whose refused block's busy reaches the ceiling returns E_CARD_NEEDS_POWER_CYCLE, not the refusal's code: no CMD12 is sent, and the state is CST_NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["A preselect wait held past the busy ceiling sends no frame, the write is E_CARD_NEEDS_POWER_CYCLE, cardState() reads NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING, the class counts the wait, and a delivered sector lowers the state"]
+        }
+      }
+    },
+    {
+      "name": "rework-busy-ceiling-lowers-state",
+      "helper": "waitBusyLine",
+      "edit": "a busy wait that reaches its ceiling raises only CST_UNCONFIRMED",
+      "target": "        if waitClass <> WC_HANDBACK\n          raiseState(CST_NEEDS_POWER_CYCLE, CSRN_BUSY_CEILING)",
+      "replacement": "        if waitClass <> WC_HANDBACK\n          raiseState(CST_UNCONFIRMED, CSRN_BUSY_CEILING)",
+      "note": "The state after the ceiling must read NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING; under the edit the wrapper would recover the card at once.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A write held past the busy ceiling returns E_CARD_NEEDS_POWER_CYCLE; a call during the hold is refused with no frame; after the release the next call recovers the card through the gate and succeeds"]
+        },
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["A multi-block write whose refused block's busy reaches the ceiling returns E_CARD_NEEDS_POWER_CYCLE, not the refusal's code: no CMD12 is sent, and the state is CST_NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["A preselect wait held past the busy ceiling sends no frame, the write is E_CARD_NEEDS_POWER_CYCLE, cardState() reads NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING, the class counts the wait, and a delivered sector lowers the state"]
+        }
+      }
+    },
+    {
+      "name": "rework-busy-budget-not-clipped",
+      "helper": "waitBusyLine",
+      "edit": "a wait inside an end or a recovery is not clipped to the command's recovery budget",
+      "target": "    if left < ceil\n      ceil := left #> 0\n      bBudget := TRUE",
+      "replacement": "    if FALSE AND left < ceil\n      ceil := left #> 0\n      bBudget := TRUE",
+      "note": "Recovery #11: the recovery's own busy must end at the budget with CSRN_EPISODE_DEADLINE and deadlineHits +1.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A busy held past a shortened recovery budget ends the call with E_CARD_NEEDS_POWER_CYCLE for CSRN_EPISODE_DEADLINE, deadlineHits +1 and no recovery started; the next call recovers; the same hold under the shipping budget is written again"]
+        }
+      }
+    },
+    {
+      "name": "rework-busy-stream-byte-as-busy",
+      "helper": "waitBusyLine",
+      "edit": "a data byte in a busy wait is taken for a busy level and waited on",
+      "target": "    elseif resp == RX_EXPIRED OR (resp & (resp + 1)) <> 0\n      raiseState(CST_UNCONFIRMED, CSRN_PHASE_UNKNOWN)",
+      "replacement": "    elseif resp == RX_EXPIRED\n      raiseState(CST_UNCONFIRMED, CSRN_PHASE_UNKNOWN)",
+      "note": "A stream byte ($5A) must end the wait as a stream (UNCONFIRMED), not run it to the ceiling.",
+      "suites": {
+        "SD_RT_error_injection_tests": {
+          "must_fail": ["a write's busy that begins one byte late is waited out; a stream byte in it ends the wait without a ceiling, and the next write succeeds"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["setTestBusyByte(): a stream byte in the write's busy wait raises the state to UNCONFIRMED (CSRN_PHASE_UNKNOWN), the card is recovered and the write made again, and it and the next write succeed"]
+        }
+      }
+    },
+    {
+      "name": "rework-busy-done-run-one",
+      "helper": "waitBusyLine",
+      "edit": "the wait ends on the first $FF byte instead of a run of BUSY_DONE_RUN",
+      "target": "      if run >= BUSY_DONE_RUN\n        quit",
+      "replacement": "      if run >= 1\n        quit",
+      "note": "A busy that begins one byte after the first byte clocked must not be taken for the end.",
+      "suites": {
+        "SD_RT_error_injection_tests": {
+          "must_fail": ["a write's busy that begins one byte late is waited out; a stream byte in it ends the wait without a ceiling, and the next write succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-preselect-stream-byte-passes",
+      "helper": "preselectReady",
+      "edit": "a byte that is neither idle nor a busy level before a frame is not judged a stream",
+      "target": "  if seen == RX_EXPIRED OR (seen & (seen + 1)) <> 0",
+      "replacement": "  if seen == RX_EXPIRED",
+      "note": "A $5A forged before a command must send no frame and raise UNCONFIRMED.",
+      "suites": {
+        "SD_RT_error_injection_tests": {
+          "must_fail": ["the line before a command: a busy, held or a release shape, is waited out and the command runs; a byte that is no busy level, an expired byte, or a line held to the ceiling sends no command"]
+        }
+      }
+    },
+    {
+      "name": "rework-cmd13-stream-two-residuals-pass",
+      "helper": "sendCmd13Transaction",
+      "edit": "two residual bytes with bit 7 set in the R1 window are tolerated; only a third is a stream",
+      "target": "      if ++residual >= 2",
+      "replacement": "      if ++residual >= 3",
+      "note": "The stream rule: one residual byte is passed over, a second is a stream.",
+      "suites": {
+        "SD_RT_error_injection_tests": {
+          "must_fail": ["a status check waits out a held line; one leading byte before its reply is passed over, and two are a stream that is no reply"]
+        },
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["CMD13's stream rule: one lead byte with bit 7 set is passed over and the state is not raised; a second in the R1 window is a stream, with the state raised to UNCONFIRMED (CSRN_PHASE_UNKNOWN), the card recovered and the status check run again"]
+        }
+      }
+    },
+    {
+      "name": "rework-cmd13-stream-not-raised",
+      "helper": "sendCmd13Transaction",
+      "edit": "a CMD13 that meets a stream returns the stream code but leaves the state unraised",
+      "target": "    endTransaction()                                    '  nothing more is clocked, and no status of this transaction is kept\n    raiseState(CST_UNCONFIRMED, CSRN_PHASE_UNKNOWN)",
+      "replacement": "    endTransaction()                                    '  nothing more is clocked, and no status of this transaction is kept",
+      "note": "The state must read UNCONFIRMED (CSRN_PHASE_UNKNOWN) so the wrapper or catch-all recovers.",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["CMD13's stream rule: one lead byte with bit 7 set is passed over and the state is not raised; a second in the R1 window is a stream, with the state raised to UNCONFIRMED (CSRN_PHASE_UNKNOWN), the card recovered and the status check run again"]
+        },
+        "SD_RT_error_injection_tests": {
+          "must_fail": ["a status check waits out a held line; one leading byte before its reply is passed over, and two are a stream that is no reply"]
+        }
+      }
+    },
+    {
+      "name": "rework-cmd23-r1-not-judged",
+      "helper": "readSectorsOnce (CMD23)",
+      "edit": "a CMD23 whose R1 is $04 (illegal command) is taken as accepted and its count trusted",
+      "target": "        if resp == $00\n          last_cmd23_used := TRUE",
+      "replacement": "        if resp <= $04\n          last_cmd23_used := TRUE",
+      "note": "T1: a CMD23 answered with an R1 that is not exactly $00 must take the CMD12 path.",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["A multi-block read whose CMD23 is answered with an R1 that is not $00 takes the CMD12 path: the R1 is recorded, the path is not kept, one CMD12 stops the card, and both sectors arrive"]
+        }
+      }
+    },
+    {
+      "name": "rework-verify-cmd13-skipped",
+      "helper": "readSectorsOnce (CMD23 verify)",
+      "edit": "the CMD13 after a kept CMD23 read is not asked: a $FF verify byte is taken as the card stopped",
+      "target": "            if resp <> RX_EXPIRED\n              last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@\"readSectors\"))",
+      "replacement": "            if FALSE\n              last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@\"readSectors\"))",
+      "note": "A $FF byte between blocks does not say the card stopped; its CMD13 does. Lost or showing a stream, it must leave the read not a full count and recovered.",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["The CMD13 after a kept CMD23 read shows a stream: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds", "The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-verify-cmd13-timeout-ignored",
+      "helper": "readSectorsOnce (CMD23 verify)",
+      "edit": "a CMD13 after a kept CMD23 read that drew no R1 is not taken as evidence of a stream",
+      "target": "              if last_cmd18_cmd13_err == E_TIMEOUT\n",
+      "replacement": "              if FALSE AND last_cmd18_cmd13_err == E_TIMEOUT\n",
+      "note": "The count would stand as a full read on a card that may still be streaming.",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-endcard-multi-write-no-cmd12",
+      "helper": "endCard (PH_WRITE_MULTI)",
+      "edit": "a multi-block write ended with $FD sends no CMD12: $FD alone is taken as the end",
+      "target": "      if kind <> 0\n        ph := PH_NONE",
+      "replacement": "      ph := PH_NONE",
+      "note": "B5: a card may ignore $FD after a refused block, so the end sends CMD12 after its $FD and is confirmed by its R1 and the CMD13 (getTestCmd12StopCount +1).",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["A multi-block write with no data response for a block ends the card as a multi-block write's end: one end, one drain, one CMD12, no recovery; the write is made again whole and succeeds"]
+        }
+      }
+    },
+    {
+      "name": "rework-stop-confirmed-any-low-r1",
+      "helper": "stopConfirmed",
+      "edit": "a stop answered with any R1 below $80 (such as $08) is taken as confirmed",
+      "target": "(last_cmd12_busy == 0 AND (last_cmd12_r1 == $00 OR last_cmd12_r1 == TOKEN_START_BLOCK))",
+      "replacement": "(last_cmd12_busy == 0 AND (last_cmd12_r1 +< $80 OR last_cmd12_r1 == TOKEN_START_BLOCK))",
+      "note": "The write stop's CMD12 answered $08 must leave the card unconfirmed, recovered and the range written again.",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["The CMD12 that stops a multi-block write after a refused block is confirmed by an R1 of $04 and a clean status check, and not by an R1 of $08: E_WRITE_REJECTED after $04, and after $08 the card recovered and the range written again"]
+        }
+      }
+    },
+    {
+      "name": "rework-handback-no-end",
+      "helper": "do_release_card (step 2)",
+      "edit": "the hand-back of a card that is not READY sends no end (CMD12)",
+      "target": "        st := endCard(PH_UNKNOWN)\n        if st == E_CARD_NEEDS_POWER_CYCLE\n          bCeil := TRUE",
+      "replacement": "        st := SUCCESS\n        if st == E_CARD_NEEDS_POWER_CYCLE\n          bCeil := TRUE",
+      "note": "H1/H2: in a raw session left in NEEDS_POWER_CYCLE with the line released the hand-back's CMD12 is counted (getTestCmd12StopCount, TPC_END_CARD +1).",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["stop() of a card in CST_NEEDS_POWER_CYCLE whose line reads $FF ends it with a CMD12, sends its frames under the hand-back, starts no recovery, returns SUCCESS and leaves the state raised"]
+        }
+      }
+    },
+    {
+      "name": "rework-handback-cmd59-after-ceiling",
+      "helper": "do_release_card (step 4)",
+      "edit": "the hand-back sends CMD59(0) into a line held at the ceiling",
+      "target": "      if NOT bCeil AND (cmd_crc_on OR NOT crc_mode_known)",
+      "replacement": "      if (cmd_crc_on OR NOT crc_mode_known)",
+      "note": "H3/H4: after a ceiling the hand-back sends CMD0 only, never CMD59.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["stop() whose hand-back busy wait reaches its ceiling still sends CMD0, sends no CMD59 after the ceiling, returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET"]
+        }
+      }
+    },
+    {
+      "name": "rework-handback-cmd0-not-judged",
+      "helper": "do_release_card (step 5)",
+      "edit": "the hand-back never judges its CMD0's R1: any answer is taken as idle",
+      "target": "      elseif resp <> R1_IN_IDLE\n        st := E_BAD_RESPONSE",
+      "replacement": "      elseif FALSE\n        st := E_BAD_RESPONSE",
+      "note": "H5: CMD0 answered with an R1 that is not idle gives hand_back_status E_BAD_RESPONSE, and stop() returns it.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["stop() whose CMD0 draws an R1 that is not idle returns E_BAD_RESPONSE, the hand-back's status, and records that R1"]
+        }
+      }
+    },
+    {
+      "name": "rework-handback-reset-not-raised",
+      "helper": "do_release_card (the end)",
+      "edit": "a hand-back that reached its ceiling leaves the card state as it was instead of CSRN_HANDBACK_RESET",
+      "target": "  if bCeil\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_HANDBACK_RESET)",
+      "replacement": "  if FALSE\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_HANDBACK_RESET)",
+      "note": "Item 11: after the stop the state reads CSRN_HANDBACK_RESET.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["stop() whose hand-back busy wait reaches its ceiling still sends CMD0, sends no CMD59 after the ceiling, returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET"]
+        }
+      }
+    },
+    {
+      "name": "rework-stop-ignores-handback-status",
+      "helper": "fs_worker (CMD_STOP arm)",
+      "edit": "stop() returns the final unmount's status and never the hand-back's",
+      "target": "        if wk_status == SUCCESS\n          wk_status := hand_back_status",
+      "replacement": "        if wk_status == SUCCESS\n          wk_status := SUCCESS",
+      "note": "stop() must return the hand-back's failure (E_CARD_NEEDS_POWER_CYCLE at the ceiling, E_BAD_RESPONSE for a non-idle CMD0) when the unmount succeeded.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "must_fail": ["stop() whose hand-back busy wait reaches its ceiling still sends CMD0, sends no CMD59 after the ceiling, returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET", "stop() whose CMD0 draws an R1 that is not idle returns E_BAD_RESPONSE, the hand-back's status, and records that R1"]
+        }
+      }
+    },
+    {
+      "name": "rework-handback-line-sample-ignored",
+      "helper": "do_release_card (step 1)",
+      "edit": "the hand-back of a card in NEEDS_POWER_CYCLE does not refuse when the line is still held",
+      "target": "      if sampleLine() <> $FF  ",
+      "replacement": "      if FALSE AND sampleLine() <> $FF  ",
+      "note": "SURVIVOR EXPECTED: spec 7.2 names a lifecycle test of stop() with the line held (no frame, status the code); none was found in SD_RT_lifecycle_tests.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "rework-stop-final-unmount-no-gate",
+      "helper": "fs_worker (CMD_STOP arm)",
+      "edit": "the final unmount of stop() does not take the entry gate, so a card left in NEEDS_POWER_CYCLE with its line released is not recovered first",
+      "target": "          cardGate(CMD_UNMOUNT)  ",
+      "replacement": "          wk_status := wk_status  ",
+      "note": "SURVIVOR EXPECTED: no stop() of a card in NEEDS_POWER_CYCLE through a mounted session with the line released was found.",
+      "suites": {
+        "SD_RT_lifecycle_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "rework-init-drain-skipped",
+      "helper": "initCardStartup (the drain)",
+      "edit": "the init's drain behind its CMD12 clocks nothing and reports DR_NONE",
+      "target": "  drained, drainByte := drainWriteBlock(-1)",
+      "replacement": "  drained := DR_NONE\n  drainByte := $FF",
+      "note": "SURVIVOR EXPECTED: the only tests of the drain run on a clean card, where it finds DR_NONE and $FF either way; the mount after a write left mid-block (spec R1-F7) was not found.",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "rework-init-npc-count-dropped",
+      "helper": "initCard",
+      "edit": "an init that takes the card out of NEEDS_POWER_CYCLE does not count in npcInits",
+      "target": "    if bWasNpc\n      npc_inits++",
+      "replacement": "    if FALSE\n      npc_inits++",
+      "note": "T-j: npcInits +1 after a full init out of NEEDS_POWER_CYCLE.",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["An init in which a step raised the card state ends CST_NEEDS_POWER_CYCLE (CSRN_REINIT_FAILED) and returns E_CARD_NEEDS_POWER_CYCLE; the next clean init takes the card out of it: CST_READY and npcInits up by one", "A raw session left in CST_NEEDS_POWER_CYCLE by a failed recovery is upgraded by mount() through a full init: the init's drain runs once, npcInits is up by one, the mount succeeds and the state is CST_READY"]
+        },
+        "SD_RT_recovery_tests": {
+          "must_fail": ["unmount() in CST_NEEDS_POWER_CYCLE with the line held returns E_CARD_NEEDS_POWER_CYCLE and sends no frame; after the release mount() succeeds with a full init (npcInits +1)"]
+        }
+      }
+    },
+    {
+      "name": "rework-init-raised-ignored",
+      "helper": "initCard",
+      "edit": "an init in which a step raised the card state still reports success and READY",
+      "target": "  if init_raised\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_REINIT_FAILED)",
+      "replacement": "  if FALSE AND init_raised\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_REINIT_FAILED)",
+      "note": "A step that judged the card unconfirmed must end the init CST_NEEDS_POWER_CYCLE with E_CARD_NEEDS_POWER_CYCLE.",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["An init in which a step raised the card state ends CST_NEEDS_POWER_CYCLE (CSRN_REINIT_FAILED) and returns E_CARD_NEEDS_POWER_CYCLE; the next clean init takes the card out of it: CST_READY and npcInits up by one"]
+        }
+      }
+    },
+    {
+      "name": "rework-mount-raw-upgrade-skips-init",
+      "helper": "do_mount",
+      "edit": "a raw session left in NEEDS_POWER_CYCLE is upgraded by mount() without the full init",
+      "target": "  if driver_mode == MODE_RAW AND card_state <> CST_NEEDS_POWER_CYCLE",
+      "replacement": "  if driver_mode == MODE_RAW",
+      "note": "C15: the mount after a failed raw recovery must run the full initCard() (npcInits +1, drain runs once).",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["A raw session left in CST_NEEDS_POWER_CYCLE by a failed recovery is upgraded by mount() through a full init: the init's drain runs once, npcInits is up by one, the mount succeeds and the state is CST_READY"]
+        }
+      }
+    },
+    {
+      "name": "rework-unmount-npc-status-hidden",
+      "helper": "do_unmount",
+      "edit": "an unmount that sent the card nothing in NEEDS_POWER_CYCLE returns SUCCESS",
+      "target": "  if card_state == CST_NEEDS_POWER_CYCLE AND status == SUCCESS\n    status := E_CARD_NEEDS_POWER_CYCLE",
+      "replacement": "  if FALSE AND card_state == CST_NEEDS_POWER_CYCLE AND status == SUCCESS\n    status := E_CARD_NEEDS_POWER_CYCLE",
+      "note": "Recovery #12: unmount() with the line held returns E_CARD_NEEDS_POWER_CYCLE.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["unmount() in CST_NEEDS_POWER_CYCLE with the line held returns E_CARD_NEEDS_POWER_CYCLE and sends no frame; after the release mount() succeeds with a full init (npcInits +1)"]
+        }
+      }
+    },
+    {
+      "name": "rework-cmd59-idle-r1-no-reset",
+      "helper": "do_set_cmd_crc",
+      "edit": "a CMD59 answered with the idle R1 does not raise the state for CSRN_REPLY_RESET",
+      "target": "    crc_mode_known := FALSE\n    replyReset()\n  elseif resp & R1_CRC_ERROR",
+      "replacement": "    crc_mode_known := FALSE\n  elseif resp & R1_CRC_ERROR",
+      "note": "R1-F9: UNCONFIRMED, CSRN_REPLY_RESET, recovered, the CMD59 sent once more.",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["A CMD59 answered with the idle R1 raises the card state for CSRN_REPLY_RESET; the card is recovered, the CMD59 sent once more and the CRC mode known again"]
+        }
+      }
+    },
+    {
+      "name": "rework-cmd55-error-keeps-cs-low",
+      "helper": "sendAppCmdPrefix",
+      "edit": "a CMD55 the card refused leaves CS low",
+      "target": "  if cmd_r1_ms >= 0 AND resp > $01\n    endTransaction()",
+      "replacement": "  if cmd_r1_ms >= 0 AND resp > $01\n    resp := resp",
+      "note": "R1-F14: the error exit ends the transaction (CS high, one byte clocked).",
+      "suites": {
+        "SD_RT_identify_tests": {
+          "must_fail": ["A CMD55 the card refuses ends the SCR read with E_BAD_RESPONSE, no application command sent (two frames fewer than an unforced read) and CS high, and the next SCR read is clean"]
+        }
+      }
+    },
+    {
+      "name": "rework-read-token-floor-removed",
+      "helper": "ceilingMs (WC_READ_TOKEN)",
+      "edit": "the read start-token wait is the card's CSD timeout alone, without the 400 ms floor",
+      "target": "      ms := card_read_timeout_ms #> READ_TOKEN_FLOOR_MS",
+      "replacement": "      ms := card_read_timeout_ms",
+      "note": "SURVIVOR EXPECTED: no test forces a card read timeout under 400 ms or measures the token wait.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "rework-probe-npc-detail-lost",
+      "helper": "do_probe_idle",
+      "edit": "probeCardIdle() in NEEDS_POWER_CYCLE reports detail 0 instead of the byte its line sample read",
+      "target": "    detail := sampleLine() & $1FF",
+      "replacement": "    detail := 0",
+      "note": "The probe takes one line sample and returns the byte; with a held line the byte is $00, so the edit is caught only where the test releases the line.",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["probeCardIdle() answers SUCCESS with a clean R1, STATUS and idle byte on a healthy card; in CST_NEEDS_POWER_CYCLE it sends no frame, answers E_CARD_NEEDS_POWER_CYCLE with the line's byte and recovers nothing"]
+        }
+      }
+    },
+    {
+      "name": "rework-probe-tail-byte-unchecked",
+      "helper": "do_probe_idle",
+      "edit": "probeCardIdle() answers SUCCESS whatever byte follows the CMD13 reply",
+      "target": "    elseif cmd13Clean(r1, st) AND tail == $FF",
+      "replacement": "    elseif cmd13Clean(r1, st)",
+      "note": "SURVIVOR EXPECTED: no test makes a stream follow a clean CMD13 reply while the probe runs.",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "rework-refused-block-owes-a-retry",
+      "helper": "endCard (PH_WRITE_REFUSED)",
+      "edit": "a refused block that the write loop read and whose stop confirms is owed a retry, so the range is written again and the refusal's own code is lost",
+      "target": "  elseif ph == PH_WRITE_REFUSED OR ph == PH_BUSY\n    ' No retry_owed here: a block the write loop read as refused was clocked whole with its own CRC,\n    ' so no block was finished with filler bytes. A refusal found by the drain above set it there.\n    kind := endBusy(WC_WRITE_BUSY)",
+      "replacement": "  elseif ph == PH_WRITE_REFUSED OR ph == PH_BUSY\n    if ph == PH_WRITE_REFUSED\n      retry_owed := TRUE\n    kind := endBusy(WC_WRITE_BUSY)",
+      "note": "The $04 limb's stop confirms and the card is READY, but retry_owed makes the wrapper write the range again with the hooks spent: SUCCESS and four blocks where the test expects E_WRITE_REJECTED, one block and failure path 4.",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": ["The CMD12 that stops a multi-block write after a refused block is confirmed by an R1 of $04 and a clean status check, and not by an R1 of $08: E_WRITE_REJECTED after $04, and after $08 the card recovered and the range written again"]
+        }
+      }
+    },
+    {
+      "name": "rework-init-busy-drops-the-last-millisecond",
+      "helper": "initBusyWait",
+      "edit": "the init's busy check judges the release before it counts the milliseconds up to that byte, so a hold of n ms reads n - 1",
+      "target": "      repeat while (GETCT() - span) +>= clkfreq / 1000                          ' whole milliseconds since the last one counted, up to this byte: counted before the release is judged, so the byte that shows it is timed too\n        span += clkfreq / 1000\n        waited++\n      if seen <> $00 AND seen <> RX_EXPIRED                                     ' released, or not a held-low line: an expired receive is no byte\n        quit",
+      "replacement": "      if seen <> $00 AND seen <> RX_EXPIRED\n        quit\n      repeat while (GETCT() - span) +>= clkfreq / 1000\n        span += clkfreq / 1000\n        waited++",
+      "note": "A forged 40 ms hold reads 39_000 us, under the test's lower bound of the hold itself.",
+      "suites": {
+        "SD_RT_crc_validation_tests": {
+          "must_fail": ["The init's busy check waits while the line is held low, up to its ceiling, and never on data; a re-init straight after a write whose busy wait ran out succeeds and keeps the write"]
+        }
+      }
+    },
+    {
+      "name": "rework-proof-read-spends-the-operation-stall",
+      "helper": "recoverCard (R8, test hook)",
+      "edit": "the recovery's proof read spends a streamer stall armed for the operation",
+      "target": "    test_proof_saved_stall := test_force_streamer_stall\n    test_force_streamer_stall := 0\n",
+      "replacement": "    test_proof_saved_stall := test_force_streamer_stall\n",
+      "note": "With two stalls armed, the proof read takes the second, fails, and counts a failed recovery: the retry is never reached, so CSRN_RETRY_FAILED and the failed-retry count are not seen.",
+      "suites": {
+        "SD_RT_recovery_tests": {
+          "must_fail": ["A multi-block read whose end is unconfirmed on both attempts returns E_CARD_NEEDS_POWER_CYCLE with one recovery proven, none failed and CSRN_RETRY_FAILED; the next call recovers"]
+        }
+      }
     }
   ],
   "uncovered_comment": "Mutations no running test catches, kept verbatim for reactivation and run by no tool: seed_fault.py and seed_campaign.sh read only 'mutations'. Each one's catching tests are disabled (charter §2.1), so the driver path it edits is on the coverage state report. 'caught_by' is the suites and titles that catch it once those tests are reactivated; move the entry back into 'mutations' with 'caught_by' renamed 'suites' then. 'reason' names the disabled tests and the punch entry that reactivates them.",

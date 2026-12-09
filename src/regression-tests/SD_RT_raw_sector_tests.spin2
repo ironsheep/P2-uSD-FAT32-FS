@@ -178,7 +178,8 @@
 ''       CMD12 path, runs on every card: on a card the init found taking CMD23 it forces that path
 ''       with setCmd23SupportOverride(-1), and clears the override before test 31. Test 31 ends the
 ''       CMD18 read of the last sectors with the card's stop forged, which turns CMD23 off for the
-''       rest of the session, so it runs after both. Test 29, the
+''       rest of the session where the card answers CMD23 with $00 (and takes the CMD12 path,
+''       with its expectations stated for that path, where it does not), so it runs after both. Test 29, the
 ''       CMD23 path, runs only where the init found CMD23, and is NOT RUN for cmd23 on any other
 ''       card: the path is never forced on, because a card without CMD23 then streams until CMD12,
 ''       which shows nothing of that path's addressing. Of the cards isp_rt_cards holds, entries 0
@@ -3669,7 +3670,7 @@ PRI testEdgeReads(bPath23) | bForced, tag, slot, lba, st, nWriteFail, nSame, run
         sd.setCmd23SupportOverride(CMD23_PATH_PROBE)                            ' every CMD12-path run clears it, forced or not, so the restore and every later read follow the probe
     utils.showSubTestResults()
 
-PRI testEdgeLastSector() | start, tag, nSame, wStatus, nWritten, nForged, state, reason, recBefore, catchBefore, endBefore, oorBefore, procBefore, failBefore, retBefore, recAfter, catchAfter, endAfter, oorAfter, oorReason, procAfter, failAfter, retAfter, rStatus, rPath, rErrs, idx, nWrong, wordW, wordR, vBefore, vAfter, bUsed
+PRI testEdgeLastSector() | start, tag, nSame, wStatus, nWritten, nForged, state, reason, recBefore, catchBefore, endBefore, oorBefore, procBefore, failBefore, retBefore, recAfter, catchAfter, endAfter, oorAfter, oorReason, procAfter, failAfter, retAfter, rStatus, rPath, rErrs, idx, nWrong, wordW, wordR, vBefore, vAfter, bUsed, rR1, bArm23
 ' A write and a read that end on the card's last sector, judged by the one rule with the
 ' last-sector tolerances: the card is not raised (cardState() CST_READY, nothing set back at the
 ' command's end, getTestPathCount(TPC_CATCH_ALL) does not move), no recovery runs (getTestPathCount(TPC_RECOVER_CARD)
@@ -3691,8 +3692,16 @@ PRI testEdgeLastSector() | start, tag, nSame, wStatus, nWritten, nForged, state,
 '     the end sends answered R1 $00 with status $80: SUCCESS, failure path 0, every sector as the
 '     write left it, three values forged, one end-of-card step, and the ignored report counted once
 '     (getTestPathCount(TPC_LAST_SECTOR_OOR), its reason CSRN_NONE).
-' The forged read turns CMD23 off for the rest of the session (the read leaves the CMD23 path), so
-' the test runs after both CMD18 tests; the override is cleared at its end.
+' The end-of-card step and the stray byte exist only on the CMD23 path, which a read takes only
+' when the card answers CMD23 with an R1 of exactly $00. Where it answered otherwise (getLastCMD23R1()
+' after the forged read, printed), the read took the CMD12 path: its stop is confirmed, no end-of-card
+' step runs, the byte and the stop are never forged, and the one forged value is the status check's
+' answer after the stop, which is ignored at the last sector in the same way. The read is then
+' held to that: SUCCESS, failure path 0, every sector as the write left it, one value forged, no
+' end-of-card step, the ignored report counted once, no state raised and no recovery.
+' Where the CMD23 path is taken, the forged read turns CMD23 off for the rest of the session (the
+' read leaves the CMD23 path), so the test runs after both CMD18 tests; the override is cleared at
+' its end.
 '
 ' @local start - the run's first sector, the last EDGE_SHORT of the card
 ' @local tag - the pass's tag
@@ -3716,6 +3725,8 @@ PRI testEdgeLastSector() | start, tag, nSame, wStatus, nWritten, nForged, state,
 ' @local wordW - getLastCMD13() after the unforged write (wordR after the unforged read)
 ' @local vBefore - getTestPathCount(TPC_VERIFY_CMD13) before the unforged read (vAfter after it)
 ' @local bUsed - getLastCMD23Used() after the unforged read
+' @local rR1 - getLastCMD23R1() after the forged read
+' @local bArm23 - the forged read's CMD23 was answered $00, so it took the CMD23 path and its arms
 
     utils.startTest(@"A CMD25 write and a CMD18 read that end on the card's last sector, unforged and with the last-sector report forged, raise no state, run no recovery, count an ignored OUT_OF_RANGE exactly when the card sent one, and return their own results")
     utils.setCheckCountPerTest(LAST_SECTOR_CHECKS)
@@ -3799,6 +3810,8 @@ PRI testEdgeLastSector() | start, tag, nSame, wStatus, nWritten, nForged, state,
         rStatus := sd.readSectorsRaw(start, EDGE_SHORT, @multi_buf)
         rPath := sd.getLastCMD18FailPath()
         rErrs := sd.getTestErrorCount()
+        rR1 := sd.getLastCMD23R1()
+        bArm23 := rR1 == $00
         sd.clearTestErrors()
         sd.setCmd23SupportOverride(CMD23_PATH_PROBE)
         noteWedge(rStatus)
@@ -3813,10 +3826,11 @@ PRI testEdgeLastSector() | start, tag, nSame, wStatus, nWritten, nForged, state,
             if edgeDiffers(@multi_buf + idx * BLOCK_BYTES, start + idx, tag) <> -1
                 nWrong++
         utils.noteValues6(@"  [last-sector read] CMD18 of %u from %u: status %d, failure path %d, values forged %u, %u sectors differ", EDGE_SHORT, start, rStatus, rPath, rErrs, nWrong)
+        utils.noteValues2(@"  [last-sector read] CMD23 R1 %b, so the read took the %s path", rR1, bArm23 ? @"CMD23" : @"CMD12")
         utils.evaluateSubBool(rStatus == sd.SUCCESS AND rPath == 0, @"the read returns SUCCESS on failure path 0: the report is the request's own result", true)
         utils.evaluateSubValue(nWrong, @"every sector of the read is what the write left (sectors that differ)", 0)
-        utils.evaluateSubValue(rErrs, @"the byte, the stop and the end's status check were the three values forged", 3)
-        utils.evaluateSubValue(endAfter - endBefore, @"the read ran one end-of-card step (getTestPathCount(TPC_END_CARD))", 1)
+        utils.evaluateSubValue(rErrs, @"the values forged: the byte, the stop and the end's status check (three) on the CMD23 path, the status check alone (one) on the CMD12 path a refused CMD23 takes", bArm23 ? 3 : 1)
+        utils.evaluateSubValue(endAfter - endBefore, @"the end-of-card steps the read ran (getTestPathCount(TPC_END_CARD)): one on the CMD23 path, none on the CMD12 path, whose confirmed stop needs no end", bArm23 ? 1 : 0)
         utils.evaluateSubBool(oorAfter == oorBefore + 1 AND oorReason == sd.CSRN_NONE, @"the ignored OUT_OF_RANGE was counted once, with no state raised (getTestPathCount(TPC_LAST_SECTOR_OOR), reason CSRN_NONE)", true)
         utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE AND catchAfter == catchBefore, @"the card is not raised: cardState() reads CST_READY with no reason, and the catch-all found no raised state (TPC_CATCH_ALL)", true)
         utils.evaluateSubBool(recAfter == recBefore AND procAfter == procBefore AND failAfter == failBefore AND retAfter == retBefore, @"no recovery ran and no operation was repeated (TPC_RECOVER_CARD, getRecoveryCounts())", true)
@@ -4085,7 +4099,7 @@ PRI testScratchZeroed() | idx, wrStatus, nWriteFailed, nNotZero, rdStatus, nChan
         utils.evaluateSubBool(bMulti, @"the five sectors read by CMD18 hold zeros", true)
     utils.showSubTestResults()
 
-PRI testReadOfLastLbaWithNoSize() | sizeHeld, reads0, reads1, st, bAsGiven, bAgrees, bStillReads, stPast
+PRI testReadOfLastLbaWithNoSize() | sizeHeld, reads0, reads1, st, bAsGiven, bAgrees, bStillReads, stPast, provenBefore, failedBefore, retriedBefore, provenAfter, failedAfter, retriedAfter, stState, stReason, recReason, recStep, recStatus, recHs, stopR1, cmd13R2
 ' Sector $FFFF_FFFF has the same 32-bit value as the tag -1 of a buffer that holds no sector, so
 ' a read of it must reach the card. The driver refuses a sector past the card's end only while it
 ' holds the card's size; a card whose CSD could not be read at init leaves none, and refuses
@@ -4113,6 +4127,16 @@ PRI testReadOfLastLbaWithNoSize() | sizeHeld, reads0, reads1, st, bAsGiven, bAgr
 ' @local bAgrees - the buffer is as given when the read was refused, and changed when it returned SUCCESS
 ' @local bStillReads - sector 0 read afterwards
 ' @local stPast - a read of the first sector past the end, after the size is back
+' @local provenBefore - getRecoveryCounts() proven count before the read (provenAfter after it), printed
+' @local failedBefore - its failed count before the read (failedAfter after it), printed
+' @local retriedBefore - its retried count before the read (retriedAfter after it), printed
+' @local stState - cardState() straight after the read (stReason alongside), printed
+' @local recReason - getLastRecovery()'s reason straight after the read, printed
+' @local recStep - its step id, printed
+' @local recStatus - its status, printed
+' @local recHs - its high-speed status, printed
+' @local stopR1 - getLastCMD12R1() straight after the read, printed
+' @local cmd13R2 - getLastCMD13() straight after the read, printed
 
     utils.startTest(@"A raw read of sector $FFFF_FFFF, with no card size held, is sent to the card and does not count as a cache hit")
     utils.setCheckCountPerTest(NO_SIZE_CHECKS)
@@ -4121,7 +4145,13 @@ PRI testReadOfLastLbaWithNoSize() | sizeHeld, reads0, reads1, st, bAsGiven, bAgr
     else
         sizeHeld := sd.setTestCardSizeSectors(0)
         reads0 := sd.getTestReadCallCount()
+        provenBefore, failedBefore, retriedBefore := sd.getRecoveryCounts()
         st := readPoisoned($FFFF_FFFF, READ_POISON_A)
+        stState, stReason := sd.cardState()
+        recReason, recStep, recStatus, recHs := sd.getLastRecovery()
+        stopR1 := sd.getLastCMD12R1()
+        cmd13R2 := sd.getLastCMD13()
+        provenAfter, failedAfter, retriedAfter := sd.getRecoveryCounts()
         reads1 := sd.getTestReadCallCount()
         bAsGiven := bufferIsFill(@read_buf, READ_POISON_A)
         sd.setTestCardSizeSectors(sizeHeld)
@@ -4129,6 +4159,8 @@ PRI testReadOfLastLbaWithNoSize() | sizeHeld, reads0, reads1, st, bAsGiven, bAgr
         bStillReads := readPoisoned(0, READ_POISON_B) == sd.SUCCESS
         stPast := readPoisoned(verifiedSectors, READ_POISON_B)
         utils.noteValues4(@"  read of $FFFF_FFFF with no size held: status %d, %u card reads counted, size held before %u; past-the-end read %d once it is back", st, reads1 - reads0, sizeHeld, stPast)
+        utils.noteValues6(@"  [no size held] card state %d reason %d, last recovery reason %d step %d status %d high-speed status %d", stState, stReason, recReason, recStep, recStatus, recHs)
+        utils.noteValues6(@"  [no size held] recovery counts moved: proven %d failed %d retried %d; CMD12 R1 %b, CMD13 %w, card reads %u", provenAfter - provenBefore, failedAfter - failedBefore, retriedAfter - retriedBefore, stopR1, cmd13R2, reads1 - reads0)
         utils.evaluateSubValue(sizeHeld, @"the size the driver held before the hook is the verified one (sectors)", verifiedSectors)
         utils.evaluateSubValue(reads1 - reads0, @"the read was a card read: the driver's count of card reads moved by one", 1)
         utils.evaluateSubBool(bAgrees, @"the status and the buffer agree: a refused read left the buffer as it was given, and a read that returned SUCCESS delivered a sector over it", true)

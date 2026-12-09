@@ -2537,6 +2537,7 @@ DAT  ' ---- Singleton Control ----
         ' for itself (quietTestHooks()), so an armed fault lands on the transfer it was armed
         ' for and the call counters count only the operation's own transfers.
         test_quiet_save                         LONG    0[TEST_QUIET_LONGS]
+        test_proof_saved_stall                  LONG    0                        ' The streamer stall count set aside while a recovery's proof read runs: the proof read is the driver's own transfer, and a stall armed for the operation lands on the operation
         ' CMD12 stops sent, counted in the two routines that send one. A plain count, never
         ' cleared or set aside, so a test reads it before and after a call to learn how many
         ' stops that call sent.
@@ -8158,7 +8159,7 @@ PUB getLastCMD23R1() : r1
 '' Only an R1 of exactly $00 is an accepted CMD23; any other reply, and no reply, send the
 '' read down the CMD12 path (getLastCMD23Used() reads FALSE).
 ''
-'' @returns r1 - R1 response byte from CMD23 ($00=accepted, $FF=not sent or no R1)
+'' @returns r1 - R1 response byte from CMD23 ($00=accepted, $FF=not sent, -1=sent and no R1 came)
 
   r1 := last_cmd23_r1
 
@@ -9637,6 +9638,8 @@ PUB setTestForceStreamerStall()
 ''  - readSectorRaw(): E_TIMEOUT, after about XFI_POLL_LIMIT * 8 sysclks (0.4 s at
 ''    320 MHz). The burst is torn down, and the card is ended as a streaming card (endCard()
 ''    with PH_READ_STREAM: the stop, its busy and a status check) before the call returns.
+''    When that end is not confirmed, the card is recovered and the read made again inside the
+''    call, which the one-shot stall lets succeed: SUCCESS, with one recovery proven.
 ''  - readSectorsRaw(): the stream stops at the first block, the card is ended as a streaming
 ''    card, and the call fails E_TIMEOUT with a count of 0 and getLastCMD18FailPath() reading
 ''    RS_FAIL_BURST_EXPIRED.
@@ -9651,7 +9654,8 @@ PUB setTestForceStreamerStall()
 ''    counted.
 ''
 '' A single arming is consumed by the next burst of either direction, so arm it
-'' immediately before the one transfer meant to expire.
+'' immediately before the one transfer meant to expire. A recovery's proof read of sector 0
+'' is the driver's own transfer and does not consume it.
 ''
 '' One-shot: the burst that consumes it disarms it, so a suite can arm it, observe the
 '' timeout, and immediately prove the bus still works.
@@ -10572,7 +10576,8 @@ PUB setTestLeaveUnconfirmed(cmdCode)
 PUB setTestForceStreamerStallCount(count)
 '' TEST HOOK: the next count streamer bursts, reads or writes, are made unable to finish, as
 '' setTestForceStreamerStall() does for one. Each stalled burst disarms one of the count, so a
-'' command that tries again after a recovery meets the stall again.
+'' command that tries again after a recovery meets the stall again. A recovery's proof read of
+'' sector 0 is the driver's own transfer: no burst of it is stalled and none of the count is spent.
 ''
 '' @param count - Bursts to stall (0 or less disarms it)
 
@@ -22467,7 +22472,17 @@ PRI recoverCard(bGate) : status | rstep, reason, bFail, bEntryNpc, was_hs, saved
       reason := CSRN_EPISODE_DEADLINE
       quit
     proof_sec_in_buf := -1                                                      ' first: a tag hit would skip the card
+#ifdef SD_INCLUDE_TEST_HOOKS
+    ' TEST HOOK: a streamer stall armed for the operation is not spent on the proof read, which
+    ' is the driver's own transfer; the count is put back for the operation's retry. A failed
+    ' proof read is forced with setTestForceReinitFail(RIF_PROOF_READ).
+    test_proof_saved_stall := test_force_streamer_stall
+    test_force_streamer_stall := 0
+#endif
     st := readSectorOnce(PROOF_SECTOR, BUF_PROOF)
+#ifdef SD_INCLUDE_TEST_HOOKS
+    test_force_streamer_stall := test_proof_saved_stall
+#endif
     got := calcDataCRC(@proof_buf, SECTOR_SIZE)
     if reinitForced(RIF_PROOF_READ) OR st <> SUCCESS
       rstep := RIF_PROOF_READ
@@ -23658,7 +23673,8 @@ PRI initBusyWait() : waited_us | t0, seen, span, line_span, waited
 '
 ' @returns waited_us - The whole milliseconds the line was held at $00 (counted from the card's
 '                      selection, the instant the check began) times 1000; 0 when its first byte
-'                      was not $00. At or above busy_ceiling_now * 1000 the line never left $00
+'                      was not $00. At busy_ceiling_now * 1000 the line was held to the ceiling:
+'                      it never left $00, or it let go in the ceiling's last millisecond
 ' @local t0 - GETCT() at the selection: the one start of the wait and the test hook's window
 ' @local seen - The byte the line gave
 ' @local span - GETCT() at the last whole millisecond counted
@@ -23687,11 +23703,11 @@ PRI initBusyWait() : waited_us | t0, seen, span, line_span, waited
       if test_init_line_ms > 0 AND (GETCT() - t0) +< line_span
         seen := test_init_line_value
 #endif
-      if seen <> $00 AND seen <> RX_EXPIRED                                     ' released, or not a held-low line: an expired receive is no byte
-        quit
-      repeat while (GETCT() - span) +>= clkfreq / 1000                          ' whole milliseconds since the last one counted
+      repeat while (GETCT() - span) +>= clkfreq / 1000                          ' whole milliseconds since the last one counted, up to this byte: counted before the release is judged, so the byte that shows it is timed too
         span += clkfreq / 1000
         waited++
+      if seen <> $00 AND seen <> RX_EXPIRED                                     ' released, or not a held-low line: an expired receive is no byte
+        quit
       if waited >= busy_ceiling_now
         quit
     waited_us := waited * 1000
@@ -27771,8 +27787,8 @@ PRI endCard(phase) : status | ph, bOk, bCeil, bPhase, dRes, dByte, stopSt, c13, 
         ph := PH_NONE
 
   elseif ph == PH_WRITE_REFUSED OR ph == PH_BUSY
-    if ph == PH_WRITE_REFUSED
-      retry_owed := TRUE
+    ' No retry_owed here: a block the write loop read as refused was clocked whole with its own CRC,
+    ' so no block was finished with filler bytes. A refusal found by the drain above set it there.
     kind := endBusy(WC_WRITE_BUSY)
     if kind == 2
       bCeil := TRUE
