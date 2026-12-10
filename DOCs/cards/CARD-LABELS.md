@@ -82,8 +82,9 @@ append a disambiguator when the second one is found.
 - **Printed:** microSD 2GB Class 4 — "Cloudisk"
 - **Notes:** Confirmed counterfeit; silicon PNM `"asdfg"`; silicon twin of the Lerdisk 1 GB. Printed text extracted from a field that had mixed transcription with analysis, and has not been re-read under the microscope since.
 - **Two units, told apart by the mark** (Stephen, identity pass 2026-11-29): `$0001_9B39` is the unmarked unit ("#27 is
-  unmarked version - label correct"). The violet-marked unit is `$0000_1680` by elimination: it did not initialize
-  at its seating, so the card never named itself. That match is unconfirmed until it answers.
+  unmarked version - label correct"). The violet-marked unit is `$0000_1680`: first by elimination (it did not
+  initialize at its 11-29 seating), then confirmed when crossing 177 (2026-12-01) seated holder #24 and read PSN
+  `$0000_1680` (`tools/logs/SD_card_identify_261201-162711.log`).
 
 ### gigastone-camera-plus-64gb
 - **Printed:** Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB

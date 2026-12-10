@@ -28,6 +28,24 @@ from its punch entry by name before it is asked. **No packet was answered outrig
 
 Asked first, because an answer could change driver code before the freeze: Q1, then Q2.
 
+**2026-12-10 evening, before asking:** Q1 is WITHDRAWN, decided by the container as a defect: `do_set_cmd_crc()` is the
+one command that does not re-send after a CRC-7 refusal; the fix is on the fix queue (punch entry, *Re-read
+2026-12-10*). Q2 is NOT RIPE: what the driver can do depends on two card-8 measurements not yet made (a re-init right
+after a refusal; the clocks after `$0B`, the ChaN hypothesis), so it waits on those runs (RELEASE-STATUS open
+question 1). Q3 is asked first: **RULED 2026-12-10, the limit accepted**, with the advice that removing the card and
+inserting it again is a power cycle (punch `E_NO_CARD is returned for a card that is present`). Q4 WITHDRAWN: place 1
+is fixed by the rework (punch *SWALLOWED CONDITIONS*); `(x)` joins Q8. Q5 and Q9 WITHDRAWN: both are measurements,
+decided by the container (their punch entries). Q6 is asked next.
+
+**Q6 DIRECTION (Stephen, 2026-12-10):** think in SPI clocks, not system clocks: *"pick a couple of spy clock settings
+that make sense to do a one-time audit on one card and make sure all the settings work and that different speeds don't
+cause problems. But there's no way, no reason to certify all cards at those speeds, nor is there any reason to certify
+all the speeds."* So the clock axis is a one-time, one-card SCK audit, not full rosters at 200/250/300 MHz. The point
+set is the container's proposal of the same evening (from `applySPISpeed()`: hp = ceil(clk / 2f), never below 4;
+pre-edge sampling at hp <= 5): default rate 25.000 MHz at hp 4, 5 and 6 (sysclk 200, 250, 300), 22.857 MHz at hp 7
+(320, every run already); high speed is hp 4 at every clock, so 40.0 MHz (320, already run) and 42.5 MHz (340, the
+fastest SCK the driver makes). Awaiting his word on the points.
+
 ## A. Already ruled: NOT asked again
 
 | Item | Date, words | Where |
