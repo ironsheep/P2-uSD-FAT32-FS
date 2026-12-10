@@ -35,7 +35,16 @@
 #     close and start fresh, so their limits are what a fresh file carries: a header, plus (for the
 #     ledger) only the hypothesis lines whose governing status is open, each with its evidence
 #     lines. Over the limit after the move-aside means the fresh file
-#     carried history it should have left in the archive.
+#     carried history it should have left in the archive. The open front's symptom ledger is the
+#     same kind: it moves aside whole when its front closes.
+#   - The run sheet and the rig state, state records. Over the limit: re-cut the file to the state
+#     still live, with a dated copy of the whole file moved aside first.
+#   - The candidates buffer. Over the limit: run the buffer's triage (sprint-retrospective §5) on
+#     its own, and never cut an entry to get under.
+#
+# THIS TABLE IS THE PROJECT'S RECORD_LIMITS (.claude/skill-conventions.md points here). Each row
+# is one governed record: its path, its limit, and its class (state, register, log or buffer) as
+# the first word of its comment. A new governed record gets a row here and nowhere else.
 #
 # ⭐ THE DOCTRINE OVERLAY'S LIMIT IS DERIVED, NOT SET. Central's WORKING-DOCTRINE.md asks every
 # project overlay to be shorter than central's own document. So the limit is the central file's
@@ -123,16 +132,21 @@ echo
 echo "Measured against the limits in this script (post-cleanup sizes of 2026-11-07 in brackets):"
 fails=0
 #         label                        path                                                        bytes   lines   size after cleanup, headroom
-check_row "doctrine overlay"           "$ROOT/.claude/doctrine-overlay.md"                         "$DOCTRINE_LIMIT" || fails=$((fails+1))  # [22_689] derived: central doctrine's size
-check_row "doctrine evidence"          "$ROOT/.claude/doctrine-evidence.md"                        100000  || fails=$((fails+1))  # [82_289] +22%: read only when a rule is disputed
-check_row "CLAUDE.md"                  "$ROOT/CLAUDE.md"                                           30000   || fails=$((fails+1))  # [24_262] +24%: loaded every turn
-check_row "MEMORY.md"                  "$MEMORY_INDEX"                                             8000 60 || fails=$((fails+1))  # [5_199, 40 lines] +54% / +50%: loaded every session
-check_row "release status"             "$ROOT/DOCs/Plans/RELEASE-STATUS.md"                        10000   || fails=$((fails+1))  # [7_545] +33%: read at every resume
-check_row "handoff overlay"            "$ROOT/.claude/skills/dual-agent-handoff/project-overlay.md" 62300  || fails=$((fails+1))  # [41_529] +20%: read on skill load; raised 2026-11-20 from 50000 to the condensed file (50_156) +5%: it took in the step rules routed from the doctrine overlay, so the total read per session fell; raised 2026-11-29 from 52700 to 55_657 +5% for the same reason: the doctrine overlay's split moved the bench rules here (that overlay fell from over its limit to 26.5 KB); raised 2026-12-01 from 58500 to 59_294 +5%: the bench's relay-timing rule and the seal's open-discovery step (crossing 176), each a step routed from a rule
-check_row "skill-conventions"          "$ROOT/.claude/skill-conventions.md"                        32000   || fails=$((fails+1))  # [26_394] +21%: read on skill load
-check_row "punch list"                 "$ROOT/DOCs/Plans/PUNCH-LIST.md"                            650000  || fails=$((fails+1))  # [555_130] +17%: open and parked entries only
-check_row "run notes (fresh)"          "$ROOT/DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md"                4000    || fails=$((fails+1))  # [988] header only after a move-aside
-check_row "hypothesis ledger (fresh)"  "$ROOT/DOCs/Analysis/HYPOTHESIS-LEDGER.md"                  48000   || fails=$((fails+1))  # [32_592] +47%: open hypotheses only
+check_row "doctrine overlay"           "$ROOT/.claude/doctrine-overlay.md"                         "$DOCTRINE_LIMIT" || fails=$((fails+1))  # state · [22_689] derived: central doctrine's size
+check_row "doctrine evidence"          "$ROOT/.claude/doctrine-evidence.md"                        100000  || fails=$((fails+1))  # state · [82_289] +22%: read only when a rule is disputed
+check_row "CLAUDE.md"                  "$ROOT/CLAUDE.md"                                           30000   || fails=$((fails+1))  # state · [24_262] +24%: loaded every turn
+check_row "MEMORY.md"                  "$MEMORY_INDEX"                                             8000 60 || fails=$((fails+1))  # state · [5_199, 40 lines] +54% / +50%: loaded every session
+check_row "release status"             "$ROOT/DOCs/Plans/RELEASE-STATUS.md"                        10000   || fails=$((fails+1))  # state · [7_545] +33%: read at every resume
+check_row "handoff overlay"            "$ROOT/.claude/skills/dual-agent-handoff/project-overlay.md" 62300  || fails=$((fails+1))  # state · [41_529] +20%: read on skill load; raised 2026-11-20 from 50000 to the condensed file (50_156) +5%: it took in the step rules routed from the doctrine overlay, so the total read per session fell; raised 2026-11-29 from 52700 to 55_657 +5% for the same reason: the doctrine overlay's split moved the bench rules here (that overlay fell from over its limit to 26.5 KB); raised 2026-12-01 from 58500 to 59_294 +5%: the bench's relay-timing rule and the seal's open-discovery step (crossing 176), each a step routed from a rule
+check_row "skill-conventions"          "$ROOT/.claude/skill-conventions.md"                        32000   || fails=$((fails+1))  # state · [26_394] +21%: read on skill load
+check_row "punch list"                 "$ROOT/DOCs/Plans/PUNCH-LIST.md"                            650000  || fails=$((fails+1))  # register · [555_130] +17%: open and parked entries only
+check_row "run notes (fresh)"          "$ROOT/DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md"                4000    || fails=$((fails+1))  # log · [988] header only after a move-aside
+check_row "hypothesis ledger (fresh)"  "$ROOT/DOCs/Analysis/HYPOTHESIS-LEDGER.md"                  48000   || fails=$((fails+1))  # state · [32_592] +47%: open hypotheses only
+# Rows added 2026-12-10, when RECORD_LIMITS was first set; the bracket is that day's size.
+check_row "symptom ledger (front S)"   "$ROOT/DOCs/Analysis/FRONT-S-SYMPTOM-LEDGER-2026-11-07.md"  225000  || fails=$((fails+1))  # state · [194_982] +15%: an open front's ledger, appended each crossing
+check_row "run sheet (round 16)"       "$ROOT/DOCs/Plans/ROUND-16-RUN-SHEET.md"                    20000   || fails=$((fails+1))  # state · [17_125] +17%: re-cut for each round
+check_row "rig state"                  "$ROOT/.claude/rig-state"                                   43000   || fails=$((fails+1))  # state · [37_183] +16%: read at every bench hand-over
+check_row "candidates buffer"          "$ROOT/.claude/skill-evolution-candidates.md"               525000  || fails=$((fails+1))  # buffer · [490_035] +7%: read by section, never whole; over the limit means the triage is owed
 
 echo
 if [ "$fails" -eq 0 ]; then
