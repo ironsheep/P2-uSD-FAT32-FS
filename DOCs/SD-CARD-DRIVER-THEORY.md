@@ -128,22 +128,24 @@ The driver uses `#ifdef` / `#endif` blocks to exclude optional features from min
 
 | Flag | Features Included |
 |------|-------------------|
-| `SD_INCLUDE_ASYNC` | Non-blocking file I/O: `startReadHandle()`, `startWriteHandle()`, `isComplete()`, `getResult()` |
+| `SD_INCLUDE_ASYNC` | Non-blocking file I/O: `startReadHandle()`, `startWriteHandle()`, `isComplete()`, `getResult()`, `cancelAsync()` |
 | `SD_INCLUDE_DEFRAG` | Defragmentation: `fileFragments()`, `compactFile()`, `createFileContiguous()` |
-| `SD_INCLUDE_RAW` | Raw sector read/write, `initCardOnly()`, multi-block (CMD18/CMD25) |
-| `SD_INCLUDE_REGISTERS` | CID, CSD, SCR, SD Status register access, OCR, VBR read |
-| `SD_INCLUDE_SPEED` | CMD6 high-speed mode query and switch (50 MHz) |
-| `SD_INCLUDE_HEALTH` | Card- and transfer-health readings a shipped program may report: CRC counters, busy timing (poll count and `GETCT` bracket), command forensics |
+| `SD_INCLUDE_RAW` | Raw sector read/write, `initCardOnly()`, multi-block (CMD18/CMD25), `readVBRRaw()`, `readCardStatusRaw()` |
+| `SD_INCLUDE_REGISTERS` | CID, CSD, SCR, SD Status register access, OCR, and the card facts read from the CSD and CID: `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()`, `getManufacturerID()`, `eraseBlockSectors()` |
+| `SD_INCLUDE_SPEED` | CMD6 high-speed mode query and switch (50 MHz), `setSPISpeed()`, `getSPIFrequency()`, `isHighSpeedActive()`. Requires `SD_INCLUDE_REGISTERS` |
+| `SD_INCLUDE_HEALTH` | Card- and transfer-health readings a shipped program may report: CRC counters, busy timing (poll count and `GETCT` bracket), the wait records and recovery counts, command forensics |
+| `SD_INCLUDE_ADVANCED` | Bounded controls that make an uncooperative or out-of-spec card cooperate, shippable: `setBusyCeiling()` / `getBusyCeiling()`, `setCommandCRCChecking()` / `commandCRCChecking()`, `setCRCValidation()` / `crcValidation()`. Every value they accept is bounded and documented, the default is the safe one, and a setting that gives up a safeguard says what it gives up (a CRC check turned off lets a block damaged on the wire through) |
 | `SD_INCLUDE_DEBUG` | Observe-only debug getters, CRC diagnostic methods, display utilities, and the CMD12/CMD13 pre-captures (`getLastCMD12PreCapture()`, `getLastCMD13PreCapture()`, which exist only in this tier). Implies `SD_INCLUDE_HEALTH` |
-| `SD_INCLUDE_INSTRUMENT` | Characterization knobs that change driver behaviour. Implies `SD_INCLUDE_DEBUG` |
+| `SD_INCLUDE_INSTRUMENT` | Characterization knobs that change driver behaviour, where a wrong value can corrupt a sector without an error. Implies `SD_INCLUDE_DEBUG` |
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection: `setTestFailSector()`, `setTestFailWriteAfter()`, the CRC error-injection hooks, `clearTestErrors()`, and the destructive card operations |
 | `SD_INCLUDE_STACK_CHECK` | Worker stack measurement: a worker-side end-mark check before each command; `reportStackDepth()` reads the stack from hub with no command |
-| `SD_INCLUDE_ALL` | Enables exactly eight: `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH`, `INSTRUMENT`. Not `TEST_HOOKS`, `STACK_CHECK` or `STACK_REPORT` |
+| `SD_INCLUDE_ALL` | Enables exactly nine: `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH`, `ADVANCED`, `INSTRUMENT`. Not `TEST_HOOKS`, `STACK_CHECK` or `STACK_REPORT` |
 
 #### Compatibility policy for the `SD_INCLUDE_DEBUG` API
 
-The methods behind `SD_INCLUDE_DEBUG` are diagnostic instruments, documented
-**NOT FOR PRODUCTION USE**, and they sit **outside this project's semantic-versioning
+The methods behind `SD_INCLUDE_DEBUG` are diagnostic instruments. A debug build only observes,
+so a product may ship it to bring field data back from a card that misbehaves, and the methods
+sit **outside this project's semantic-versioning
 compatibility promise**. They may be renamed, changed, or removed in a patch
 release when their name or documentation is found to misdescribe what they do —
 correcting a misleading diagnostic is worth more than preserving its spelling.
@@ -183,12 +185,10 @@ OBJ
   sd : "micro_sd_fat32_fs"
 ```
 
-### Build Sizes (v1.5.0, code/data only)
+### Build Sizes
 
-| Configuration | Size |
-|---------------|------|
-| Core (no flags) | ~21 KB |
-| `SD_INCLUDE_ALL` | ~26 KB |
+The size of a build is read from the compiler's listing for that build: each flag adds its own
+code and no table here is kept in step with it. The core driver, with no flags, is about 24 KB.
 
 ## Worker Cog and Command Protocol
 
@@ -375,7 +375,7 @@ a cog that is no longer running.
 | `CMD_GET_CARD_SIZE` | 23 | `SD_INCLUDE_RAW` | Card capacity in sectors |
 | `CMD_READ_SCR` | 24 | `SD_INCLUDE_REGISTERS` | Read SCR register |
 | `CMD_DEBUG_SLOW_READ` | 25 | `SD_INCLUDE_DEBUG` | Byte-by-byte sector read |
-| `CMD_DEBUG_ZERO_ROOT_SEC` | 26 | `SD_INCLUDE_DEBUG` | Zero the first root-directory sector only |
+| `CMD_DEBUG_ZERO_ROOT_SEC` | 26 | `SD_INCLUDE_TEST_HOOKS` | Zero the first root-directory sector only |
 | `CMD_READ_CID` | 27 | `SD_INCLUDE_REGISTERS` | Read CID register |
 | `CMD_READ_CSD` | 28 | `SD_INCLUDE_REGISTERS` | Read CSD register |
 | `CMD_READ_SD_STATUS` | 29 | `SD_INCLUDE_REGISTERS` | Read SD Status (ACMD13) |
@@ -696,7 +696,7 @@ margin, which is why the dummy-CRC clock probe starts one step slower in that ca
 
 The driver starts at 400 kHz for card initialization (SD specification requirement), then `setOptimalSpeed()` switches to the card's maximum speed (up to 25 MHz) after init.
 
-### Card Initialisation Starts by Quiescing the Card (v1.8.0)
+### Card Initialisation Starts by Quiescing the Card (v2.0.0)
 
 `initCard()` issues **CMD12 (STOP_TRANSMISSION) before CMD0**, unconditionally, on
 every driver start.
@@ -755,7 +755,7 @@ reset, and appeared most readily on marginal or counterfeit silicon. Mainstream
 cards were not observed to wedge — but the exposure is a property of the board's
 pin sharing, not of any particular card.
 
-**The production speed bound (v1.8.0).** User `setSPISpeed()` requests are clamped
+**The production speed bound (v2.0.0).** User `setSPISpeed()` requests are clamped
 at the card's declared `TRAN_SPEED`, itself capped at the SD SPI-mode 25 MHz — and
 lifted to 50 MHz only while verified CMD6 high-speed mode is active. Internal speed
 changes (the 400 kHz init, `setOptimalSpeed()`, the high-speed path) are unaffected.
@@ -911,7 +911,7 @@ Invariance is not merely argued — it was **measured**: sweeping the streamer's
 
 ### Receive Alignment and Socket Timing
 
-The read path's `align_delay` (the `WAITX` phase pad in the streamer read block above, computed as `hp` plus an offset that defaults to **+5** since v1.8.0) has the same character as `tx_align_delay`: it selects where, within the bit cell, the streamer samples MISO. Its passing band has been measured directly on hardware, with three results a reader of this driver should know.
+The read path's `align_delay` (the `WAITX` phase pad in the streamer read block above, computed as `hp` plus an offset that defaults to **+5** since v2.0.0) has the same character as `tx_align_delay`: it selects where, within the bit cell, the streamer samples MISO. Its passing band has been measured directly on hardware, with three results a reader of this driver should know.
 
 **The requirement rises with SPI frequency and with wiring delay.** The passing band's lower edge follows `align_delay ≥ hp + k`, where k grows as the SPI clock rises, because the card's clock-to-output delay (t_ODLY) plus the round-trip wire time consumes a growing fraction of the shrinking bit cell. When `align_delay` falls below the band, the streamer captures each bit one position early and the entire 512-byte payload arrives as a **one-bit right shift** — confirmed byte-for-byte on hardware (`$C1` stored, `$E0` received, uniformly across a whole sector). Slow-launching silicon (measured on a counterfeit-class SDSC card) exits the band at lower frequencies than mainstream cards; every card measured to date is inside the band at the production 25 MHz default.
 
@@ -920,7 +920,7 @@ The read path's `align_delay` (the `WAITX` phase pad in the streamer read block 
 sweeps — two card families, both sockets, three frequencies — all centred on **+5**,
 and a later survey across four further controller families (SanDisk, Samsung,
 Longsys, Phison) found every one of them centred there too. The offset default moved
-to +5 in v1.8.0. One exception is carried: at hp=4 in default speed the positive offset is withheld
+to +5 in v2.0.0. One exception is carried: at hp=4 in default speed the positive offset is withheld
 (`align_delay = hp`), because +5 exceeds the whole bit period there. In verified high-speed
 mode the offset does not apply at all: the delay is the one chosen at entry (see the
 high-speed read delay above).
@@ -992,7 +992,7 @@ is not a byte the card sent.
 | 1 ms | 100 | 100 | 120 | 130 | 150 | 200 | 250 | 300 | 350 | 400 | 450 | 500 | 550 | 600 | 700 | 800 |
 | 10 ms | 100 | 1000 | 1200 | 1300 | 1500 | 2000 | 2500 | 3000 | 3500 | 4000 | 4500 | 5000 | 5000 | 5000 | 5000 | 5000 |
 
-The smallest of the 128 values is 100 ms. The write timeout is 1000 ms in every cell, because no write timeout reads TAAC or R2W_FACTOR. A real SDSC card's CSD has not been measured on the bench (the SDSC-sized cards the project holds are counterfeits that report SDHC constants), so this table is what the arithmetic gives for every CSD the specification can encode, not a measurement of a card.
+The smallest of the 128 values is 100 ms. The write timeout `getWriteTimeout()` reports for an SDSC card is 100 times TAAC in whole milliseconds, before the 100 ms floor and the 5 s cap above and taken as at least 1 ms, shifted left by R2W_FACTOR (at most 5) and capped at 250 ms, the specification's SDSC write figure (4.6.2.2); for SDHC it is 250 ms and for SDXC 500 ms. No wait uses it: the write busy wait is bounded by the busy ceiling. A real SDSC card's CSD has not been measured on the bench (the SDSC-sized cards the project holds are counterfeits that report SDHC constants), so this table is what the arithmetic gives for every CSD the specification can encode, not a measurement of a card.
 
 Both are measured on the worker as differences of the counter's lower long, never with `GETMS()` (see the Clock section, *the card deadlines*).
 
@@ -1004,7 +1004,7 @@ If CID or CSD reads fail (rare but possible on marginal cards), the driver uses 
 |-----------|---------|-----------|
 | `card_max_speed_hz` | 25 MHz | SD SPI mode maximum |
 | `card_read_timeout_ms` | 100 ms | SDHC spec value |
-| `card_write_timeout_ms` | 1000 ms | Above every ceiling in the specification |
+| `card_write_timeout_ms` | 250 ms | The SDHC and SDSC write figure in the specification (4.6.2.2) |
 
 ## Multi-Sector Operations
 
@@ -1069,6 +1069,40 @@ read skipped (`lastStatusUnverified()` reports `SU_READ_SECTORS`, on any card). 
   3, `E_IO_ERROR`). The card is recovered, and the read repeated, in the same way.
 
 A card that answers CMD12 cleanly never reaches this code.
+
+**A stop reply that begins off the byte grid is found by its first 0 bit.** A card may send
+the stop's R1 a few bits after a byte boundary, the line idling high until then. Captured
+bytes `$84 $7F` are `1000_0100 0111_1111`: one idle bit, then the R1 `0000_1000` (`$08`), then
+the line high again. `$E1 $1F` is the same reply three bits late. The Linux MMC SPI driver
+(`mmc_spi_response_get()`) meets the same cards: it notes that the byte after a stop "may
+include two data bits", and it realigns a response whose first byte has bit 7 set, shifting
+it left past its leading 1 bits. `sendStopTransmission()` does this for the stop's reply and
+for no other reply. When a byte `b1` from `$80` to `$F7` (bit 7 set and one to four leading 1
+bits) arrives in the reply wait, it reads the next byte `b2` and counts the leading 1 bits of
+`b1` as `k`. The pair is a shifted R1 exactly when `b2` is not `$FF` and the low `8 - k` bits
+of `b2` are all 1, which says the line returned to idle after the reply; the R1 is then
+`((b1 << 8 | b2) << k) >> 8`, whose bit 7 is clear by construction, and it is judged as an R1
+on the grid is. A `b2` of `$FF` would make a reply ending in 1 bits, which no confirming R1
+does. A shift of five or more is not taken: it leaves three or fewer bits of `b2` to show the
+idle line, too few to tell a late reply from a start token one bit early (`$FC`) followed by
+data. Any other pair is read as before: `b1` is passed over and `b2` is judged as the next
+byte (`$C3 $00` is no shifted reply, so its R1 is the `$00`). The stuff byte's slot does not
+begin a pair. The raw bytes stay in the capture
+(`getLastCMD12Capture()`), and a HEALTH build counts the stops read this way and keeps the last
+`k` (`getStopReplyShifts()`). Realigning changes what is read, not how the stop is judged: a
+realigned `$08` is still not an R1 that confirms the stop, so the end stays unconfirmed and
+the read is recovered and repeated.
+
+#### No status check after a single-sector read
+
+A single-sector read sends no CMD13. A read that fails sends a data error token in place of
+the block, and the four low bits of that token are the same error bits as the R2 status
+(Physical Layer 7.3.3.3), so a block whose start token arrived and whose CRC-16 passed (or
+whose check the card's dummy CRC made unavailable) is a complete read. The status check the
+specification asks for after a write (7.2.4) is for errors the card finds only while
+programming, and a read has no counterpart. The CMD13 after a multi-sector read stays: it is
+half of the stop's confirmation, and the stop's R1 alone cannot be trusted. Because a
+single-sector read has no check to skip, `lastStatusUnverified()` has no bit for it.
 
 **CMD23 would remove the race, and cards cannot be trusted to offer it.** CMD23
 (SET_BLOCK_COUNT) tells the card how many blocks to send, so it stops by itself and no
@@ -1237,7 +1271,7 @@ PRI calcDataCRC(pData, len) : crc | raw
 - **Reads:** Card sends CRC after 512 data bytes; driver calculates CRC from received data and compares
 - **Writes:** Driver calculates CRC from data and sends it after the 512 data bytes
 
-Match/mismatch counters and the `setCRCValidation()` toggle are available via `SD_INCLUDE_DEBUG` (see Conditional Compilation).
+The match/mismatch counters are available via `SD_INCLUDE_HEALTH`, and the `setCRCValidation()` toggle with its `crcValidation()` reading via `SD_INCLUDE_ADVANCED` (see Conditional Compilation).
 
 ## CMD6 switch-status CRC — a divergence we take deliberately
 
@@ -1309,9 +1343,10 @@ where it is.
 
 The two exceptions are the hand-built frames of CMD12 (`sendStopTransmission()`)
 and CMD13 (`sendCmd13Transaction()`). Each is sent with argument 0, and each runs
-after data transfers — CMD13 after every single-block read and write, CMD12 at the
+after data transfers — CMD13 after every write and every multi-block read, CMD12 at the
 end of every multi-block read — so computing the byte there cost about 2,500
-sysclks every time. Each sends a named constant, `CMD12_CRC` (`$61`) and `CMD13_CRC`
+sysclks every time. A single-sector read sends no CMD13 (see *No status check after a
+single-sector read*, below). Each sends a named constant, `CMD12_CRC` (`$61`) and `CMD13_CRC`
 (`$0D`), as the last transfer of its own frame. `tools/test_cmd_crc.py` holds each
 constant to the decoder's byte and to the byte `calcCommandCRC()` computes for the
 same frame, and pins each to its own command's frame, so the seam is checked rather
@@ -1596,8 +1631,10 @@ nothing more, raises `CST_NEEDS_POWER_CYCLE` and returns `E_CARD_NEEDS_POWER_CYC
 | `WC_HANDBACK` | the busy `stop()` waits out before CMD0 | 500 ms | the busy ceiling |
 
 The busy ceiling is 2000 ms by default (`getBusyCeiling()`), four times the 500 ms an SDXC
-card may stay busy, so a compliant card is never declared dead. `setBusyCeiling()` takes 2000
-to 60000 ms and `start()` returns it to the default. A busy that is a mark overrun but ends
+card may stay busy, so a compliant card is never declared dead. `setBusyCeiling()` (with
+`getBusyCeiling()`, an `SD_INCLUDE_ADVANCED` method) takes 2000
+to 60000 ms and `start()` returns it to the default. The wait records below are written, and
+read, in an `SD_INCLUDE_HEALTH` build. A busy that is a mark overrun but ends
 before the ceiling is a slow card, not a failed one: `getOverSpecCount(waitClass)` returns how
 many waits ran past the mark and how many reached the ceiling, `getLongestWaitMs()` and
 `getLastWaitMs()` the longest and latest wait of a class in milliseconds, and
@@ -1839,7 +1876,7 @@ Nothing counts time. The clock that stamps new and changed directory entries is 
 - **The straddle.** An idle worker that is unsettled wakes one wait slice (about 1 ms) before the lower long's rollover, runs through it and reads, which settles the clock at the first rollover.
 - **The per-reading check.** After settle the worker keeps `max(raw, carried)` at every reading. Neither is ahead of the truth, so the maximum is never ahead and is true whenever the interval since the previous reading is under a wrap (every idle wake) or the raw value is true. A raw upper long found behind the carried one is counted (`debugClockStaleSeen()`) and the carried value kept.
 
-- **The card deadlines.** No card deadline reads the upper long. `GETMS()` divides the whole 64-bit counter, so on a worker in a stale group it runs whole wraps short and jumps forward at the group's closing rollover: a deadline armed before that rollover and tested after it would expire at once, and a healthy card would return `E_TIMEOUT`, once per worker start. Every worker-side card wait is therefore a difference of lower-long `GETCT()` readings, `(GETCT() - start) +>= span`, with `span` (`clkfreq / 1000 * ms`) computed once, or where it is tested. The difference is exact for any interval under one wrap (13.42 s at 320 MHz, shorter at a higher clock), in any cog layout; every such wait is at most 5 s (the R1 poll 1 s, the register waits 1 s each, the data-response and CMD12/CMD13 waits 100 ms, the start-token waits `card_read_timeout_ms`, at most 5 s, the ACMD41 loop 2 s), and `span` fits 32 bits for those lengths up to about 859 MHz. The write busy wait is the one ceiling that can be longer than a wrap (`card_write_timeout_ms` is settable up to 30 s in an instrumented build), so it counts whole milliseconds from lower-long differences, adding the milliseconds that have passed since the last one at each poll (a poll is at most `RX_POLL_LIMIT` passes of 8 clocks: 100 ms at 320 MHz, longer at a lower clock, 400 ms at 80 MHz, and always far under one wrap): the count, and so the ceiling, is exact however long. The ceiling is reached when the count equals it, so a wait ends at its stated length, up to 1 ms sooner than the millisecond-clock test it replaces (which fired between the length and a millisecond after it). The same count is `last_busy_ms` (whole elapsed milliseconds; after a forced busy timeout it reads the ceiling; `last_busy_ticks` is -1 when it exceeds `GETCT_SAFE_SYSCLKS / (clkfreq / 1000)`, which only an instrumented build's raised ceiling reaches), and `cmd_r1_ms` is the R1 poll's lower-long difference in whole milliseconds. At a low system clock nothing overflows: a wrap is longer, and `span` is smaller. The `GETMS()` that remains on the worker is a test hook's length (`testLongScan()`), never a card deadline.
+- **The card deadlines.** No card deadline reads the upper long. `GETMS()` divides the whole 64-bit counter, so on a worker in a stale group it runs whole wraps short and jumps forward at the group's closing rollover: a deadline armed before that rollover and tested after it would expire at once, and a healthy card would return `E_TIMEOUT`, once per worker start. Every worker-side card wait is therefore a difference of lower-long `GETCT()` readings, `(GETCT() - start) +>= span`, with `span` (`clkfreq / 1000 * ms`) computed once, or where it is tested. The difference is exact for any interval under one wrap (13.42 s at 320 MHz, shorter at a higher clock), in any cog layout; every such wait is at most 5 s (the R1 poll 1 s, the register waits 1 s each, the data-response and CMD12/CMD13 waits 100 ms, the start-token waits `card_read_timeout_ms`, at most 5 s, the ACMD41 loop 2 s), and `span` fits 32 bits for those lengths up to about 859 MHz. The busy waits are the one ceiling that can be longer than a wrap (the busy ceiling is settable up to `BUSY_CEILING_MAX_MS`, 60 s, with `setBusyCeiling()` in a build with `SD_INCLUDE_ADVANCED`), so it counts whole milliseconds from lower-long differences, adding the milliseconds that have passed since the last one at each poll (a poll is at most `RX_POLL_LIMIT` passes of 8 clocks: 100 ms at 320 MHz, longer at a lower clock, 400 ms at 80 MHz, and always far under one wrap): the count, and so the ceiling, is exact however long. The ceiling is reached when the count equals it, so a wait ends at its stated length, up to 1 ms sooner than the millisecond-clock test it replaces (which fired between the length and a millisecond after it). The same count is `last_busy_ms` (whole elapsed milliseconds; after a forced busy timeout it reads the ceiling; `last_busy_ticks` is -1 when it exceeds `GETCT_SAFE_SYSCLKS / (clkfreq / 1000)`, which only an instrumented build's raised ceiling reaches), and `cmd_r1_ms` is the R1 poll's lower-long difference in whole milliseconds. At a low system clock nothing overflows: a wrap is longer, and `span` is smaller. The `GETMS()` that remains on the worker is a test hook's length (`testLongScan()`), never a card deadline.
 
 **A clock change.** The driver cannot see the `clkset()` itself. At the next reading after it (every dispatch, and the idle worker's timed duties) the worker re-anchors: the date at that reading is computed with the clocks since the anchor counted at the rate they ran at (`clk_hz`), becomes the anchor's date, and the sub-second remainder is converted to the new rate with `MULDIV64` so nothing is truncated. The clocks from the change to its detection are counted at the old rate, an error of `t × (f_new / f_old − 1)`: with a driver call right after the change `t` is microseconds; while a command runs it is the rest of that command; with **no** call it is the idle worker's sleep in progress, which was counted in clocks of the old rate, so `t` is up to `IDLE_WAKE_MS × f_old / f_new`. A decrease is the bad case: 320 to 100 MHz is detected within 3.2 s and leaves the clock up to 2.2 s slow; 320 to 20 MHz within 16 s, up to 15 s slow. An increase is always under `IDLE_WAKE_MS` fast (100 to 320 MHz up to 0.69 s, 20 to 320 MHz up to 0.94 s). So `clkfreq` is changed only between `unmount()` and `mount()`, with no driver call in between (`setDate()`'s documentation gives the order).
 
@@ -2096,26 +2133,17 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `attributes() : attr` | Attributes from that entry |
 | `setDate(y,m,d,h,mi,s)` | Set the clock new and changed files are stamped with, for this driver session (a queued command, exact however long it waits) |
 | `cardWarnings() : flags` | `CW_*` bitmask -- what this card cannot do properly |
-| `lastStatusUnverified() : sites` | `SU_*` bitmask -- which transfer kinds last ended without the card's status being checked (on a card with `CW_CMD13_UNRELIABLE`; and, on any card, `SU_READ_SECTORS` after a multi-block read that stood on a CMD12 stop the card did not confirm) |
+| `lastStatusUnverified() : sites` | `SU_*` bitmask -- which transfer kinds last ended without the card's status being checked (on a card with `CW_CMD13_UNRELIABLE`; and, on any card, `SU_READ_SECTORS` after a multi-block read that stood on a CMD12 stop the card did not confirm; a single-sector read sends no CMD13 and has no bit) |
 | `cardCapabilities() : flags` | `CC_*` bitmask -- what this card was proved to do |
-| `setCommandCRCChecking(enabled) : status` | CMD59. Turn the card's own CRC checking on or off -- of our command frames **and of our write data**. **Default on** for a card that proves it enforces (`CC_CRC_SUPPORTED` without `CW_NO_CMD_CRC`/`CW_NO_DATA_CRC`), off for every other card |
-| `commandCRCChecking() : bool` | Whether CMD59(1) is in force right now |
+| `cardState() : state, reason` | The driver's own record of the card's state (`CST_*`) and why (`CSRN_*`) |
 | `getDate() : y, m, d, h, mi, s` | Get current clock (measured from the system counter since the last `setDate()`; the mount default outside a session) |
-| `getSPIFrequency() : hz` | Current SPI clock frequency |
-| `getCardMaxSpeed() : hz` | Card's reported max speed from CSD |
-| `getManufacturerID() : mid` | Card manufacturer ID byte |
-| `getReadTimeout() : ms` | Read timeout from CSD |
-| `getWriteTimeout() : ms` | Write timeout from CSD |
-| `eraseBlockSectors() : sectors` | Erase block size from CSD (32=SDSC, 128=SDHC/SDXC typical) |
-| `isHighSpeedActive() : bool` | True while the CARD is in CMD6 high-speed mode (a mode, not a clock threshold -- at 320 MHz sysclk high speed is 40 MHz) |
 | `driverVersion() : major, minor, patch` | This driver's version as three numbers |
-| `driverVersionString() : pStr` | This driver's version as printable text, e.g. `"1.8.0"` |
+| `driverVersionString() : pStr` | This driver's version as printable text, e.g. `"2.0.0"` |
 
 **Utilities:**
 
 | Method | Description |
 |--------|-------------|
-| `setSPISpeed(freq)` | Set SPI clock frequency in Hz |
 | `syncDirCache()` | Invalidate directory sector cache |
 | `sync() : result` | Flush all pending writes |
 
@@ -2130,7 +2158,8 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `readSectorsRaw(start, count, pBuf) : status` | Multi-block read (CMD18); SUCCESS (0) or negative error -- see `lastRawSectorCount()` |
 | `writeSectorsRaw(start, count, pBuf) : status` | Multi-block write (CMD25); SUCCESS (0) or negative error -- see `lastRawSectorCount()` |
 | `lastRawSectorCount() : sectors` | Sectors validated/written by the last `readSectorsRaw()`/`writeSectorsRaw()` call |
-| `testCMD13() : r2` | Send CMD13, return raw R2 response |
+| `readCardStatusRaw() : r2` | Send CMD13, return raw R2 response |
+| `readVBRRaw(pBuf) : result` | Read 512-byte Volume Boot Record |
 
 ### SD_INCLUDE_REGISTERS
 
@@ -2141,12 +2170,19 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `readSCRRaw(pBuf) : result` | Read 8-byte SCR register |
 | `readSDStatusRaw(pBuf) : result` | Read 64-byte SD Status register (ACMD13) |
 | `getOCR() : ocr` | Get cached OCR value |
-| `readVBRRaw(pBuf) : result` | Read 512-byte Volume Boot Record |
+| `getCardMaxSpeed() : hz` | Card's reported max speed from CSD |
+| `getManufacturerID() : mid` | Card manufacturer ID byte |
+| `getReadTimeout() : ms` | Read timeout from CSD |
+| `getWriteTimeout() : ms` | The card's write timeout from its CSD (Physical Layer 4.6.2.2): 250 ms SDHC, 500 ms SDXC, and for SDSC 100 times the typical program time or 250 ms, the lower. The driver's own write wait is the busy ceiling, `getBusyCeiling()` |
+| `eraseBlockSectors() : sectors` | Erase block size from CSD (32=SDSC, 128=SDHC/SDXC typical) |
 
 ### SD_INCLUDE_SPEED
 
 | Method | Description |
 |--------|-------------|
+| `setSPISpeed(freq)` | Set SPI clock frequency in Hz |
+| `getSPIFrequency() : hz` | Current SPI clock frequency |
+| `isHighSpeedActive() : bool` | True while the CARD is in CMD6 high-speed mode (a mode, not a clock threshold -- at 320 MHz sysclk high speed is 40 MHz) |
 | `attemptHighSpeed() : bool` | Switch to 50 MHz, verified READ-ONLY (see below) |
 | `checkCMD6Support() : bool` | Check if card supports CMD6 |
 | `checkHighSpeedCapability() : bool` | Query high-speed capability |
@@ -2168,6 +2204,35 @@ a negative code when the query or the verification failed. Without that split a
 card with SPI trouble reports as "high speed not supported" and sends you
 diagnosing the wrong thing.
 
+### SD_INCLUDE_HEALTH
+
+| Method | Description |
+|--------|-------------|
+| `getCRCMatchCount() : count` | CRC match count |
+| `getCRCMismatchCount() : count` | CRC mismatch count |
+| `getCRCRetryCount() : count` | CRC retry count |
+| `getWriteCRCRetryCount() : count` | Single-block write re-sends after the card refused a block's CRC or `CMD24`'s own CRC-7 |
+| `getLastReplyFault() : cause, op, value, faults, preselectWaits` | The last thing the driver noted in the card's traffic (`RF_OFF_GRID`: a byte with bit 7 set before an R1; `RF_READ_STOP`: a read's garbled CMD12 stop with every sector arrived; `RF_CMD23_STRAY`: a byte after a CMD23-counted read), the command, the byte, the count since the last init, and the commands that waited for a busy line before they were sent. A note by itself does not change a call's result |
+| `getStopReplyShifts() : count, lastShift` | CMD12 stops since the last init whose reply began off the byte grid and was read from its first 0 bit, and how many bits off the last one was (1 to 4; 0 when there has been none). The stop is judged as before |
+| `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
+| `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |
+| `getWriteRejectCMD13() : status_check, r2_resp` | The card's CMD13 answer after the last write drew a write-error token |
+| `getWriteRefusedCount() : count`, `getWriteRefusedSector() : sector` | Writes the driver refused to send, and the sector of the last one |
+| `getStatusChecksSkipped() : count` | Writes that returned SUCCESS without the card's status being checked |
+| `getLastBusyMs() : ms`, `getLastBusyPolls() : polls`, `getLastBusyTimedOut() : bTimedOut`, `getLastBusyTicks() : ticks`, `getLastBusyTicksMs() : ms` | The last write's busy period: milliseconds, polls, whether the wait ran to its ceiling, and the same period in sysclks and in milliseconds from them |
+| `getLongestWaitMs(class)`, `getLastWaitMs(class)`, `getOverSpecCount(class)`, `getRecoveryCounts()`, `getRecoveryDetail()`, `getLastRecovery()`, `clearWaitRecords()`, `lastHandBackStatus()` | The wait records and the recovery counts, held only in a HEALTH build |
+
+### SD_INCLUDE_ADVANCED
+
+| Method | Description |
+|--------|-------------|
+| `setBusyCeiling(ms) : status` | Set the ceiling of the write, stop, preselect and hand-back busy waits, 2000 to 60000 ms; `start()` restores the default |
+| `getBusyCeiling() : ms` | The ceiling in force |
+| `setCommandCRCChecking(enabled) : status` | CMD59. Turn the card's own CRC checking on or off -- of our command frames **and of our write data**. **Default on** for a card that proves it enforces (`CC_CRC_SUPPORTED` without `CW_NO_CMD_CRC`/`CW_NO_DATA_CRC`), off for every other card |
+| `commandCRCChecking() : bool` | Whether CMD59(1) is in force right now |
+| `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRCs we send -- the CRC-7 with a command and the CRC-16 with write data |
+| `crcValidation() : bool` | Whether the host checks the CRC-16 of each read block |
+
 ### SD_INCLUDE_DEBUG
 
 | Method | Description |
@@ -2177,15 +2242,6 @@ diagnosing the wrong thing.
 | `getLastReceivedCRC() : crc` | CRC-16 received from card |
 | `getLastCalculatedCRC() : crc` | CRC-16 calculated from data |
 | `getLastSentCRC() : crc` | CRC-16 sent with last write |
-| `getCRCMatchCount() : count` | CRC match count |
-| `getCRCMismatchCount() : count` | CRC mismatch count |
-| `getCRCRetryCount() : count` | CRC retry count |
-| `getWriteCRCRetryCount() : count` | Single-block write re-sends after the card refused a block's CRC or `CMD24`'s own CRC-7 (`SD_INCLUDE_HEALTH`) |
-| `getLastReplyFault() : cause, op, value, faults, preselectWaits` | The last thing the driver noted in the card's traffic (`RF_OFF_GRID`: a byte with bit 7 set before an R1; `RF_READ_STOP`: a read's garbled CMD12 stop with every sector arrived; `RF_CMD23_STRAY`: a byte after a CMD23-counted read), the command, the byte, the count since the last init, and the commands that waited for a busy line before they were sent. A note by itself does not change a call's result (`SD_INCLUDE_HEALTH`) |
-| `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRCs we send -- the CRC-7 with a command and the CRC-16 with write data |
-| `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
-| `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |
-| `getWriteRejectCMD13() : status_check, r2_resp` | The card's CMD13 answer after the last write drew a write-error token |
 | `debugGetRootSec() : sector` | Root directory sector |
 | `debugGetDataSec() : sector` | First sector of the data region (cluster 2) |
 | `debugGetDirSec() : sector` | Calling cog's directory sector |
@@ -2202,8 +2258,8 @@ diagnosing the wrong thing.
 
 ### SD_INCLUDE_TEST_HOOKS
 
-Fault injection, for the regression suites. Enabled by `SD_INCLUDE_ALL` and by
-nothing else -- in particular not by `SD_INCLUDE_DEBUG`, which is a build you may
+Fault injection, for the regression suites. Enabled only by naming it: not by
+`SD_INCLUDE_ALL`, and not by `SD_INCLUDE_DEBUG`, which is a build you may
 reasonably ship. An injected failure is indistinguishable to the caller from a
 genuine one: same error code, same cache invalidation, same diagnostic counters.
 
@@ -2223,7 +2279,7 @@ genuine one: same error code, same cache invalidation, same diagnostic counters.
 
 **Destructive card operations.** Same flag, and for the same reason. These two do not
 make an operation fail -- they succeed, and the card's contents go with them. They were
-behind `SD_INCLUDE_DEBUG` until v1.8.0.
+behind `SD_INCLUDE_DEBUG` until v2.0.0.
 
 | Method | Description |
 |--------|-------------|

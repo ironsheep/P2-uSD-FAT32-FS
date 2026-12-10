@@ -51,7 +51,7 @@
 ''  10. debugEraseBlock(): an erase block wholly inside free clusters, seeded at its first and
 ''      last sectors and in each quarter, erased, the card idle on return, and the sectors
 ''      around it untouched;
-''  11. setTestCmd13CaptureOffset(): a raw read's CMD13 with R1 moved to the capture's last
+''  11. setTestCmd13CaptureOffset(): a status check's CMD13 with R1 moved to the capture's last
 ''      byte, so its STATUS is read from the next byte on the wire, one byte further, so the
 ''      capture holds no R1 at all, and the offset held to 0..8 with 0 and a negative value
 ''      disarming;
@@ -89,18 +89,19 @@
 ''      testAgeStopBeforeWrap() (a wait of one counter wrap, builds with SD_INCLUDE_ASYNC) and
 ''      testTbStaleStart() with testStartStale() across a restart of the worker.
 ''
-'' THE CMD13 CAPTURE OFFSET. The CMD13 after a read stores what it receives in an 8-byte
+'' THE CMD13 CAPTURE OFFSET. A CMD13 (readCardStatusRaw(); a single-sector read sends none)
+'' stores what it receives in an 8-byte
 '' capture, and takes STATUS from the byte after R1 there; when R1 is the capture's last
 '' byte, STATUS is the next byte on the wire instead. A card that answers on the first or
 '' second byte never reaches that branch, so the hook starts the capture later, as if that
 '' many $FF bytes had already arrived. The offset is worked out from where R1 falls on this
-'' card, unarmed, in the same transaction (a raw read of the root's first sector): 8 minus
+'' card, unarmed, in the same transaction (readCardStatusRaw()): 8 minus
 '' that position puts R1 in the last byte, and one more puts it past the capture. Both runs
 '' use the card's real R1 and STATUS; nothing extra is clocked. The position is taken as fixed
-'' for the card: two unarmed reads must agree on it, and it must be below 8 (an offset of 0
+'' for the card: two unarmed checks must agree on it, and it must be below 8 (an offset of 0
 '' disarms the hook, so a card whose R1 already sits in the last byte cannot be moved there);
 '' a card for which either does not hold has the three tests NOT RUN for its state. A card
-'' whose CMD13 was found unreliable at mount sends none after a read and has them NOT RUN too.
+'' whose CMD13 was found unreliable at mount has them NOT RUN too.
 ''
 '' THE VOLUME'S LAST CLUSTER. debugFreeLostCluster() on the
 '' volume's last cluster is not tried: the driver counts a cluster free when it frees one, and
@@ -236,8 +237,8 @@
 '' (mount_interaction): each is spent by the read or the switch back it is armed for, and no test
 '' arms one and clears it unspent. The tier-0
 '' oracles
-'' getTestCmd12StopCount(), debugGetStatusChecksSkipped(), debugGetLastBusyMs() and
-'' debugGetLastBusyTimedOut() and the speed getters belong to those suites as well.
+'' getTestCmd12StopCount(), getStatusChecksSkipped(), getLastBusyMs() and
+'' getLastBusyTimedOut() and the speed getters belong to those suites as well.
 ''
 '' NOT TESTED HERE, with where each clause is proven or why it is left:
 ''   - setTestFailSector() TF_READ on a multi-block (CMD18) read, where the named sector is the
@@ -364,13 +365,13 @@ CON
      SCR_ERASE_BYTE  = 1
      SCR_ERASE_BIT   = $80
 
-     ' testCMD13()'s answer from an idle card with nothing to report, and the six bytes the card
+     ' readCardStatusRaw()'s answer from an idle card with nothing to report, and the six bytes the card
      ' drives while the CMD13 frame is sent, all $FF when it is not busy
      R2_CLEAN        = $0000
      PRE_BYTES       = 6
      IDLE_BYTE       = $FF
 
-     ' getLastCMD13Capture()'s buffer: the bytes the CMD13 after a read received, R1 among them
+     ' getLastCMD13Capture()'s buffer: the bytes the last CMD13 received, R1 among them
      CMD13_CAP_BYTES = 8
      R1_START_BIT    = $80                              ' an R1 byte has bit 7 clear (Physical Layer 9.10, 7.3.2.1)
 
@@ -509,6 +510,7 @@ CON
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_ASYNC
+#pragma exportdef SD_INCLUDE_ADVANCED
 #endif
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -726,9 +728,9 @@ titleHold       BYTE    "startTestHold() queues an async hold: this cog's other 
 titleScanOnce   BYTE    "startTestLongScan(0) makes exactly one pass of the whole FAT: debugLongScanPasses() reads 1, the card reads counted are the FAT's sectors and fewer than twice that, and the free space is the raw count of FAT1's free cells, in sectors", 0
 titleScanTwice  BYTE    "A scan asked for a quarter more than one pass and 50 ms makes exactly two: debugLongScanPasses() reads 2, the card reads counted are about two FATs' sectors, and the free space, in sectors, is the raw count again", 0
 titleAgeStop    BYTE    "testAgeStopBeforeWrap() makes the worker count a wrap the stopped age does not show: setDate() behind a hold of one wrap and a little over reads debugDateWrapFixes() 1 and debugLastDateLag() one wrap and the clocks this cog counted", 0
-titleCmd13Last  BYTE    "With the CMD13 capture offset at 8 minus R1's unarmed position, a raw read's CMD13 captures 8 bytes with R1 the last, reads STATUS $00 from the wire after it, and the read succeeds", 0
-titleCmd13Past  BYTE    "With the offset one byte further, R1 lands past the capture: 8 bytes captured and every one $FF, STATUS $00 still read from the wire, the read succeeds, and the next read is unarmed", 0
-titleCmd13Clamp BYTE    "The offset is held to 0..8: 100 puts R1 past the capture as 8 does, and 0 and a negative value disarm the hook, so the next read's R1 is where the unarmed read found it", 0
+titleCmd13Last  BYTE    "With the CMD13 capture offset at 8 minus R1's unarmed position, a status check's CMD13 captures 8 bytes with R1 the last, reads STATUS $00 from the wire after it, and the check is clean", 0
+titleCmd13Past  BYTE    "With the offset one byte further, R1 lands past the capture: 8 bytes captured and every one $FF, STATUS $00 still read from the wire, the check is clean, and the next check is unarmed", 0
+titleCmd13Clamp BYTE    "The offset is held to 0..8: 100 puts R1 past the capture as 8 does, and 0 and a negative value disarm the hook, so the next check's R1 is where the unarmed check found it", 0
 
 DAT { state shared between the groups }
 
@@ -2506,7 +2508,7 @@ PRI eraseAndProbe(blockStart, seedSec, erasedByte, bForged) : bErased | status, 
 ' @param bForged - Also erase once with the erase's own CMD13 forged to an error status
 ' @returns bErased - TRUE when debugEraseBlock() returned SUCCESS
 ' @local status - debugEraseBlock()'s status
-' @local r2 - testCMD13()'s answer
+' @local r2 - readCardStatusRaw()'s answer
 ' @local bIdle - Every byte the card drove during the CMD13 frame was $FF
 ' @local readStatus - The raw read's status
 ' @local bValue - Every byte read was the erased value
@@ -2518,7 +2520,7 @@ PRI eraseAndProbe(blockStart, seedSec, erasedByte, bForged) : bErased | status, 
     bytefill(@preCap, 0, 8)
     bytefill(@ioBuf, !erasedByte & $FF, SECTOR_BYTES)
     status := sd.debugEraseBlock(blockStart)
-    r2 := sd.testCMD13()                                    ' the first command after the erase
+    r2 := sd.readCardStatusRaw()                                    ' the first command after the erase
     sd.getLastCMD13PreCapture(@preCap)
     readStatus := sd.readSectorRaw(seedSec, @ioBuf)
     bIdle := TRUE
@@ -2548,48 +2550,49 @@ PRI eraseAndProbe(blockStart, seedSec, erasedByte, bForged) : bErased | status, 
     utils.showSubTestResults()
 
 PRI cmd13OffsetGroup() | status, status2, status3, statusThree, nBase, nStable, nArmed, nAfter, nThree, bBase, bLeadIdle, bNoR1, nClamp, nZero, nNegative, bAllIdle
-' setTestCmd13CaptureOffset() on the CMD13 that a raw read of the root's first sector sends.
-' Two unarmed reads first find where R1 falls in the capture on this card; the position is taken
+' setTestCmd13CaptureOffset() on the CMD13 that readCardStatusRaw() sends. A single-sector read
+' sends no CMD13, so the status check is asked for directly.
+' Two unarmed checks first find where R1 falls in the capture on this card; the position is taken
 ' as fixed when they agree and it is below 8 (an offset of 0 disarms the hook). The offset that
 ' puts R1 in the capture's last byte, and the one past it, are worked out from that position.
-' Every read is of the same sector, so each CMD13 follows the same transfer. The offset is held
+' Every check follows the same call, so each CMD13 follows the same bytes. The offset is held
 ' to 0..8: 100 is 8, and 0 and a negative value disarm.
 '
-' @local status - An armed raw read's status
-' @local status2 - The status of the read after the arming was spent, then of the read after an arming was replaced by 0
-' @local status3 - The status of the read after an arming was replaced by -5
-' @local nBase - Bytes captured through R1 by the first unarmed read: R1's position in the capture
-' @local nStable - The same from a second unarmed read
-' @local nArmed - Bytes captured through R1 by an armed read
-' @local nAfter - Bytes captured through R1 by the read after the arming was spent
-' @local statusThree - The status of a read armed with 3
-' @local nThree - Bytes captured through R1 by that read
-' @local bBase - The unarmed read and its CMD13 are clean, with R1 inside the capture
+' @local status - An armed check's R2 ($0000 when clean)
+' @local status2 - The R2 of the check after the arming was spent, then of the check after an arming was replaced by 0
+' @local status3 - The R2 of the check after an arming was replaced by -5
+' @local nBase - Bytes captured through R1 by the first unarmed check: R1's position in the capture
+' @local nStable - The same from a second unarmed check
+' @local nArmed - Bytes captured through R1 by an armed check
+' @local nAfter - Bytes captured through R1 by the check after the arming was spent
+' @local statusThree - The R2 of a check armed with 3
+' @local nThree - Bytes captured through R1 by that check
+' @local bBase - The unarmed check is clean, with R1 inside the capture
 ' @local bLeadIdle - Every captured byte before the last is $FF
 ' @local bNoR1 - Every captured byte is $FF: no R1 is in the capture
-' @local nClamp - Bytes captured through R1 by a read armed with 100
-' @local nZero - ... by a read after an arming of 3 was replaced by 0
+' @local nClamp - Bytes captured through R1 by a check armed with 100
+' @local nZero - ... by a check after an arming of 3 was replaced by 0
 ' @local nNegative - ... after it was replaced by -5
-' @local bAllIdle - Every captured byte of the read armed with 100 is $FF
+' @local bAllIdle - Every captured byte of the check armed with 100 is $FF
 
     utils.startTestGroup(@"setTestCmd13CaptureOffset()")
     sd.clearTestErrors()
     if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
-        notRunCmd13Tests(@"cmd13_unreliable_warning", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE, @"this card's CMD13 was found unreliable at mount, so a read sends none")
+        notRunCmd13Tests(@"cmd13_unreliable_warning", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE, @"this card's CMD13 was found unreliable at mount, so its status checks are not relied on")
         return
 
-    status := sd.readSectorRaw(rootSec, @ioBuf)
+    status := sd.readCardStatusRaw()
     nBase := sd.getLastCMD13Capture(@cmd13Cap)
     bBase := FALSE
-    if status == sd.SUCCESS AND sd.getLastCMD13() == R2_CLEAN
+    if status == R2_CLEAN AND sd.getLastCMD13() == R2_CLEAN
         if nBase >= 1 AND nBase <= CMD13_CAP_BYTES
             bBase := (cmd13Cap[nBase - 1] & R1_START_BIT) == 0
     nStable := 0
-    if bBase                                                ' its own if: Spin2's AND evaluates both sides, so the second read would be made after a failed first
-        bBase := sd.readSectorRaw(rootSec, @ioBuf) == sd.SUCCESS
+    if bBase                                                ' its own if: Spin2's AND evaluates both sides, so the second check would be made after a failed first
+        bBase := sd.readCardStatusRaw() == R2_CLEAN
         nStable := sd.getLastCMD13Capture(@cmd13Cap)
-    utils.noteValues2(@"  unarmed: R1 is capture byte %d of 8 on the first read, %d on the second", nBase, nStable)
-    ifnot utils.requireSetup(bBase, @"SETUP: two unarmed raw reads of the root's first sector succeed, and the first one's CMD13 answers R2 $0000 with R1 inside the 8-byte capture")
+    utils.noteValues2(@"  unarmed: R1 is capture byte %d of 8 on the first check, %d on the second", nBase, nStable)
+    ifnot utils.requireSetup(bBase, @"SETUP: two unarmed status checks (readCardStatusRaw()) answer R2 $0000, the first with R1 inside the 8-byte capture")
         return
     if nBase >= CMD13_CAP_BYTES OR nStable <> nBase
         notRunCmd13Tests(@"cmd13_r1_position", nBase, @"R1 is already the capture's last byte (an offset of 0 disarms the hook), or it did not fall at the same place on two reads, so the offsets cannot be worked out from it")
@@ -2599,10 +2602,10 @@ PRI cmd13OffsetGroup() | status, status2, status3, statusThree, nBase, nStable, 
     utils.setCheckCountPerTest(5)
     bytefill(@cmd13Cap, 0, CMD13_CAP_BYTES)
     sd.setTestCmd13CaptureOffset(CMD13_CAP_BYTES - nBase)
-    status := sd.readSectorRaw(rootSec, @ioBuf)
+    status := sd.readCardStatusRaw()
     nArmed := sd.getLastCMD13Capture(@cmd13Cap)
     bLeadIdle := utils.verifyBufferValue(@cmd13Cap, CMD13_CAP_BYTES - 1, IDLE_BYTE)
-    utils.evaluateSubValue(status, @"the raw read", sd.SUCCESS)
+    utils.evaluateSubValueHex(status, @"the status check's R2", R2_CLEAN)
     utils.evaluateSubValue(nArmed, @"bytes captured through R1", CMD13_CAP_BYTES)
     utils.evaluateSubBool(bLeadIdle, @"the seven bytes before R1 are $FF", TRUE)
     utils.evaluateSubValueHex(cmd13Cap[CMD13_CAP_BYTES - 1], @"the capture's last byte: a clean R1", $00)
@@ -2613,17 +2616,17 @@ PRI cmd13OffsetGroup() | status, status2, status3, statusThree, nBase, nStable, 
     utils.setCheckCountPerTest(6)
     bytefill(@cmd13Cap, 0, CMD13_CAP_BYTES)
     sd.setTestCmd13CaptureOffset(CMD13_CAP_BYTES + 1 - nBase)
-    status := sd.readSectorRaw(rootSec, @ioBuf)
+    status := sd.readCardStatusRaw()
     nArmed := sd.getLastCMD13Capture(@cmd13Cap)
     bNoR1 := utils.verifyBufferValue(@cmd13Cap, CMD13_CAP_BYTES, IDLE_BYTE)
-    utils.evaluateSubValue(status, @"the raw read", sd.SUCCESS)
+    utils.evaluateSubValueHex(status, @"the status check's R2", R2_CLEAN)
     utils.evaluateSubValue(nArmed, @"bytes captured through R1", CMD13_CAP_BYTES)
     utils.evaluateSubBool(bNoR1, @"all eight captured bytes are $FF: R1 is not among them", TRUE)
     utils.evaluateSubValueHex(sd.getLastCMD13(), @"R1 and STATUS, the STATUS read from the wire after R1", R2_CLEAN)
-    status2 := sd.readSectorRaw(rootSec, @ioBuf)
+    status2 := sd.readCardStatusRaw()
     nAfter := sd.getLastCMD13Capture(@cmd13Cap)
-    utils.evaluateSubValue(status2, @"the next raw read", sd.SUCCESS)
-    utils.evaluateSubValue(nAfter, @"the next read's CMD13, unarmed: R1 at its own position again", nBase)
+    utils.evaluateSubValueHex(status2, @"the next status check's R2", R2_CLEAN)
+    utils.evaluateSubValue(nAfter, @"the next status check, unarmed: R1 at its own position again", nBase)
     utils.showSubTestResults()
 
     ' setTestCmd13CaptureOffset()'s documentation: held to 0..8, and 0 disarms
@@ -2631,26 +2634,26 @@ PRI cmd13OffsetGroup() | status, status2, status3, statusThree, nBase, nStable, 
     utils.setCheckCountPerTest(6)
     bytefill(@cmd13Cap, 0, CMD13_CAP_BYTES)
     sd.setTestCmd13CaptureOffset(100)
-    status := sd.readSectorRaw(rootSec, @ioBuf)
+    status := sd.readCardStatusRaw()
     nClamp := sd.getLastCMD13Capture(@cmd13Cap)
     bAllIdle := utils.verifyBufferValue(@cmd13Cap, CMD13_CAP_BYTES, IDLE_BYTE)
-    sd.setTestCmd13CaptureOffset(3)                         ' an arming of 3 acts: the read after it, alone, captures 3 bytes further through R1
-    statusThree := sd.readSectorRaw(rootSec, @ioBuf)
+    sd.setTestCmd13CaptureOffset(3)                         ' an arming of 3 acts: the check after it, alone, captures 3 bytes further through R1
+    statusThree := sd.readCardStatusRaw()
     nThree := sd.getLastCMD13Capture(@cmd13Cap)
     sd.setTestCmd13CaptureOffset(3)
     sd.setTestCmd13CaptureOffset(0)
-    status2 := sd.readSectorRaw(rootSec, @ioBuf)
+    status2 := sd.readCardStatusRaw()
     nZero := sd.getLastCMD13Capture(@cmd13Cap)
     sd.setTestCmd13CaptureOffset(3)
     sd.setTestCmd13CaptureOffset(-5)
-    status3 := sd.readSectorRaw(rootSec, @ioBuf)
+    status3 := sd.readCardStatusRaw()
     nNegative := sd.getLastCMD13Capture(@cmd13Cap)
-    utils.evaluateSubValue(status, @"the raw read with the offset set to 100", sd.SUCCESS)
+    utils.evaluateSubValueHex(status, @"the status check's R2 with the offset set to 100", R2_CLEAN)
     utils.evaluateSubValue(nClamp, @"bytes captured through R1: the offset was held to 8", CMD13_CAP_BYTES)
     utils.evaluateSubBool(bAllIdle, @"all eight captured bytes are $FF: R1 is past the capture, as at an offset of 8", TRUE)
-    utils.evaluateSubValue((statusThree == sd.SUCCESS) ? nThree : statusThree, @"bytes captured through R1 with the offset set to 3: R1's position and 3, held to 8", (nBase + 3) <# CMD13_CAP_BYTES)
-    utils.evaluateSubValue((status2 == sd.SUCCESS) ? nZero : status2, @"bytes captured through R1 after an arming of 3 was replaced by 0", nBase)
-    utils.evaluateSubValue((status3 == sd.SUCCESS) ? nNegative : status3, @"bytes captured through R1 after an arming of 3 was replaced by -5", nBase)
+    utils.evaluateSubValue((statusThree == R2_CLEAN) ? nThree : statusThree, @"bytes captured through R1 with the offset set to 3: R1's position and 3, held to 8", (nBase + 3) <# CMD13_CAP_BYTES)
+    utils.evaluateSubValue((status2 == R2_CLEAN) ? nZero : status2, @"bytes captured through R1 after an arming of 3 was replaced by 0", nBase)
+    utils.evaluateSubValue((status3 == R2_CLEAN) ? nNegative : status3, @"bytes captured through R1 after an arming of 3 was replaced by -5", nBase)
     utils.showSubTestResults()
 
 PRI notRunCmd13Tests(pPremise, value, pReason)
@@ -2890,34 +2893,36 @@ PRI readFailAndClearGroup() | status, mismatchBefore, retryBefore, hook
 
 PRI cmd13HookResidue() | fired, readStatus, writeStatus, errCount, unarmedR2, armedR2, nWire, wireR1
 ' debugForceCMD13Response() armed for one CMD13 reports the forged R1 and STATUS for the CMD13 a raw
-' read sends while the card's own R1 on the wire is untouched (the positive control): an unarmed read
-' just before reports R2 $0000, the armed read's capture still holds the card's own clean R1 as
-' its last byte through R1, and getLastCMD13() reads the forged value, so the report is what the
-' hook put there and not what the card sent; the injection count says it fired once. Armed again
-' and cleared it leaves nothing behind: a plain read and a plain write succeed, and nothing is
-' injected. A card whose CMD13 was found unreliable at mount sends none after a transfer, so the
-' hook cannot show on it and the test is NOT RUN for the card's state.
+' write sends while the card's own R1 on the wire is untouched (the positive control): an unarmed
+' write just before reports R2 $0000, the armed write's capture still holds the card's own clean R1
+' as its last byte through R1, and getLastCMD13() reads the forged value, so the report is what the
+' hook put there and not what the card sent; the injection count says it fired once. The write is
+' the transfer used because a single-sector read sends no CMD13. Armed again and cleared it leaves
+' nothing behind: a plain read and a plain write succeed, and nothing is injected. A card whose
+' CMD13 was found unreliable at mount sends none after a transfer, so the hook cannot show on it
+' and the test is NOT RUN for the card's state.
 '
-' @local fired - Injections the armed hook fired on a raw read
+' @local fired - Injections the armed hook fired on a raw write
 ' @local readStatus - The plain read's status
 ' @local writeStatus - The plain write's status
 ' @local errCount - getTestErrorCount() after both
-' @local unarmedR2 - getLastCMD13() after an unarmed read made just before
-' @local armedR2 - getLastCMD13() after the armed read
-' @local nWire - Bytes the armed read's capture holds through R1
+' @local unarmedR2 - getLastCMD13() after an unarmed write made just before
+' @local armedR2 - getLastCMD13() after the armed write
+' @local nWire - Bytes the armed write's capture holds through R1
 ' @local wireR1 - The card's own R1 byte in it, -1 when the capture holds none
 
-    utils.startTest(@"debugForceCMD13Response() reports its forged R1 and STATUS for the CMD13 after a raw read while the card's own R1 is clean, and once cleared leaves no residue: a read and a write succeed, and nothing is injected")
+    utils.startTest(@"debugForceCMD13Response() reports its forged R1 and STATUS for the CMD13 after a raw write while the card's own R1 is clean, and once cleared leaves no residue: a read and a write succeed, and nothing is injected")
     if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd13_unreliable_warning", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"this card's CMD13 was found unreliable at mount, so a read sends none and the hook cannot show")
+        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"this card's CMD13 was found unreliable at mount, so a write sends none and the hook cannot show")
         return
     utils.setCheckCountPerTest(7)
     sd.clearTestErrors()
-    sd.readSectorRaw(scratchSec, @refBuf)                   ' unarmed: its CMD13 is the baseline
+    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_LANDED)
+    sd.writeSectorRaw(scratchSec, @ioBuf)                   ' unarmed: its CMD13 is the baseline
     unarmedR2 := sd.getLastCMD13()
     armCardHook(HOOK_CMD13)
-    sd.readSectorRaw(scratchSec, @refBuf)                   ' the CMD13 after it takes the forged answer
+    sd.writeSectorRaw(scratchSec, @ioBuf)                   ' the CMD13 after it takes the forged answer
     fired := sd.getTestErrorCount()
     armedR2 := sd.getLastCMD13()
     nWire := sd.getLastCMD13Capture(@cmd13Cap)
@@ -2926,7 +2931,7 @@ PRI cmd13HookResidue() | fired, readStatus, writeStatus, errCount, unarmedR2, ar
         if nWire <= CMD13_CAP_BYTES
             wireR1 := cmd13Cap[nWire - 1]
     sd.clearTestErrors()
-    sd.readSectorRaw(scratchSec, @refBuf)                   ' an unarmed read before the hook is armed again
+    sd.writeSectorRaw(scratchSec, @ioBuf)                   ' an unarmed write before the hook is armed again
     armCardHook(HOOK_CMD13)
     sd.clearTestErrors()
     bytefill(@refBuf, $A5, SECTOR_BYTES)
@@ -2935,10 +2940,10 @@ PRI cmd13HookResidue() | fired, readStatus, writeStatus, errCount, unarmedR2, ar
     writeStatus := sd.writeSectorRaw(scratchSec, @ioBuf)
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
-    utils.evaluateSubValueHex(unarmedR2, @"R1 and STATUS an unarmed read's CMD13 reports, just before: clean", R2_CLEAN)
-    utils.evaluateSubValueHex(wireR1, @"the card's own R1 byte in the armed read's capture: clean", $00)
-    utils.evaluateSubValueHex(armedR2, @"R1 and STATUS the armed read's CMD13 reports: the forged R1 with STATUS $00, not what the card sent", R1_FORGED << 8)
-    utils.evaluateSubValue(fired, @"injections fired by the armed hook on a raw read's CMD13", 1)
+    utils.evaluateSubValueHex(unarmedR2, @"R1 and STATUS an unarmed write's CMD13 reports, just before: clean", R2_CLEAN)
+    utils.evaluateSubValueHex(wireR1, @"the card's own R1 byte in the armed write's capture: clean", $00)
+    utils.evaluateSubValueHex(armedR2, @"R1 and STATUS the armed write's CMD13 reports: the forged R1 with STATUS $00, not what the card sent", R1_FORGED << 8)
+    utils.evaluateSubValue(fired, @"injections fired by the armed hook on a raw write's CMD13", 1)
     utils.evaluateSubValue(readStatus, @"a plain read after the arming was cleared", sd.SUCCESS)
     utils.evaluateSubValue(writeStatus, @"a plain write after it", sd.SUCCESS)
     utils.evaluateSubValue(errCount, @"injections fired by them", 0)
@@ -3890,14 +3895,14 @@ PRI reinitFailHookTest() | errUnarmed, errArmed, errGate, state, reason, failedB
     sd.clearTestErrors()
     provenBefore, failedBefore, _ := sd.getRecoveryCounts()
     sd.setTestLeaveUnconfirmed(sd.CMD_TEST_CMD13)
-    sd.testCMD13()
+    sd.readCardStatusRaw()
     errUnarmed := sd.getTestErrorCount()
     stateUnarmed, _ := sd.cardState()
     provenMid, failedMid, _ := sd.getRecoveryCounts()
     sd.clearTestErrors()
     sd.setTestLeaveUnconfirmed(sd.CMD_TEST_CMD13)
     sd.setTestForceReinitFail(sd.RIF_CMD0)
-    sd.testCMD13()
+    sd.readCardStatusRaw()
     errArmed := sd.getTestErrorCount()
     state, reason := sd.cardState()
     _, failedAfter, _ := sd.getRecoveryCounts()
@@ -3934,17 +3939,17 @@ PRI leaveUnconfirmedHookTest() | err1, err2, err3, prov0, prov1, prov2, retried0
     prov0, _, retried0 := sd.getRecoveryCounts()
     catch0, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     sd.setTestLeaveUnconfirmed(sd.CMD_TEST_CMD13)
-    r2a := sd.testCMD13()
+    r2a := sd.readCardStatusRaw()
     err1 := sd.getTestErrorCount()
     prov1, _, retried1 := sd.getRecoveryCounts()
     catch1, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     lastReason, _, _, _ := sd.getLastRecovery()
-    r2b := sd.testCMD13()
+    r2b := sd.readCardStatusRaw()
     err2 := sd.getTestErrorCount()
     prov2, _, _ := sd.getRecoveryCounts()
     catch2, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     sd.setTestLeaveUnconfirmed(sd.CMD_UNMOUNT)
-    r2c := sd.testCMD13()
+    r2c := sd.readCardStatusRaw()
     err3 := sd.getTestErrorCount()
     catch3, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     sd.clearTestErrors()
@@ -4304,10 +4309,10 @@ PRI cmd13StreamTest() | r2Normal, r2Stream, r2Control, stagedBase, stagedNormal,
 ' residual byte, passed over (setTestForceR1LeadRun() with a count of 1): the reply is the
 ' card's own and the state is not raised. A second one in the R1 window is a stream (a count of
 ' 2): the state is raised to UNCONFIRMED for CSRN_PHASE_UNKNOWN, the card is recovered and the
-' status check run again, so testCMD13() returns the card's own reply. A reply after it is the
+' status check run again, so readCardStatusRaw() returns the card's own reply. A reply after it is the
 ' card's own too.
 '
-' @local r2Normal - testCMD13() behind one lead byte (r2Stream behind two, r2Control with none)
+' @local r2Normal - readCardStatusRaw() behind one lead byte (r2Stream behind two, r2Control with none)
 ' @local stagedBase - getTestPathCount(TPC_CATCH_ALL) before (stagedNormal after the first call, stagedStream after the second)
 ' @local lastR1 - getRecoveryCounts() retried count before the stream call (the count after it in stagedReason)
 ' @local lastReason - getLastRecovery()'s reason after the stream call
@@ -4317,23 +4322,23 @@ PRI cmd13StreamTest() | r2Normal, r2Stream, r2Control, stagedBase, stagedNormal,
     sd.clearTestErrors()
     stagedBase, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     sd.setTestForceR1LeadRun(sd.CMD13, LEAD_FORGED, 1)
-    r2Normal := sd.testCMD13()
+    r2Normal := sd.readCardStatusRaw()
     stagedNormal, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     _, _, lastR1 := sd.getRecoveryCounts()
     sd.setTestForceR1LeadRun(sd.CMD13, LEAD_FORGED, 2)
-    r2Stream := sd.testCMD13()
+    r2Stream := sd.readCardStatusRaw()
     stagedStream, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
     _, _, stagedReason := sd.getRecoveryCounts()
     lastReason, _, _, _ := sd.getLastRecovery()
     sd.clearTestErrors()
-    r2Control := sd.testCMD13()
-    utils.evaluateSubValue(r2Normal, @"testCMD13() behind one lead byte: the card's own reply", R2_CLEAN)
+    r2Control := sd.readCardStatusRaw()
+    utils.evaluateSubValue(r2Normal, @"readCardStatusRaw() behind one lead byte: the card's own reply", R2_CLEAN)
     utils.evaluateSubValue(stagedNormal - stagedBase, @"... and the state was not raised", 0)
-    utils.evaluateSubValue(r2Stream, @"testCMD13() behind two lead bytes: recovered and run again, the card's own reply", R2_CLEAN)
+    utils.evaluateSubValue(r2Stream, @"readCardStatusRaw() behind two lead bytes: recovered and run again, the card's own reply", R2_CLEAN)
     utils.evaluateSubValue(stagedStream - stagedNormal, @"the stream raised the state and the catch-all recovered it once", 1)
     utils.evaluateSubValue(stagedReason - lastR1, @"... and the status check was run again once (getRecoveryCounts() retried)", 1)
     utils.evaluateSubValue(lastReason, @"getLastRecovery()'s reason: CSRN_PHASE_UNKNOWN", sd.CSRN_PHASE_UNKNOWN)
-    utils.evaluateSubValue(r2Control, @"testCMD13() after it: the card's own reply", R2_CLEAN)
+    utils.evaluateSubValue(r2Control, @"readCardStatusRaw() after it: the card's own reply", R2_CLEAN)
     utils.showSubTestResults()
 
 PRI ceilingReachedTest() | status, state, reason, overMark, overCeiling, framesBefore, npcBefore, framesAfter, npcAfter, readStatus, state2, reason2

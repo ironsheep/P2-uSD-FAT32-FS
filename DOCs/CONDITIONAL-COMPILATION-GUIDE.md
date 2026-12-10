@@ -6,7 +6,7 @@
 
 ## Overview
 
-The P2-uSD-FAT32-FS driver uses a conditional compilation system to let you include only the features your application needs. The core driver compiles to ~24 KB with just filesystem operations. Enabling all optional features brings it to ~49 KB. Since the Propeller 2 has 512 KB of hub RAM this isn't usually a constraint, but the mechanism keeps the driver well-organized and gives you control over what ships in your binary.
+The P2-uSD-FAT32-FS driver uses a conditional compilation system to let you include only the features your application needs. The core driver compiles to ~24 KB with just filesystem operations, and each flag adds its own code on top. The Propeller 2 has 512 KB of hub RAM, so size isn't usually a constraint, but the mechanism keeps the driver well-organized and gives us control over what ships in the binary. The flags are plain code gates: the size of any one build is read from the compiler's listing, not from this guide.
 
 Feature flags are declared in your **top-level application file** (the file that contains `_CLKFREQ` and the `OBJ` declaration for the driver). The flags propagate down to the driver at compile time using `#pragma exportdef` directives.
 
@@ -24,32 +24,34 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_SPEED` | High-speed mode switch via CMD6 (up to 50 MHz SPI) | Utility | ~2 KB |
 | `SD_INCLUDE_REGISTERS` | Card register access: CID, CSD, SCR, SD Status | Utility | ~3 KB |
 | `SD_INCLUDE_HEALTH` | Card- and transfer-health readings a SHIPPED program may report: CRC match/mismatch/retry counts, the command-CRC probe verdict, last-command diagnostics, busy timings — **observation only, and shippable** | Utility | ~2 KB |
+| `SD_INCLUDE_ADVANCED` | Bounded controls that make an uncooperative or out-of-spec card cooperate: `setBusyCeiling()` / `getBusyCeiling()`, `setCommandCRCChecking()` / `commandCRCChecking()`, `setCRCValidation()` / `crcValidation()`. **These change what the driver does, every value they accept is bounded and documented, the default is the safe one, and a setting that gives up a safeguard says what it gives up (a CRC check turned off lets a block damaged on the wire through). A product may ship it** | Utility | - |
 | `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only**. Implies `SD_INCLUDE_HEALTH` | Diagnostic | ~8 KB |
-| `SD_INCLUDE_INSTRUMENT` | Characterization knobs: streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
+| `SD_INCLUDE_INSTRUMENT` | Characterization knobs: streamer phase, CMD13 policy, speed ceiling. **These change what the driver does, and a wrong value can corrupt a sector without an error** | Diagnostic | ~0.6 KB |
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()`, `debugFreeLostCluster()` | Test | ~1 KB |
 | `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement: a sentinel fill per `start()` and an end-mark check by the worker before each command. Adds `workerStackState()`, `workerStackEndMark()` and `workerQueue()` (the hub address of the worker's arrival-queue block -- head, tail, serving cog, serving command -- for an outside observer) | Diagnostic | ~1 KB |
 | `SD_INCLUDE_STACK_REPORT` | Measurement-build flag, normally given as a compile-line define (`-D SD_INCLUDE_STACK_REPORT`). Implies `SD_INCLUDE_STACK_CHECK` and enlarges the worker stack | Diagnostic | — |
 | `SD_WRITE_TRACE` | Test-only measurement arm, given as a compile-line define (or exported by a probe) and never on in a shipped build: records, for each CMD24 attempt of the last single-block write, the raw bytes the driver saw — the byte read with CS high and the byte read after CS fell before the frame, the R1, the CRC sent, the data-response wait's count, last byte and first non-`$FF` bytes, and the busy wait's count, last byte and first bytes — and adds `getWriteTrace()`. It adds work inside the write's timed byte sequences: single hub stores of bytes the code already holds, a compare and an increment of a hub-resident local on every poll of the data-response and busy waits (their frames are larger), one store of a pointer at the write-error path and after the last attempt's busy wait, and the CRC store after the CRC bytes (the burst-expiry path included). Outside those sequences it fills its table twice at the top of a write and works the derived fields out after the post-write status check. The cost is unmeasured, and the build shifts the hub layout, so it is a measurement build, not a bystander. The table reads 0s before any write, can be refilled by the worker's own writes (the idle flush), and persists across `stop()`/`start()` until the next write | Test | — |
-| `SD_INCLUDE_ALL` | Convenience: enables exactly eight flags — `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH` and `INSTRUMENT` — and nothing else | All | ~16 KB |
+| `SD_INCLUDE_ALL` | Convenience: enables exactly nine flags (`ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH`, `ADVANCED` and `INSTRUMENT`) and nothing else | All | - |
 
-**Application** flags add user-facing capabilities to your program. **Utility** flags support standalone tools (format, benchmark, card characterization). **Diagnostic** flags are for development and debugging. The **Test** flag is for the regression suites and belongs in no shipped program.
+**Application** flags add user-facing capabilities to your program. **Utility** flags support standalone tools (format, benchmark, card characterization) and the bounded controls and readings a product may ship. **Diagnostic** flags are for development and debugging. The **Test** flag is for the regression suites and belongs in no shipped program.
 
 `SD_INCLUDE_ALL` does **not** enable `SD_INCLUDE_TEST_HOOKS`, `SD_INCLUDE_STACK_CHECK` or `SD_INCLUDE_STACK_REPORT`. A program that wants one of them names it alongside `ALL`. The driver's preprocessor preamble (`micro_sd_fat32_fs.spin2`, the block that begins `#ifdef SD_INCLUDE_ALL`) is the source of truth for the list.
 
 `SD_INCLUDE_TEST_HOOKS` is deliberately **not** enabled by `SD_INCLUDE_DEBUG` or by `SD_INCLUDE_ALL`. A debug build is a legitimate thing to ship -- diagnostic getters are how you get field data back from a card that misbehaves in the wild. The test hooks are not: they include methods whose whole purpose is to corrupt the next write, and a shipped product has no business being able to do that on request. Keeping them on their own flag means turning on field diagnostics never turns on fault injection.
 
-The same flag carries the three **destructive card operations**, `debugZeroRootSector()`, `debugEraseBlock()` and `debugFreeLostCluster()`. They do not make an operation fail -- they *succeed*, and take the card's contents with them. The objection is word-for-word the one above, with a strictly larger blast radius, so they answer to the same flag. The first two were behind `SD_INCLUDE_DEBUG` until v1.8.0; a program that calls any of the three needs `#pragma exportdef SD_INCLUDE_TEST_HOOKS`, even if it also exports `SD_INCLUDE_ALL`. `debugFreeLostCluster()` zeroes one cluster's cell in both FAT copies and counts it free, so a regression suite can return a cluster its own injected failure left lost; it does not check that the cluster is really lost, which is why it is destructive.
+The same flag carries the three **destructive card operations**, `debugZeroRootSector()`, `debugEraseBlock()` and `debugFreeLostCluster()`. They do not make an operation fail -- they *succeed*, and take the card's contents with them. The objection is word-for-word the one above, with a strictly larger blast radius, so they answer to the same flag. The first two were behind `SD_INCLUDE_DEBUG` until v2.0.0; a program that calls any of the three needs `#pragma exportdef SD_INCLUDE_TEST_HOOKS`, even if it also exports `SD_INCLUDE_ALL`. `debugFreeLostCluster()` zeroes one cluster's cell in both FAT copies and counts it free, so a regression suite can return a cluster its own injected failure left lost; it does not check that the cluster is really lost, which is why it is destructive.
 
 ### Which flag does a method go behind? — the observe / alter / break test
 
 **This is the rule to apply to any new method, and it decides placement by what the method
-*does*, never by where it happens to sit in the file.** Three flags sit at three points on one
+*does*, never by where it happens to sit in the file.** Flags sit at points on one
 axis, and the axis is *what a build carrying this flag is safe to do*:
 
 | flag | the method... | is a build carrying it shippable? |
 |---|---|---|
 | `SD_INCLUDE_HEALTH` | **observes, and a product may want it** — the readings a shipped program reports about the card in front of it | **Yes.** This is the tier a product ships |
 | `SD_INCLUDE_DEBUG` | **observes** — reports state the driver already computes, at a detail only we want | **Yes.** This is how field data comes back from a card misbehaving in the wild |
+| `SD_INCLUDE_ADVANCED` | **alters, within bounds**: a control a product may need to make an uncooperative or out-of-spec card cooperate; every value it accepts is bounded and documented, the default is the safe one, and a value that gives up a safeguard (a CRC check off) does so by name and says what it gives up | **Yes.** A product may ship it |
 | `SD_INCLUDE_INSTRUMENT` | **alters** — changes what the driver does, or reconfigures hardware | **No.** Characterization only |
 | `SD_INCLUDE_TEST_HOOKS` | **breaks** — makes a named operation fail on purpose, *or* destroys card contents on request | **Never.** Regression suites and destructive probes only |
 
@@ -59,7 +61,11 @@ axis, and the axis is *what a build carrying this flag is safe to do*:
    region, zeroing a directory sector, arming an injected read or write failure — all belong to
    a build a product must never be. → `SD_INCLUDE_TEST_HOOKS`.
 1. **Does the method change what the driver does?** Setting a knob, reconfiguring a smart pin,
-   disabling a production rule, lifting a ceiling — all *alter*. → `SD_INCLUDE_INSTRUMENT`.
+   disabling a production rule, lifting a ceiling — all *alter*. Then ask one more thing: **is it
+   a bounded control a product may ship for a card that is out of specification, with every
+   value it accepts bounded and documented and none able to corrupt data silently?** The busy
+   ceiling (2000 to 60000 ms), the card's CRC checking and the host's read-data CRC check pass.
+   → `SD_INCLUDE_ADVANCED`. Otherwise → `SD_INCLUDE_INSTRUMENT`.
 2. **If it only observes: does the state it reads exist in a build without the instrument flag?**
    - **Yes** — it reads production state. → `SD_INCLUDE_DEBUG`.
    - **No** — it reads a knob that only exists when the instrument is compiled in, so it
@@ -77,27 +83,31 @@ a product may.
 **The consequence, and it is deliberate: `SD_INCLUDE_INSTRUMENT` is not simply "the rest of the
 debug block."** When the flag was minted, eight read-only getters — `debugGetCurrentHp`,
 `debugGetEffectiveSampleMode`, `debugGetEffectiveAlignDelay`, `debugGetEffectiveTxAlignDelay`,
-`debugGetStatusChecksSkipped`, `debugGetLastBusyMs`, `debugGetLastBusyPolls`,
-`debugGetLastBusyTimedOut` — **stayed on `SD_INCLUDE_DEBUG` even though they sat inside the same
+`getStatusChecksSkipped`, `getLastBusyMs`, `getLastBusyPolls`,
+`getLastBusyTimedOut` — **stayed on the observing flags even though they sat inside the same
 region of the file as the knobs.** Every one reports state a production build genuinely computes,
-so every one passes question 2. `debugGetStatusChecksSkipped` is the clearest case: it counts
+so every one passes question 2. (The last four are `SD_INCLUDE_HEALTH` readings today, and lost the
+`debug` prefix with the move, as did `getWriteRefusedCount()`, `getWriteRefusedSector()`,
+`getLastBusyTicks()` and `getLastBusyTicksMs()`; they run outside the timed windows.)
+`getStatusChecksSkipped` is the clearest case: it counts
 writes that returned SUCCESS *without being verified*, which is a correctness datum a field
 diagnosis needs and a characterization run merely happens to use.
 
 Two `debugGet*` methods went the other way for the same reason applied honestly —
 `debugGetTxAlignDelay` and `debugGetTxWypinEarly` each read a variable
 that only exists in an instrumented build, so question 2 answers *no* and they move.
-(Two more were classified here and then removed outright in v1.8.0, each with its setter.
+(Two more were classified here and then removed outright in v2.0.0, each with its setter.
 `debugGetKeepCsOnBusyTimeout` went with the busy-timeout CS fork it selected: the proposal that
 pair existed to measure was measured and refuted, so the fork had no question left to ask.
 `debugGetBusyPollLimit` went with `debugSetBusyPollLimit()` and the busy-wait poll limit, which
-gave up on a write the card was still programming; `debugSetWriteTimeout()` stays, and can only
-raise the write busy ceiling, never lower it below `WRITE_TIMEOUT_MS`.)
+gave up on a write the card was still programming. `debugSetWriteTimeout()` went later, with no
+caller left: `setBusyCeiling()` covers the write wait up to 60 s, and it is an `SD_INCLUDE_ADVANCED`
+control.)
 
 **Why "destroys" is a second entry on the third row and not a fourth flag.** Fault injection
 *breaks* — it makes a named operation fail. `debugEraseBlock()` and `debugZeroRootSector()` do the
 opposite: they **succeed**, and the card's contents are gone. Read literally, the third row did not
-cover them, which is why they sat on `SD_INCLUDE_DEBUG` until v1.8.0. But the axis is not really
+cover them, which is why they sat on `SD_INCLUDE_DEBUG` until v2.0.0. But the axis is not really
 *how* the method misbehaves; the shippability column is the axis, and it asks **what a build
 carrying this flag is safe to do**. On that question the two are identical: a shipped product has
 no business being able to ask for either, and the destructive operations are the larger blast
@@ -111,13 +121,13 @@ the place the split gets argued.
 records where someone once put it; the test above records what it is. Where the two disagree, the
 test wins and the block boundary moves.
 
-### ⭐ `SD_INCLUDE_TEST_HOOKS` stands alone — and until v1.8.0 it did not
+### ⭐ `SD_INCLUDE_TEST_HOOKS` stands alone — and until v2.0.0 it did not
 
 Every method behind this flag — the twelve fault-injection `setTest*`/`getTest*` methods and the
 three destructive operations — compiles from `SD_INCLUDE_TEST_HOOKS` **by itself**, with no other
 flag set.
 
-**That was not true before v1.8.0, and the failure is worth recording because nothing could see
+**That was not true before v2.0.0, and the failure is worth recording because nothing could see
 it.** The fault-injection block was physically nested inside the `SD_INCLUDE_DEBUG` region while
 its own section marker read `[SD_INCLUDE_TEST_HOOKS]`. A `TEST_HOOKS`-only build therefore compiled
 **none** of it: the marker named one flag and the enclosing `#ifdef` enforced another. No check
@@ -164,6 +174,8 @@ sit inside `writeSector`, an ungated method every build runs, so the carve-out c
 and they are gated at `SD_INCLUDE_HEALTH`, the getter's own tier, which is what the rule
 requires. Gating them at `SD_INCLUDE_DEBUG` would be the inversion this section forbids.
 
+`SD_INCLUDE_ADVANCED` is independent and implies nothing: it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`. A product that needs one of its controls names it, as a program that needs `setBusyCeiling()` for a slow card does; `SD_INCLUDE_INSTRUMENT` does **not** carry it.
+
 `SD_INCLUDE_ASYNC` is independent — it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`.
 
 `SD_INCLUDE_DEFRAG` is independent — it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`.
@@ -177,8 +189,9 @@ requires. Gating them at `SD_INCLUDE_DEBUG` would be the inversion this section 
 | Diagnostic | Present in |
 |------------|-----------|
 | `getLastCMD12PreCapture()`, `getLastCMD13PreCapture()` and the bytes behind them | `SD_INCLUDE_DEBUG` builds only. Other builds send the same bytes and keep nothing |
-| `waitBusyComplete()`'s MISO poll count and `GETCT` bracket, recorded after the busy loop (read back through `debugGetLastBusyPolls()` and `debugGetLastBusyTicks()`, which are `SD_INCLUDE_DEBUG` getters) | Recorded only in `SD_INCLUDE_HEALTH` builds and above |
-| The multi-block read and write failure statuses, and the sector count `readSectors()`/`writeSectors()` report | `SD_INCLUDE_RAW` builds only |
+| `waitBusyComplete()`'s MISO poll count and `GETCT` bracket, recorded after the busy loop (read back through `getLastBusyPolls()` and `getLastBusyTicks()`, which are `SD_INCLUDE_HEALTH` getters) | Recorded only in `SD_INCLUDE_HEALTH` builds and above |
+| The wait records and the recovery counts (`getLongestWaitMs()`, `getLastWaitMs()`, `getOverSpecCount()`, `getRecoveryCounts()`, `getRecoveryDetail()`, `getLastRecovery()`) | Written, and held, only in `SD_INCLUDE_HEALTH` builds and above. `cardState()` is core, and so are the fields the driver's own logic reads (the hand-back status, the busy ceiling and the recovery budget's clock) |
+| The multi-block read and write failure statuses, and the sector count `readSectorsRaw()`/`writeSectorsRaw()` report | `SD_INCLUDE_RAW` builds only |
 
 A multi-block write ends with the `$FD` Stop Tran token on the normal path, and with CMD12 after the card refused a block (`$0B`) or reported a write error (`$0D`); the CMD12 getters (`getLastCMD12R1()`, `getLastCMD12Result()`, `getLastCMD12Capture()`, all `SD_INCLUDE_DEBUG`) report a write's CMD12 stop as they report a read's, and `getTestCmd12StopCount()` (`SD_INCLUDE_TEST_HOOKS`) counts the CMD12 stops sent.
 
@@ -195,7 +208,8 @@ With no feature flags, the driver provides all standard filesystem operations:
 - `fileSize()` / `freeSpace()` / `freeSpaceExact()` / `sectorsPerCluster()` / `error()`
 - `cardWarnings()` / `cardCapabilities()` — what the init-time probes found out about this card
 - `lastStatusUnverified()` — which transfers ended without the card's status being checked (core: the sites that skip the check record it in every build)
-- `setCommandCRCChecking()` / `commandCRCChecking()` — CMD59, the card-side check of the CRC-7 we send with every command **and of the CRC-16 we send with every block of write data**. Core rather than gated because the thing it controls is core: `cmd()` builds every command frame in every build, the capability probe that decides whether the card can be asked runs in every init beside the CMD13 and CMD23 probes, and every build leaves the checking **on** at mount for a card that proves it enforces it. The single-block write retry that a refused block triggers is core for the same reason; only its reading, `getWriteCRCRetryCount()`, is `SD_INCLUDE_HEALTH`
+- `cardState()`: the driver's own record of the card's state (`CST_READY`, `CST_UNCONFIRMED` or `CST_NEEDS_POWER_CYCLE`) and why. Core because every call answers `E_CARD_NEEDS_POWER_CYCLE` from that state, and a program that gets the code needs the state to act on it
+- The card's CRC checking is **on** at mount for a card that proves it enforces it, in every build: the capability probe that decides whether the card can be asked runs in every init beside the CMD13 and CMD23 probes, and `cmd()` builds every command frame in every build. The single-block write retry that a refused block triggers is core for the same reason; only its reading, `getWriteCRCRetryCount()`, is `SD_INCLUDE_HEALTH`. The *controls* over it, `setCommandCRCChecking()` and `commandCRCChecking()` (CMD59, the card-side check of the CRC-7 we send with every command **and of the CRC-16 we send with every block of write data**), are `SD_INCLUDE_ADVANCED`
 - `volumeFlagsAtMount()` — what the mount found about the volume: `VF_NOT_CLEAN` ($01) and `VF_DISK_ERROR` ($02), the volume's own state flags and the answer to "should my application run fsck on this card?", and `VF_LABEL_UNREAD` ($04) and `VF_FSINFO_UNREAD` ($08), which say a read the mount made failed (the root directory's scan for the volume label; the FSInfo sector). Core rather than `SD_INCLUDE_HEALTH` because what a mount found is part of its outcome, not telemetry about the card: a shipped program that checks for a dirty volume needs it in every build. It returns `E_NOT_MOUNTED` when no volume is mounted
 - `reportStackDepth()` — compiled in every build. Without `SD_INCLUDE_STACK_CHECK` it returns `-2` (this build carries no stack instrumentation), where v1.7.0 had it only in a `STACK_CHECK` build; `-1` still means "instrumented, and the worker has not run yet", so the two answers stay different
 - `driverVersion()` / `driverVersionString()` — present in every build, including this one, so a core-only driver can still identify itself
@@ -382,11 +396,11 @@ The project supports three Spin2 compilers. Each handles flag propagation differ
 
 | Compiler | Built-in Define | Flag Propagation |
 |----------|----------------|------------------|
-| **Spin Tools IDE** (not verified for 1.8) | `__SPINTOOLS__` | `#define` is documented to propagate to child objects |
+| **Spin Tools IDE** (not verified for 2.0) | `__SPINTOOLS__` | `#define` is documented to propagate to child objects |
 | **flexspin** | `__FLEXSPIN__` | Requires both `#define` and `#pragma exportdef` |
 | **pnut-ts** | *(neither defined)* | `#pragma exportdef` alone propagates; add `#define` only if the file itself tests the flag (case insensitive) |
 
-**What v1.8.0 verified.** v1.8.0 is certified on hardware with pnut-ts. flexspin 7.6.1 (build `12c2f78`) is compile-checked, not run on hardware, for the programs a user runs and the driver as they configure it: the demo shell, the four examples and the utilities each build with it in its Nu bytecode mode (`flexspin -2nu`) and fit hub RAM. In flexspin's default native mode (`-2`) the demo shell is larger than the P2's 512 KB of hub RAM and does not fit; the examples and utilities build and fit in either mode. A driver feature that none of those programs selects is not compiled by this check. The regression suites and their test framework are built with pnut-ts only. Spin Tools is not verified for 1.8: it is an IDE and does not run as a command-line compiler, so no scripted check covers it. Everything this guide says about Spin Tools is how the IDE is documented to behave, not something this release exercised.
+**What v2.0.0 verified.** v2.0.0 is certified on hardware with pnut-ts. flexspin 7.6.1 (build `12c2f78`) is compile-checked, not run on hardware, for the programs a user runs and the driver as they configure it: the demo shell, the four examples and the utilities each build with it in its Nu bytecode mode (`flexspin -2nu`) and fit hub RAM. In flexspin's default native mode (`-2`) the demo shell is larger than the P2's 512 KB of hub RAM and does not fit; the examples and utilities build and fit in either mode. A driver feature that none of those programs selects is not compiled by this check. The regression suites and their test framework are built with pnut-ts only. Spin Tools is not verified for 2.0: it is an IDE and does not run as a command-line compiler, so no scripted check covers it. Everything this guide says about Spin Tools is how the IDE is documented to behave, not something this release exercised.
 
 All three compilers accept lowercase directives. The project uses lowercase throughout for consistency with standard preprocessor conventions.
 
@@ -394,7 +408,7 @@ All three compilers accept lowercase directives. The project uses lowercase thro
 
 The compilers differ in flag propagation semantics:
 
-- **Spin Tools** `#define` is documented to export to child objects automatically (not verified for 1.8). flexspin and pnut-ts require an explicit `#pragma exportdef` to propagate flags.
+- **Spin Tools** `#define` is documented to export to child objects automatically (not verified for 2.0). flexspin and pnut-ts require an explicit `#pragma exportdef` to propagate flags.
 - **flexspin** requires both `#define` (local) and `#pragma exportdef` (propagation).
 - **pnut-ts** directives are case insensitive. Only `#pragma exportdef` is needed (add `#define` if the flag is used locally).
 
@@ -519,7 +533,7 @@ Inside the driver (`micro_sd_fat32_fs.spin2`), each optional feature is complete
 
 ### SD_INCLUDE_ALL Expansion
 
-The driver expands `SD_INCLUDE_ALL` into exactly eight individual flags. `SD_INCLUDE_INSTRUMENT` implies `DEBUG` and `DEBUG` implies `HEALTH`, in the lines that follow the expansion:
+The driver expands `SD_INCLUDE_ALL` into exactly nine individual flags. `SD_INCLUDE_INSTRUMENT` implies `DEBUG` and `DEBUG` implies `HEALTH`, in the lines that follow the expansion:
 
 ```spin2
 #ifdef SD_INCLUDE_ALL
@@ -544,6 +558,9 @@ The driver expands `SD_INCLUDE_ALL` into exactly eight individual flags. `SD_INC
 #ifndef SD_INCLUDE_HEALTH
 #define SD_INCLUDE_HEALTH
 #endif
+#ifndef SD_INCLUDE_ADVANCED
+#define SD_INCLUDE_ADVANCED
+#endif
 #ifndef SD_INCLUDE_INSTRUMENT
 #define SD_INCLUDE_INSTRUMENT
 #endif
@@ -561,10 +578,11 @@ marker text itself rather than by an invented number:
 
 | CON marker | Flag | Public Methods |
 |---|---|---|
-| `Raw Sector Access [SD_INCLUDE_RAW]` | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectors()`, `writeSectors()`, `cardSizeSectors()` |
-| `Card Registers [SD_INCLUDE_REGISTERS]` | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()` |
-| `Speed Control [SD_INCLUDE_SPEED] + Card Info` | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `readSwitchStatusRaw()`, `readSwitchResultRaw()`, `setSPISpeed()`, `isHighSpeedActive()` |
-| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` for most; **`SD_INCLUDE_HEALTH`** for the field-health getters inside it | `SD_INCLUDE_DEBUG`: `getCmdR1Diag()`, `getCmdPreselectByte()`, `getCmd24PreselectByte()`, `getCmdLastR1()`, `debugReadSectorSlow()` (the last sits after the fault-injection block, under its own `SD_INCLUDE_DEBUG` gate). `SD_INCLUDE_HEALTH`: `getWriteDiag()`, `getWriteRejectCMD13()`, `getLastReplyFault()`, `getCommandCRCProbe()` -- so a HEALTH-only build, the tier a product ships, has both |
+| `Raw Sector Access [SD_INCLUDE_RAW]` | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectorsRaw()`, `writeSectorsRaw()`, `cardSizeSectors()`, `readCardStatusRaw()` |
+| `Card Registers [SD_INCLUDE_REGISTERS]` | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, and the facts read from the CSD and CID: `getReadTimeout()`, `getWriteTimeout()` (the card's own figure, Physical Layer 4.6.2.2), `getCardMaxSpeed()`, `getManufacturerID()`, `eraseBlockSectors()` |
+| `Speed Control [SD_INCLUDE_SPEED] + Card Info` | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `readSwitchStatusRaw()`, `readSwitchResultRaw()`, `setSPISpeed()`, `getSPIFrequency()`, `isHighSpeedActive()` |
+| `Advanced controls [SD_INCLUDE_ADVANCED]` | `SD_INCLUDE_ADVANCED` | `setBusyCeiling()`, `getBusyCeiling()`, `setCommandCRCChecking()`, `commandCRCChecking()`, `setCRCValidation()`, `crcValidation()` |
+| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` for most; **`SD_INCLUDE_HEALTH`** for the field-health getters inside it | `SD_INCLUDE_DEBUG`: `getCmdR1Diag()`, `getCmdPreselectByte()`, `getCmd24PreselectByte()`, `getCmdLastR1()`, `debugReadSectorSlow()` (the last sits after the fault-injection block, under its own `SD_INCLUDE_DEBUG` gate). `SD_INCLUDE_HEALTH`: `getWriteDiag()`, `getWriteRejectCMD13()`, `getLastReplyFault()`, `getCommandCRCProbe()`, the busy readings `getLastBusyMs()`, `getLastBusyPolls()`, `getLastBusyTimedOut()`, `getLastBusyTicks()`, `getLastBusyTicksMs()`, and `getWriteRefusedCount()`, `getWriteRefusedSector()`, `getStatusChecksSkipped()`, `getStopReplyShifts()` -- so a HEALTH-only build, the tier a product ships, has both |
 | `Fault injection [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `setTestForceCmdCrcR1()`, `clearTestErrors()` |
 | `Destructive card operations [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()`, `debugFreeLostCluster()` |
 

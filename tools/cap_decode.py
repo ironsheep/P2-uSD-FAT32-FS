@@ -56,6 +56,7 @@ costs nothing at the card and everything as evidence.
 Run:  python3 tools/cap_decode.py capture.cap
       python3 tools/cap_decode.py capture.cap --json
       python3 tools/cap_decode.py capture.cap --bytes      # every decoded byte
+      python3 tools/cap_decode.py a.cap [b.cap ...] --stop-grid   # each CMD12 stop, bit by bit
 """
 
 import argparse
@@ -1109,6 +1110,383 @@ def decode_file(path):
 
 
 # ---------------------------------------------------------------------------
+# The stop grid -- a CMD12 stop measured bit by bit against the 8-clock grid
+# ---------------------------------------------------------------------------
+# The byte layer above frames every envelope on 8-clock boundaries counted from CS, which is how
+# the host reads. A card that answers a stop a few bits off that grid shows there only as bytes
+# with leading ones ($84 $7F for an R1 of $08 one bit late). This layer keeps the bits: each SCK
+# rise's MOSI and MISO bit, numbered by its clock in the envelope, so a start token, the stop's
+# frame and the reply can each be placed on the grid with their offset into the byte.
+#
+# What it reports for an envelope:
+#   - every data block whose start token (seven 1s then a 0, at any bit) is followed by 4_096
+#     data bits and a CRC-16 that validates: the token's clock and its offset in the byte;
+#   - every CMD12 frame on MOSI, at any bit (start bits %01, index 12, end bit 1, a valid CRC-7,
+#     and a 1 on the clock before it): its first and last clock and its offset;
+#   - for the first such frame: the clocks from the last validated block's last CRC bit to the
+#     frame's first bit; the first start token after that block (or from the envelope's start
+#     when none validated) up to where MISO goes idle; the 7 MISO bytes on the frame's own grid
+#     during the frame and its stuff byte, and the 16 after them (the driver's two captures);
+#     where MISO data stops (the last 0 bit before the first run of 8 ones that begins after the
+#     frame's end bit); and the reply (the first 0 bit from that run on: its clock, its offset in
+#     the byte and the 8 bits from it);
+#   - an open block: the last start token whose 4_096 data bits all lie in the envelope but whose
+#     16 CRC bits do not (a burst stopped at the block's end, as a stalled read is). Its CRC is
+#     worked out from the data and searched for in the clocks that follow, deselected ones first,
+#     then the next envelope's, across the captures given in order (a recorder segment ends at a
+#     long silence, so the envelope after a stall is often in the next .cap). Where the missing
+#     CRC bits turn up says whether the card's bit stream went on where the clocks left it.
+#
+# THE GRID'S ORIGIN. With the envelope's CS fall in the capture, clock 0 is the first rise after
+# it and offsets are counted from there. When the recorder overwrote the front of the envelope the
+# fall is not known; the driver sends whole bytes, so the stop frame's first bit is then taken as
+# a byte boundary and offsets are counted from it ("origin": "stop_frame"). With neither, offsets
+# are not given.
+#
+# A run of 8 ones inside the data of a sector that holds $FF bytes reads as the line going idle:
+# the data-stop and reply readings assume the block's data has no such run in the bits that
+# follow the frame's end bit.
+STOP_COMMAND = 12
+FRAME_BITS = 48
+BLOCK_BITS = SECTOR_SIZE * 8
+CRC16_BITS = 16
+IDLE_RUN_BITS = 8
+STUFF_BITS = 8
+REPLY_BYTES = 16
+CONTINUITY_SEARCH_CLOCKS = 64
+
+
+def envelope_bits(capture, envelope, rises):
+    """(rise samples, MOSI bits, MISO bits) of every SCK rise inside `envelope`, clock 0 first."""
+    samples = capture.samples
+    chan = capture.chan
+    lo = bisect.bisect_left(rises, envelope.cs_fall)
+    hi = len(rises) if envelope.cs_rise is None else bisect.bisect_left(rises, envelope.cs_rise)
+    inside = rises[lo:hi]
+    mosi = [(samples[r] >> chan.mosi) & 1 for r in inside]
+    miso = [(samples[r] >> chan.miso) & 1 for r in inside]
+    return inside, mosi, miso
+
+
+def bits_value(bits, first, count):
+    """The `count` bits from `first`, MSB first, as an integer."""
+    value = 0
+    for bit in bits[first:first + count]:
+        value = (value << 1) | bit
+    return value
+
+
+def bits_bytes(bits, first, count):
+    """`count` whole bytes from bit `first`; a byte the bits run out inside is not returned."""
+    out = []
+    for k in range(count):
+        if first + 8 * (k + 1) > len(bits):
+            break
+        out.append(bits_value(bits, first + 8 * k, 8))
+    return bytes(out)
+
+
+def _token_ends_at(miso, k):
+    """Is clock k the 0 that ends a start token: seven 1s, then this 0?"""
+    return k >= 7 and miso[k] == 0 and all(miso[k - 7:k])
+
+
+def find_stop_frames(mosi):
+    """Every CMD12 frame on MOSI at any bit, as [(first clock, frame bytes)]."""
+    out = []
+    for k in range(0, len(mosi) - FRAME_BITS + 1):
+        if mosi[k] or not mosi[k + 1] or not mosi[k + FRAME_BITS - 1]:
+            continue
+        if k > 0 and not mosi[k - 1]:
+            continue
+        if bits_value(mosi, k + 2, 6) != STOP_COMMAND:
+            continue
+        frame = bits_bytes(mosi, k, 6)
+        if _frame_crc7_valid(frame):
+            out.append((k, frame))
+    return out
+
+
+def find_blocks(miso, start, stop):
+    """Data blocks whose token ends in [start, stop) and whose CRC-16 validates, in order. A
+    candidate whose CRC does not validate is passed over: the 0 that starts an R1 after idle
+    looks like a token's last bit. Each block is {"token_clock", "crc_last_clock", "crc"}."""
+    blocks = []
+    k = max(start, 7)
+    while k < stop:
+        if not _token_ends_at(miso, k):
+            k += 1
+            continue
+        crc_first = k + 1 + BLOCK_BITS
+        crc_end = crc_first + CRC16_BITS
+        if crc_end <= len(miso):
+            data = bits_bytes(miso, k + 1, SECTOR_SIZE)
+            seen = bits_value(miso, crc_first, CRC16_BITS)
+            if seen == crc16_ccitt_zero(data):
+                blocks.append({"token_clock": k - 7, "crc_last_clock": crc_end - 1, "crc": seen})
+                k = crc_end
+                continue
+        k += 1
+    return blocks
+
+
+def find_open_block(miso, stop, after=-1):
+    """The last token whose 4_096 data bits all lie before `stop` and whose CRC bits do not, or
+    None. Only a token that begins after clock `after` (a validated block's last CRC bit) is
+    taken. {"token_clock", "crc_bits_seen", "crc_expected", "crc_seen_agrees",
+    "crc_remaining_bits"}."""
+    best = None
+    first = max(7, stop - BLOCK_BITS - CRC16_BITS, after + 8)
+    for k in range(first, stop - BLOCK_BITS):
+        if _token_ends_at(miso, k) and k + 1 + BLOCK_BITS + CRC16_BITS > stop:
+            best = k
+    if best is None:
+        return None
+    data = bits_bytes(miso, best + 1, SECTOR_SIZE)
+    want = crc16_ccitt_zero(data)
+    seen = stop - (best + 1 + BLOCK_BITS)
+    want_bits = [(want >> (15 - i)) & 1 for i in range(CRC16_BITS)]
+    seen_bits = miso[best + 1 + BLOCK_BITS:stop]
+    return {"token_clock": best - 7, "crc_bits_seen": seen, "crc_expected": want,
+            "crc_seen_agrees": seen_bits == want_bits[:seen],
+            "crc_remaining_bits": want_bits[seen:]}
+
+
+def _grid(clock, origin):
+    return None if origin is None else (clock - origin) % 8
+
+
+def measure_stop(mosi, miso, origin, blocks):
+    """The first CMD12 frame's readings (see the section comment), or None when there is none."""
+    frames = find_stop_frames(mosi)
+    if not frames:
+        return None
+    first, frame = frames[0]
+    end_bit = first + FRAME_BITS - 1
+    n = len(miso)
+    before = [b for b in blocks if b["crc_last_clock"] < first]
+    last_crc = before[-1]["crc_last_clock"] if before else None
+
+    idle_at = None
+    for c in range(end_bit + 1, n - IDLE_RUN_BITS + 1):
+        if all(miso[c:c + IDLE_RUN_BITS]):
+            idle_at = c
+            break
+    search_end = idle_at if idle_at is not None else n
+
+    token = None
+    k = (last_crc + 1 if last_crc is not None else 0) + 7
+    while k < search_end:
+        if _token_ends_at(miso, k):
+            token = k - 7
+            break
+        k += 1
+
+    last_zero = None
+    low = last_crc + 1 if last_crc is not None else 0
+    for c in range(search_end - 1, low - 1, -1):
+        if miso[c] == 0:
+            last_zero = c
+            break
+
+    reply = None
+    if idle_at is not None:
+        for c in range(idle_at, n):
+            if miso[c] == 0:
+                reply = c
+                break
+
+    stuff_end = first + FRAME_BITS + STUFF_BITS
+    out = {
+        "frame_clock": first, "frame_end_clock": end_bit, "frame_grid": _grid(first, origin),
+        "frame": frame.hex(), "arg": int.from_bytes(frame[1:5], "big"),
+        "frames_found": len(frames),
+        "gap_from_last_crc": (first - last_crc) if last_crc is not None else None,
+        "miso_during_frame": bits_bytes(miso, first, 7).hex(),
+        "miso_after_stuff": bits_bytes(miso, stuff_end, REPLY_BYTES).hex(),
+        "token_clock": token, "token_grid": _grid(token, origin) if token is not None else None,
+        "token_from_frame": (token - first) if token is not None else None,
+        "data_last_zero_clock": last_zero,
+        "data_last_zero_from_end_bit": (last_zero - end_bit) if last_zero is not None else None,
+        "idle_from_clock": idle_at,
+        "reply_clock": reply,
+        "reply_grid": _grid(reply, origin) if reply is not None else None,
+        "reply_from_end_bit": (reply - end_bit) if reply is not None else None,
+        "reply_value": (bits_value(miso, reply, 8)
+                        if reply is not None and reply + 8 <= n else None),
+    }
+    return out
+
+
+class StopGridEnvelope(object):
+    def __init__(self, capture_index, envelope, clocks, mosi, miso):
+        self.capture_index = capture_index
+        self.envelope = envelope
+        self.clocks = clocks
+        self.mosi = mosi
+        self.miso = miso
+        self.origin = None
+        self.origin_kind = None
+        self.blocks = []
+        self.stop = None
+        self.open_block = None
+        self.continuity = None
+        self.deselected_before = []      # MISO bits of the deselected clocks just before it
+
+    def as_dict(self):
+        return {"capture": self.capture_index, "cs_fall": self.envelope.cs_fall,
+                "cs_rise": self.envelope.cs_rise, "start_cut": self.envelope.start_cut,
+                "clocks": len(self.clocks), "origin": self.origin_kind,
+                "blocks": [dict(b, token_grid=_grid(b["token_clock"], self.origin))
+                           for b in self.blocks],
+                "stop": self.stop,
+                "open_block": (dict(self.open_block,
+                                    token_grid=_grid(self.open_block["token_clock"], self.origin))
+                               if self.open_block else None),
+                "continuity": self.continuity,
+                "deselected_before": len(self.deselected_before)}
+
+
+def stop_grid(captures):
+    """Measure every envelope of the captures, which are taken as one stream in the order given.
+    Returns [StopGridEnvelope]. Each capture's channel map is checked as decode() checks it."""
+    out = []
+    pending_desel = []
+    for index, capture in enumerate(captures):
+        envelopes = cs_envelopes(capture)
+        rises, _ = signal_edges(capture.samples, capture.chan.sck)
+        if rises:
+            framed = [(e,) + clocked_bytes(capture, e, rises) for e in envelopes]
+            verify_lane_evidence(capture, envelopes, rises, framed)
+        ordered = sorted(envelopes, key=lambda e: e.cs_fall)
+        falls = [e.cs_fall for e in ordered]
+        desel_by_env = {}
+        for rise in rises:
+            pos = bisect.bisect_right(falls, rise) - 1
+            if pos >= 0 and ordered[pos].contains(rise):
+                continue
+            nxt = bisect.bisect_right(falls, rise)
+            bit = (capture.samples[rise] >> capture.chan.miso) & 1
+            desel_by_env.setdefault(nxt if nxt < len(ordered) else None, []).append(bit)
+        for pos, envelope in enumerate(ordered):
+            clocks, mosi, miso = envelope_bits(capture, envelope, rises)
+            pending_desel = pending_desel + desel_by_env.get(pos, [])
+            if not clocks:
+                # A CS rise with no clock under it (a segment that opens on the rise closing an
+                # envelope the one before it left open): nothing to measure, and the deselected
+                # clocks around it belong to the envelope that follows.
+                continue
+            item = StopGridEnvelope(index, envelope, clocks, mosi, miso)
+            item.deselected_before = pending_desel
+            pending_desel = []
+            frames = find_stop_frames(mosi)
+            if not envelope.start_cut:
+                item.origin, item.origin_kind = 0, "cs_fall"
+            elif frames:
+                item.origin, item.origin_kind = frames[0][0], "stop_frame"
+            item.blocks = find_blocks(miso, 0, len(miso))
+            item.stop = measure_stop(mosi, miso, item.origin, item.blocks)
+            if item.stop is not None and not envelope.start_cut:
+                item.stop["frame_on_cs_grid"] = item.stop["frame_grid"] == 0
+            item.open_block = find_open_block(
+                miso, len(miso), item.blocks[-1]["crc_last_clock"] if item.blocks else -1)
+            out.append(item)
+        pending_desel = pending_desel + desel_by_env.get(None, [])
+    for pos, item in enumerate(out):
+        if item.open_block is None or not item.open_block["crc_remaining_bits"]:
+            continue
+        nxt = out[pos + 1] if pos + 1 < len(out) else None
+        stream = list(nxt.deselected_before) if nxt else []
+        desel = len(stream)
+        if nxt:
+            stream += nxt.miso[:CONTINUITY_SEARCH_CLOCKS]
+        want = item.open_block["crc_remaining_bits"]
+        found = None
+        for k in range(0, len(stream) - len(want) + 1):
+            if stream[k:k + len(want)] == want:
+                found = k
+                break
+        item.continuity = {
+            "bits_sought": len(want), "deselected_clocks": desel,
+            "searched_clocks": len(stream),
+            "found_at": found,
+            "found_in_next_envelope_at": (found - desel) if found is not None else None}
+    return out
+
+
+def report_stop_grid(items, paths, stream=sys.stdout):
+    def grid(value):
+        return "?" if value is None else "+%d" % value
+
+    for index, path in enumerate(paths):
+        print("stop grid  capture %d  %s" % (index, path), file=stream)
+    for item in items:
+        env = item.envelope
+        print("", file=stream)
+        print("  capture %d envelope CS %s..%s  %d clocks  grid from %s"
+              % (item.capture_index, env.cs_fall,
+                 env.cs_rise if env.cs_rise is not None else "(open)", len(item.clocks),
+                 item.origin_kind or "nothing known (CS fall cut and no stop frame)"),
+              file=stream)
+        if item.deselected_before:
+            print("    deselected clocks before it: %d, MISO %s"
+                  % (len(item.deselected_before),
+                     "".join(str(b) for b in item.deselected_before[:64])), file=stream)
+        for block in item.blocks:
+            print("    block      token at clock %d (grid %s), CRC $%04X ends at clock %d"
+                  % (block["token_clock"], grid(_grid(block["token_clock"], item.origin)),
+                     block["crc"], block["crc_last_clock"]), file=stream)
+        stop = item.stop
+        if stop is not None:
+            print("    stop frame %s (CMD12 arg $%08X) at clocks %d..%d (grid %s)%s"
+                  % (stop["frame"], stop["arg"], stop["frame_clock"], stop["frame_end_clock"],
+                     grid(stop["frame_grid"]),
+                     "" if stop["frames_found"] == 1
+                     else "; %d CMD12 frames in the envelope, the first measured"
+                     % stop["frames_found"]), file=stream)
+            if stop["gap_from_last_crc"] is not None:
+                print("      %d clocks from the last block's last CRC bit to the frame's first bit"
+                      % stop["gap_from_last_crc"], file=stream)
+            print("      MISO during frame and stuff byte: %s; the 16 bytes after: %s"
+                  % (stop["miso_during_frame"], stop["miso_after_stuff"]), file=stream)
+            if stop["token_clock"] is not None:
+                print("      next start token at clock %d (grid %s), %+d clocks from the frame's "
+                      "first bit" % (stop["token_clock"], grid(stop["token_grid"]),
+                                     stop["token_from_frame"]), file=stream)
+            if stop["data_last_zero_clock"] is not None:
+                print("      MISO data stops: last 0 bit at clock %d, %+d from the frame's end "
+                      "bit" % (stop["data_last_zero_clock"],
+                               stop["data_last_zero_from_end_bit"]), file=stream)
+            if stop["reply_clock"] is not None:
+                print("      reply: first 0 at clock %d (grid %s), %d clocks after the end bit, "
+                      "8 bits $%s" % (stop["reply_clock"], grid(stop["reply_grid"]),
+                                      stop["reply_from_end_bit"],
+                                      "??" if stop["reply_value"] is None
+                                      else "%02X" % stop["reply_value"]), file=stream)
+            else:
+                print("      reply: none (MISO never went idle for 8 clocks after the end bit, "
+                      "or no 0 followed)", file=stream)
+        ob = item.open_block
+        if ob is not None:
+            print("    open block token at clock %d (grid %s): %d of 16 CRC bits clocked%s, "
+                  "expected CRC $%04X"
+                  % (ob["token_clock"], grid(_grid(ob["token_clock"], item.origin)),
+                     ob["crc_bits_seen"],
+                     "" if ob["crc_seen_agrees"] else " (they disagree with the data)",
+                     ob["crc_expected"]), file=stream)
+            cont = item.continuity
+            if cont is not None:
+                if cont["found_at"] is None:
+                    print("      the %d CRC bits still owed are not in the next %d clocks"
+                          % (cont["bits_sought"], cont["searched_clocks"]), file=stream)
+                else:
+                    print("      the %d CRC bits still owed begin %d clocks on: %d deselected "
+                          "clocks, then clock %d of the next envelope"
+                          % (cont["bits_sought"], cont["found_at"], cont["deselected_clocks"],
+                             cont["found_in_next_envelope_at"]), file=stream)
+
+
+# ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
 def report(result, show_bytes=False, stream=sys.stdout):
@@ -1166,9 +1544,15 @@ def main(argv=None):
         description="Decode a .cap four-wire bus capture into SPI bytes and SD "
                     "protocol frames.")
     parser.add_argument("capture", nargs="?", help="a verified .cap file")
+    parser.add_argument("more", nargs="*",
+                        help="with --stop-grid: further .cap files, measured as one stream "
+                             "after the first, in the order given")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--bytes", action="store_true", dest="show_bytes",
                         help="list every decoded byte")
+    parser.add_argument("--stop-grid", action="store_true", dest="stop_grid",
+                        help="measure each CMD12 stop bit by bit against the 8-clock grid "
+                             "counted from CS (see the stop grid section of this file)")
     parser.add_argument("--rule", action="store_true",
                         help="print the decoder-vs-driver discrimination rule and exit")
     args = parser.parse_args(argv)
@@ -1178,6 +1562,22 @@ def main(argv=None):
         return 0
     if not args.capture:
         parser.error("a capture is required unless --rule is given")
+    if args.more and not args.stop_grid:
+        parser.error("more than one capture is taken only with --stop-grid")
+
+    if args.stop_grid:
+        paths = [args.capture] + list(args.more)
+        try:
+            items = stop_grid([Capture.load(path) for path in paths])
+        except DecodeError as exc:
+            print("  REFUSED: %s" % exc, file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({"captures": paths, "envelopes": [i.as_dict() for i in items]},
+                             indent=2))
+        else:
+            report_stop_grid(items, paths)
+        return 0
 
     try:
         result = decode_file(args.capture)

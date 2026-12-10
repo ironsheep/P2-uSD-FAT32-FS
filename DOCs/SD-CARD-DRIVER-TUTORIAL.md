@@ -1562,19 +1562,13 @@ These methods are always available in the core driver (no feature flags required
 | `sectorsPerCluster()` | Sectors per cluster (power of 2: 1..128) |
 | `setDate(y,m,d,h,mi,s)` | Set the clock for this driver session (a queued command; `E_NOT_MOUNTED` before `start()`); `stop()` ends it |
 | `getDate()` | Get current clock (returns year, month, day, hour, minute, second); the mount default 2009-01-27 07:00:00 outside a session |
-| `getSPIFrequency()` | Current SPI clock in Hz |
-| `getCardMaxSpeed()` | Card's reported max speed in Hz |
-| `getManufacturerID()` | Card manufacturer ID byte |
-| `getReadTimeout()` | Read timeout in ms |
-| `getWriteTimeout()` | Write timeout in ms |
-| `isHighSpeedActive()` | True while the card is in CMD6 high-speed mode (a mode, not a clock threshold) |
+| `cardState()` | The driver's record of the card's state (`CST_*`) and why (`CSRN_*`) |
 | `driverVersion()` | Driver version as three numbers (major, minor, patch) |
-| `driverVersionString()` | Driver version as printable text, e.g. `"1.8.0"` |
+| `driverVersionString()` | Driver version as printable text, e.g. `"2.0.0"` |
 
 ### Utilities
 | Method | Description |
 |--------|-------------|
-| `setSPISpeed(freq)` | Set SPI clock frequency in Hz |
 | `syncDirCache()` | Force directory cache re-read |
 | `sync()` | Flush all pending writes |
 
@@ -1594,8 +1588,8 @@ OBJ
   sd : "micro_sd_fat32_fs"
 ```
 
-To enable the eight feature modules at once — `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`,
-`SPEED`, `DEBUG`, `HEALTH` and `INSTRUMENT`. It does **not** enable `SD_INCLUDE_TEST_HOOKS`,
+To enable the nine feature modules at once: `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`,
+`SPEED`, `DEBUG`, `HEALTH`, `ADVANCED` and `INSTRUMENT`. It does **not** enable `SD_INCLUDE_TEST_HOOKS`,
 `SD_INCLUDE_STACK_CHECK` or `SD_INCLUDE_STACK_REPORT`; export
 those by name if you want them:
 
@@ -1642,7 +1636,7 @@ For low-level operations like formatting, partitioning, or direct sector manipul
 | `readSectorsRaw(start, count, buffer)` | Multi-block read (CMD18); returns SUCCESS (0) or negative error, not a count -- see `lastRawSectorCount()` |
 | `writeSectorsRaw(start, count, buffer)` | Multi-block write (CMD25); returns SUCCESS (0) or negative error, not a count -- see `lastRawSectorCount()` |
 | `lastRawSectorCount()` | Sectors validated/written by the last raw multi-sector call |
-| `testCMD13()` | Send CMD13, return raw R2 response |
+| `readCardStatusRaw()` | Send CMD13, return raw R2 response |
 
 ### SD_INCLUDE_REGISTERS - Card Register Access
 
@@ -1655,7 +1649,13 @@ For card characterization and identification. Provides raw access to CID, CSD, S
 | `readSCRRaw(buffer)` | Read 8-byte SCR register (SD spec version, bus widths) |
 | `getOCR()` | Get cached OCR value (voltage range, capacity status) |
 | `readSDStatusRaw(buffer)` | Read 64-byte SD Status register (ACMD13) |
-| `readVBRRaw(buffer)` | Read 512-byte Volume Boot Record |
+| `getCardMaxSpeed()` | Card's reported max speed in Hz |
+| `getManufacturerID()` | Card manufacturer ID byte |
+| `getReadTimeout()` | Read timeout in ms |
+| `getWriteTimeout()` | The card's write timeout in ms, from its CSD (the driver's own write wait is `getBusyCeiling()`) |
+| `eraseBlockSectors()` | Erase block size from the CSD, in sectors |
+
+`readVBRRaw(buffer)`, which reads the 512-byte Volume Boot Record, belongs to `SD_INCLUDE_RAW`.
 
 ### SD_INCLUDE_SPEED - High-Speed Mode Control
 
@@ -1663,6 +1663,9 @@ For testing and enabling high-speed mode via CMD6. The driver requests a 50 MHz 
 
 | Method | Description |
 |--------|-------------|
+| `setSPISpeed(freq)` | Set SPI clock frequency in Hz |
+| `getSPIFrequency()` | Current SPI clock in Hz |
+| `isHighSpeedActive()` | True while the card is in CMD6 high-speed mode (a mode, not a clock threshold) |
 | `attemptHighSpeed()` | Switch the card to high speed and request a 50 MHz bus clock (the highest rate at or under it that the system clock gives), with verification; falls back on failure |
 | `setHighSpeedNegotiation(mode)` | Choose `HS_AUTO`, `HS_ALWAYS` or `HS_NEVER` for the next mount (see below) |
 | `highSpeedNegotiation()` | Read the current setting |
@@ -1687,7 +1690,7 @@ status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 Heat and card wear at the high-speed clock were not evaluated; if they matter to your product, check them with
 your own cards and workload.
 
-**The high-speed envelope in 1.8**
+**The high-speed envelope in 2.0**
 - **Opt-in.** The driver never chooses high speed. Call `attemptHighSpeed()`, or `setHighSpeedNegotiation(HS_ALWAYS)`
   before `mount()`.
 - **How the switch is checked.** The driver reads a baseline of the volume's boot sector at the current speed, switches
@@ -1713,9 +1716,22 @@ your own cards and workload.
 - **Clocks.** Formal support is any system clock that supports the 25 MHz SPI rate, up to 320 MHz; internal testing
   went to 340 MHz.
 
+### SD_INCLUDE_ADVANCED - Controls for an Out-of-Spec Card
+
+Bounded controls a product may ship to make an uncooperative card cooperate. Every value they accept is bounded and documented, the default is the safe one, and a setting that gives up a safeguard says what it gives up: turning a CRC check off lets a block damaged on the wire through.
+
+| Method | Description |
+|--------|-------------|
+| `setBusyCeiling(ms)` | Set the ceiling of the write, stop, preselect and hand-back busy waits, 2000 to 60000 ms; `start()` restores the default |
+| `getBusyCeiling()` | The ceiling in force |
+| `setCommandCRCChecking(enabled)` | Turn the card's own CRC checking (of our commands and of our write data) on or off |
+| `commandCRCChecking()` | Whether the card's CRC checking is on |
+| `setCRCValidation(enabled)` | Enable/disable the host's check of the CRC-16 the card sends with each block it reads |
+| `crcValidation()` | Whether that check is on |
+
 ### SD_INCLUDE_DEBUG - Diagnostic Methods
 
-For driver development, debugging, and regression testing. Includes CRC diagnostic getters, internal state inspection, and display utilities.
+For driver development, debugging, and regression testing. Includes CRC diagnostic getters, internal state inspection, and display utilities. The CRC counters, `getWriteDiag()` and the other readings tagged `SD_INCLUDE_HEALTH` are available in a HEALTH build too, which a product may ship; `SD_INCLUDE_DEBUG` implies it.
 
 | Method | Description |
 |--------|-------------|
@@ -1729,7 +1745,6 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 | `getCRCRetryCount()` | Count of CRC retries on reads |
 | `getWriteCRCRetryCount()` | Count of single-block write re-sends after the card refused a block's CRC or the write command's own CRC (`SD_INCLUDE_HEALTH`) |
 | `getLastReplyFault()` | The last unusual reply from the card the driver noted -- a byte with bit 7 set passed over before an R1, a read's CMD12 stop that was garbled while every sector arrived, a byte after a CMD23-counted read -- with the command, the byte, how many since the last init, and how many commands waited for a busy line first. A note by itself does not change a call's result (`SD_INCLUDE_HEALTH`) |
-| `setCRCValidation(enabled)` | Enable/disable CRC checking |
 | `debugGetRootSec()` | Root directory sector number |
 | `debugGetDataSec()` | First sector of the data region (cluster 2) |
 | `debugGetDirSec()` | Current directory sector for calling cog |
@@ -1777,7 +1792,7 @@ injected; raw multi-block transfers (CMD18/CMD25) are not.
 The same flag carries the two **destructive card operations**. These do not make an
 operation fail -- they succeed, and the card's contents go with them, which is the same
 reason they have no place in a shipped build. They were reachable from
-`SD_INCLUDE_DEBUG` until v1.8.0.
+`SD_INCLUDE_DEBUG` until v2.0.0.
 
 | Method | Description |
 |--------|-------------|

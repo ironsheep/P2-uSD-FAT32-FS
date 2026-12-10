@@ -58,7 +58,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Defrag Tests** | The defrag group's silo, judged raw: fileFragments and isFileContiguous (empty, damaged, directory and three-fragment entries), createFileContiguous (sizes, rounding, the over-maximum refusal, first-fit placement), compactFile (a mid-cluster tail, a bystander chain, a fragmented open file, the read-only refusal, and five injected failures), next-fit allocation past a hole | 14 |
 | **FAT Chain Tests** | Cross-boundary overwrite follows the FAT chain; mid-sector append preserves leading bytes | 2 |
 | **Write Integrity Tests** | Content written is content stored: byte-level verification against an independently generated pattern across sector boundaries (511/512/513, 1023/1024/1025), cluster boundaries derived from `clusterBytes()` at run time, three files written interleaved, and a raw multi-block round-trip that bypasses the file layer. Classifies a mismatch as SHIFTED-LATE / SHIFTED-EARLY / OTHER so a write-phase fault is named on sight | 13 |
-| **v1.8.0 Contract Tests** | API contract surface introduced in v1.8.0 | 17 |
+| **v2.0.0 Contract Tests** | API contract surface introduced in v2.0.0 | 17 |
 | **Guard Limb Tests** | The FAILING limb of three safety guards added in 410e20e, each provoked through its real path with a paired disarmed control: storeSector()'s metadata-region floor (raw tier and filesystem tier), do_write_h()'s ROOT_CLUSTER floor, freeClusterChain()'s below-ROOT_CLUSTER link and its loop cap | 31 |
 | | **Additional Total** | **301** |
 | | **Grand Total (30 suites)** | **635** |
@@ -411,9 +411,9 @@ names nothing, so it is for a suite that declares nothing.
 others are facts of the build or the run, so the NOT RUN says first, in the same test, what decided it:
 
 ```
-* Test #19: debugGetWriteRefusedCount() counts a refused write
-* PREMISE: test #19 build=SD_INCLUDE_DEBUG
-   -> NOT RUN: the build has no SD_INCLUDE_DEBUG, the tier of debugGetWriteRefusedCount()
+* Test #19: getWriteRefusedCount() counts a refused write
+* PREMISE: test #19 build=SD_INCLUDE_HEALTH
+   -> NOT RUN: the build has no SD_INCLUDE_HEALTH, the tier of getWriteRefusedCount()
    NOT RUN NEEDS: test #19 build
 * Test #28: the sectors past the cluster belong to the next cluster
 * PREMISE: test #28 volume:sectors_per_cluster=1
@@ -914,7 +914,7 @@ the never-format ones. The zero value of every other column is the safe one.
 
 These helpers record the card's profile so a transcript can be reproduced. A region a raw test may overwrite comes from the scratch region above, never from a fixed sector.
 
-**Worker Stack Guard Helpers (v1.8.0+):**
+**Worker Stack Guard Helpers (v2.0.0+):**
 | Function | Purpose |
 |----------|---------|
 | `prepWorkerStacks(pStacks, nWorkers, nLongs)` | Fill each launched-worker stack with the measurement sentinel and write the guard long that follows it; call once, before the first launch |
@@ -926,7 +926,7 @@ The three worker-launching suites (`SD_RT_multicog_tests`, `SD_RT_stress_tests`,
 `SD_RT_cogcwd_tests`) lay their worker stacks back to back in one DAT array using this
 framework's stride so a worker that overruns hits its own guard before it reaches the next
 stack, the buffers, or the launched-cog table (`SD_RT_async_tests` guards its helper stack
-the same way). **Reap semantics changed in v1.8.0:** a worker that has timed out while
+the same way). **Reap semantics changed in v2.0.0:** a worker that has timed out while
 still inside a driver call (waiting for its answer) is no longer `cogstop`'d -- its request
 may still be queued or running on the driver's worker, with that cog's buffer pointers, and a
 later launch on the same cog id would inherit the outstanding request (`E_ASYNC_BUSY`) until
@@ -1461,7 +1461,7 @@ The CHANGED list says `complete` only when `overflow` and `losts` are both 0, ev
 
 ### 12. Triggers and extensions: what exists and what does not
 
-Each item is marked **AVAILABLE** (the code has it today), **PLANNED** (for 1.8) or **POSSIBLE WITH WORK** (not planned; a sentence on what it would take). A trigger will be described as one record: kind, parameters, count, holdoff, position.
+Each item is marked **AVAILABLE** (the code has it today), **PLANNED** (for 2.0) or **POSSIBLE WITH WORK** (not planned; a sentence on what it would take). A trigger will be described as one record: kind, parameters, count, holdoff, position.
 
 **AVAILABLE**
 
@@ -1478,7 +1478,7 @@ Each item is marked **AVAILABLE** (the code has it today), **PLANNED** (for 1.8)
 | Write logger | logger | Chapter 11. |
 | Structural freeze by your own watcher | ring | You freeze on the bus's shape (flush, Nth segment, long segment) using `segments()`, `stage()` and `freeze()` from another cog. |
 
-**PLANNED for 1.8**
+**PLANNED for 2.0**
 
 | Item | What it takes |
 |---|---|

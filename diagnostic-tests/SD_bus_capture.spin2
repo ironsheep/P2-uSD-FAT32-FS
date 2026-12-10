@@ -284,8 +284,8 @@
 ''                      (debugGetEffectiveTxAlignDelay()); resend is
 ''                      the getWriteCRCRetryCount() delta over that one call, so it counts RE-SENDS
 ''                      (a block rejected on all 3 attempts prints resend=2); busy_us is
-''                      debugGetLastBusyTicks() in microseconds (-1 when the driver declined to
-''                      measure) and to is debugGetLastBusyTimedOut(): WHEN to=1 busy_us IS THE
+''                      getLastBusyTicks() in microseconds (-1 when the driver declined to
+''                      measure) and to is getLastBusyTimedOut(): WHEN to=1 busy_us IS THE
 ''                      CEILING THE WAIT ENDED AT, not the card's busy time. hs is 1 when
 ''                      High-Speed was active as the line was made. The masking is the shmoo's
 ''                      renderWriteFields(): tok, busy_us and to print only for result codes 3 to
@@ -311,7 +311,7 @@
 ''                      On either build, AFTER the guard check and the study read-back (so the CMD13
 ''                      can disturb neither; a guard failure ends the run before it), one more line:
 ''                        "  [study] AFTER_REJECT after: cmd13=$hhhh"
-''                      is sd.testCMD13()'s R2 word (R1 << 8 | status); cmd13=$FFFF means no answer
+''                      is sd.readCardStatusRaw()'s R2 word (R1 << 8 | status); cmd13=$FFFF means no answer
 ''                      (or no worker). finish() puts the shipped pad and the rule back.
 ''   -D CAP_AFTER_SWITCHBACK
 ''                      A READ-ONLY, DEFAULT-SPEED capture of a read made after the card was
@@ -460,7 +460,7 @@
 ''                      Each capture fills its buffers, then sd.stop() and a fresh initCardOnly(), and then
 ''                      opens as the audit's read-order pass A2 opens: the capture is ARMED at once (the
 ''                      monitor waits a fixed 2 ms in arming), nothing is on the bus for 1 ms more (twice
-''                      the audit recorder's quiet period, at this clock), one throwaway sd.testCMD13() is
+''                      the audit recorder's quiet period, at this clock), one throwaway sd.readCardStatusRaw() is
 ''                      sent, and the reads follow in this order: sector 0, P, 0, P, P+res, P, P+res, D,
 ''                      then P+res+1, P+res+2 and on, to read 48. P is partition 1's start sector from
 ''                      sector 0's partition entry, res the boot sector's reserved-sector count, D the first
@@ -1653,7 +1653,8 @@
 ' capture would then measure a driver no user ships, and could not tell you: every reading of
 ' the gap would be the instrumented driver's, not the shipped driver's.
 '
-' hp is derived instead, from getSPIFrequency(), which is UNGATED. The driver sets
+' hp is derived instead, from getSPIFrequency(), which the SPEED tier carries and which sits in no
+' DEBUG window. The driver sets
 ' `spi_freq := clkfreq / (half_period * 2)`, so hp = clkfreq / (2 * f_spi) recovers it exactly
 ' -- exactly for every clock frequency and hp this file builds. See go().
 '
@@ -1663,6 +1664,9 @@
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
+' ADVANCED carries setCRCValidation(), which the read-failure capture uses to take a block whose
+' CRC-16 the card got wrong; it adds no statement to any timed window.
+#pragma exportdef SD_INCLUDE_ADVANCED
 ' *** THE HIGH-SPEED CELL ARM IS THE FIRST EXCEPTION TO THE NO-DEBUG-GATE RULE ABOVE. ***
 ' The align-delay and floor-rule setters, and the hp and delay getters, exist only in the
 ' INSTRUMENT tier (which implies DEBUG), so this arm cannot be built without it; HEALTH adds the
@@ -4929,8 +4933,8 @@ PRI studyAfterReject() | status, code, r1, tok, sector, resend0, resends, busyTi
     resend0 := sd.getWriteCRCRetryCount()
     status := sd.writeSectorRaw(study.SECTOR_A, @secBuf)
     code, r1, tok, sector := sd.getWriteDiag()
-    busyTicks := sd.debugGetLastBusyTicks()
-    timedOut := sd.debugGetLastBusyTimedOut()
+    busyTicks := sd.getLastBusyTicks()
+    timedOut := sd.getLastBusyTimedOut()
     rejectFields(code, r1, tok, sector, study.SECTOR_A, busyTicks, timedOut)
     resends := sd.getWriteCRCRetryCount() - resend0
     rejectWriteLine(@pzRjSecond, status, resends)
@@ -5177,8 +5181,8 @@ PRI studyCapturedWriteLine(status) | code, r1, tok, sector, busyTicks, timedOut,
 ' @local resends - Block re-sends the write took
 
     code, r1, tok, sector := sd.getWriteDiag()
-    busyTicks := sd.debugGetLastBusyTicks()
-    timedOut := sd.debugGetLastBusyTimedOut()
+    busyTicks := sd.getLastBusyTicks()
+    timedOut := sd.getLastBusyTimedOut()
     resends := sd.getWriteCRCRetryCount() - hcRetry0
     rejectFields(code, r1, tok, sector, study.SECTOR_A, busyTicks, timedOut)
     rejectWriteLine(@pzRjCaptured, status, resends)
@@ -5186,13 +5190,13 @@ PRI studyCapturedWriteLine(status) | code, r1, tok, sector, busyTicks, timedOut,
 
 
 PRI studyAfterCmd13() | r2
-' The card's status after the captured transaction, as sd.testCMD13() answers it: R1 << 8 | status.
+' The card's status after the captured transaction, as sd.readCardStatusRaw() answers it: R1 << 8 | status.
 ' It is made after the guard check and the read-back, so a guard failure ends the run before it and
 ' it can disturb neither.
 '
 ' @local r2 - The R2 word
 
-    r2 := sd.testCMD13()
+    r2 := sd.readCardStatusRaw()
     debug("  [study] AFTER_REJECT after: cmd13=", uhex_word_(r2))
 #endif
 
@@ -7147,7 +7151,7 @@ PRI osCapture(readK) : ok | idx, sec, status, capOk, spiHz, hp, clkUs
 '' Both buffers are filled first. The driver is then stopped and started again, so the
 '' card is freshly initialised, and the capture is armed (the monitor waits a fixed 2 ms after
 '' starting its cog, inside armCapture()). Nothing is on the bus for OS_QUIET_CLKS after that, as in
-'' the audit's pass, and the same throwaway sd.testCMD13() is sent. Reads 1 to readK follow in the
+'' the audit's pass, and the same throwaway sd.readCardStatusRaw() is sent. Reads 1 to readK follow in the
 '' order sector 0, P, 0, P, P+res, P, P+res, D, P+res+1 onward. Between init and read 1 there is
 '' the arm, the quiet wait and that CMD13 and nothing else; between two reads there is only the
 '' store of the finished read's sector, status and call time and, for a read before readK that
@@ -7206,7 +7210,7 @@ PRI osCapture(readK) : ok | idx, sec, status, capOk, spiHz, hp, clkUs
     ' vehicles' reads do. This is that sequence reproduced so the reads that follow meet the card
     ' in the same state; it is not a delay added to cure a timing fault.
     waitct(getct() + OS_QUIET_CLKS)
-    sd.testCMD13()
+    sd.readCardStatusRaw()
 
     repeat idx from 1 to readK
         sec := osSectorOf(idx)

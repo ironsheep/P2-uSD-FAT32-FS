@@ -205,9 +205,13 @@ CON
      READ_TIMEOUT_SDSC_MIN_MS = 100
      READ_TIMEOUT_SDSC_MAX_MS = 5_000
 
-     ' Write timeout the driver applies to every card class (getWriteTimeout() PUB doc: the busy
-     ' ceiling, 2000 ms by default)
-     WRITE_TIMEOUT_DOC_MS    = 2_000
+     ' Write timeout of the card's own class (Physical Layer 4.6.2.2): SDHC 250 ms, SDXC 500 ms (the
+     ' longest busy that section allows it), SDSC 100 times the typical program time or 250 ms, the
+     ' lower of the two. An SDXC card is one whose capacity is above 32 GB, a CSD version 2.0 C_SIZE
+     ' of $01_0000 or more (Physical Layer 5.3.3).
+     WRITE_TIMEOUT_SDHC_MS   = 250
+     WRITE_TIMEOUT_SDXC_MS   = 500
+     WRITE_TIMEOUT_SDSC_MAX_MS = 250
 
      ' CSD fixed SECTOR_SIZE field of an SDHC/SDXC card ($7F, Physical Layer 5.3.3), which
      ' eraseBlockSectors() reads as 128 sectors (64 KB)
@@ -599,7 +603,7 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' is 2.0 x 1 ms, and 100 times it is 200 ms. The CRC-16 of the nine ASCII bytes "123456789" is
     ' $31C3, the published check value of the CRC-16 with polynomial $1021 and initial value 0.
     utils.startTest(@"The suite's CRC-7, CRC-16, TRAN_SPEED, capacity and timeout oracles give the published and worked answers")
-    utils.setCheckCountPerTest(15)
+    utils.setCheckCountPerTest(19)
     utils.evaluateSubValueHex(frameCrc7(0, 0), @"CRC-7 of CMD0 arg 0 (frame byte $95)", $4A)
     utils.evaluateSubValueHex(frameCrc7(8, $1AA), @"CRC-7 of CMD8 arg $1AA (frame byte $87)", $43)
     utils.evaluateSubValueHex(frameCrc7(9, 0), @"CRC-7 of CMD9 arg 0 (frame byte $AF)", $57)
@@ -634,6 +638,15 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     bytefill(@synthBuf, 0, 16)
     synthBuf[1] := $2E                                                          ' TAAC: time value 2.0, unit 1 ms
     utils.evaluateSubValue(sdscReadTimeoutMs(@synthBuf), @"SDSC read timeout of TAAC $2E", 200)
+    utils.evaluateSubValue(csdWriteTimeoutMs(@synthBuf), @"SDSC write timeout of TAAC $2E, R2W_FACTOR 0 (200 ms x 1)", 200)
+    synthBuf[12] := $08                                                         ' R2W_FACTOR 2: the program time is four times the read access time
+    utils.evaluateSubValue(csdWriteTimeoutMs(@synthBuf), @"SDSC write timeout of TAAC $2E, R2W_FACTOR 2 (800 ms, capped at 250)", 250)
+    bytefill(@synthBuf, 0, 16)
+    synthBuf[0] := $40                                                          ' CSD_STRUCTURE 1
+    synthBuf[9] := $DF                                                          ' C_SIZE = 223, 112 MiB
+    utils.evaluateSubValue(csdWriteTimeoutMs(@synthBuf), @"SDHC write timeout of a version 2.0 CSD with C_SIZE 223", 250)
+    synthBuf[7] := $01                                                          ' C_SIZE = $01_00DF: above 32 GB
+    utils.evaluateSubValue(csdWriteTimeoutMs(@synthBuf), @"SDXC write timeout of a version 2.0 CSD with C_SIZE $0100DF", 500)
     utils.showSubTestResults()
 
     ' The register commands sit outside the worker's filesystem-mode gate, so the card is
@@ -785,14 +798,19 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     else
         utils.evaluateSingleValue(readTimeout, @"SDSC read timeout ms (100 x TAAC, clamped)", sdscReadTimeoutMs(@csdBuf))
 
-    ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
-    ' EVERY CARD CLASS: 2000 ms, one number rather than two, as getWriteTimeout() documents.
-    ' The spec fixes 250 for SDHC; the driver does not use it -- it uses 2000 -- and it does
-    ' not derive an SDSC ceiling from R2W_FACTOR. The expectation is the documented literal, not
-    ' the driver's own constant.
-    utils.startTest(@"getWriteTimeout() is the one fixed ceiling")
+    ' Test: getWriteTimeout() reports the card's write timeout, the figure of its class from
+    ' Physical Layer 4.6.2.2, computed here from the raw CSD bytes read above: SDHC 250 ms, SDXC
+    ' 500 ms, SDSC 100 times the typical program time (TAAC times 2 to the power R2W_FACTOR) or 250
+    ' ms, whichever is lower. It is not the driver's busy ceiling (getBusyCeiling()), which is the
+    ' same for every class. 250 is also the value the driver holds before any CSD is parsed, so on
+    ' an SDHC card this pins the value but cannot tell a parse from the default; the oracle test
+    ' pins the SDXC and SDSC arms on CSDs that are not the default.
+    utils.startTest(@"getWriteTimeout() is the card's own figure for its class")
     writeTimeout := sd.getWriteTimeout()
-    utils.evaluateSingleValue(writeTimeout, @"write timeout ms", WRITE_TIMEOUT_DOC_MS)
+    ifnot bCsdOk
+        utils.evaluateBool(false, @"write timeout (CSD was never read)", true)
+    else
+        utils.evaluateSingleValue(writeTimeout, @"write timeout ms (SDHC 250, SDXC 500, SDSC 100 x TAAC x 2^R2W_FACTOR, at most 250)", csdWriteTimeoutMs(@csdBuf))
 
     ' ======================================================================
     ' TEST GROUP: CID / SCR / SD Status / OCR
@@ -1406,7 +1424,56 @@ PRI noteLastUnconfirmedStop(pTag) | count, r1, outcome, stops, cap[4], pre[2]
     utils.noteValues8(@"  [%s]   during the frame and stuff byte %b %b %b %b %b %b %b", pTag, pre.BYTE[0], pre.BYTE[1], pre.BYTE[2], pre.BYTE[3], pre.BYTE[4], pre.BYTE[5], pre.BYTE[6])
 #endif
 
-PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refStatus, stopsBefore, stops, provenBefore, failedBefore, retriedBefore
+#ifdef SD_INCLUDE_HEALTH
+PRI noteForcedReadView(which, r1Value, status, errCode, counted, stops, endBefore, recoverBefore, catchBefore) | endNow, recoverNow, catchNow, catchReason, cause, op, value, faults, waits, state, stateReason, shiftCount
+' Print what the driver saw and did on a register read whose forced R1 did not give the status it
+' implies, in three note lines, so that a hook that did not take effect on this card reads apart
+' from a driver that took the forced byte and then recovered the card and ran the read again.
+' Line one: the byte forced, the status returned, ERROR(), the substitutions the hook counted (one
+' means the forced byte was reached on the first attempt; none means the hook was never reached)
+' and the CMD12 stops sent. Line two: the path counts since before the read, the end steps run, the
+' recoveries run and the catch-all recoveries (a catch-all that ran after a status of E_TIMEOUT or
+' E_BAD_RESPONSE says the read was ended as unconfirmed, the card recovered and the command sent
+' again, which a clean second attempt then returns as SUCCESS), and the reason the last catch-all
+' carried. Line three: the last reply the driver noted as unusual (cause, command, byte, count,
+' busy waits), the card state and its reason, and the stops whose reply began off the byte grid. A
+' register read makes one attempt unless its CRC fails, so the substitution count is also the
+' number of attempts the hook saw. Notes only: nothing is scored.
+'
+' @param which - REG_CSD, REG_CID, REG_SCR or REG_SDS
+' @param r1Value - The R1 the read was made to see
+' @param status - The forced read's return code
+' @param errCode - ERROR() straight after it
+' @param counted - The test errors counted by the call
+' @param stops - CMD12 stops the forced read sent
+' @param endBefore - getTestPathCount(TPC_END_CARD) before the forced read
+' @param recoverBefore - getTestPathCount(TPC_RECOVER_CARD) before it
+' @param catchBefore - getTestPathCount(TPC_CATCH_ALL) before it
+' @local endNow - getTestPathCount(TPC_END_CARD) now
+' @local recoverNow - getTestPathCount(TPC_RECOVER_CARD) now
+' @local catchNow - getTestPathCount(TPC_CATCH_ALL) now
+' @local catchReason - the reason in force the last time the catch-all ran
+' @local cause - getLastReplyFault() cause
+' @local op - its command
+' @local value - its byte
+' @local faults - its count
+' @local waits - its preselect waits
+' @local state - cardState() state
+' @local stateReason - its reason
+' @local shiftCount - getStopReplyShifts() count
+
+    endNow, _ := sd.getTestPathCount(sd.TPC_END_CARD)
+    recoverNow, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
+    catchNow, catchReason := sd.getTestPathCount(sd.TPC_CATCH_ALL)
+    cause, op, value, faults, waits := sd.getLastReplyFault()
+    state, stateReason := sd.cardState()
+    shiftCount, _ := sd.getStopReplyShifts()
+    utils.noteValues6(@"  [%s forced read view] R1 forced to %b, status %d, ERROR() %d, substitutions counted %d, CMD12 stops %d", registerName(which), r1Value, status, errCode, counted, stops)
+    utils.noteValues4(@"  [%s forced read view] path counts since before the read: end steps +%d, recoveries +%d, catch-all +%d", registerName(which), endNow - endBefore, recoverNow - recoverBefore, catchNow - catchBefore)
+    utils.noteValues10(@"  [%s forced read view] last catch-all reason %d; last reply fault cause %d op %d byte %b, %d noted, %d busy waits; card state %d reason %d; off-grid stop replies %d", registerName(which), catchReason, cause, op, value, faults, waits, state, stateReason, shiftCount)
+#endif
+
+PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refStatus, stopsBefore, stops, provenBefore, failedBefore, retriedBefore, endBefore, recoverBefore, catchBefore
 ' FORCED_R1_CHECKS checks: one register read with its R1 forced for one attempt, then a clean read.
 ' The read must report the status the R1 implies, leave it in ERROR(), count the one substitution
 ' and nothing else, and end with a CMD12 stop: a register read that ends without its block
@@ -1434,6 +1501,9 @@ PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refSta
     stopsBefore := sd.getTestCmd12StopCount()                                   ' never reset: the forced read's own stops are the difference
 #ifdef SD_INCLUDE_HEALTH
     provenBefore, failedBefore, retriedBefore := sd.getRecoveryCounts()
+    endBefore, _ := sd.getTestPathCount(sd.TPC_END_CARD)
+    recoverBefore, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
+    catchBefore, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
 #endif
     sd.setTestForceRegisterR1(r1Value, 1)
     status := readFilled(which, @regGot, FILL_B)
@@ -1442,6 +1512,10 @@ PRI forcedR1One(which, r1Value, expectStatus) | status, errCode, counted, refSta
     stops := sd.getTestCmd12StopCount() - stopsBefore
     sd.clearTestErrors()                                                        ' disarm, should the substitution not have been used
     noteRecovery(which, provenBefore, failedBefore, retriedBefore)
+#ifdef SD_INCLUDE_HEALTH
+    if status <> expectStatus OR errCode <> expectStatus
+        noteForcedReadView(which, r1Value, status, errCode, counted, stops, endBefore, recoverBefore, catchBefore)
+#endif
     utils.evaluateSubValue(status, @"the read with the R1 forced reports the status that R1 implies", expectStatus)
     utils.evaluateSubValue(errCode, @"ERROR() after the forced read carries it", expectStatus)
     utils.evaluateSubValue(counted, @"test errors counted by the forced read (the one substituted R1, no retry)", 1)
@@ -1954,6 +2028,27 @@ PRI sdscReadTimeoutMs(pCsd) : ms | tenths, unitNs
     unitNs := lookupz(BYTE[pCsd + 1] & $07 : 1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000)
     ' 100 * TAAC in ms = 100 * (tenths / 10) * unitNs / 1_000_000 = tenths * unitNs / 100_000
     ms := (tenths * unitNs) / 100_000 #> READ_TIMEOUT_SDSC_MIN_MS <# READ_TIMEOUT_SDSC_MAX_MS
+
+PRI csdWriteTimeoutMs(pCsd) : ms | tenths, unitNs, r2wShift
+' The write timeout a CSD gives (Physical Layer 4.6.2.2): 250 ms for SDHC, 500 ms for SDXC (a
+' version 2.0 CSD whose C_SIZE bits 21:16, the low six bits of byte 7, are not all zero), and for
+' SDSC (version 1.0) 100 times the typical program time, which is TAAC times 2 to the power
+' R2W_FACTOR (CSD bits 28:26, Table 5-13; 6 and 7 are reserved and read as 5), or 250 ms. NSAC is
+' not part of it, as for sdscReadTimeoutMs(), and the access time is taken as at least 1 ms.
+'
+' @param pCsd - Pointer to the 16 CSD bytes, byte 1 holding TAAC and byte 12 R2W_FACTOR
+' @returns ms - The timeout in milliseconds
+' @local tenths - TAAC's time value times ten (bits 6:3; 0 is reserved)
+' @local unitNs - TAAC's time unit in nanoseconds (bits 2:0)
+' @local r2wShift - R2W_FACTOR, the power of two that multiplies the read access time
+
+    if (BYTE[pCsd] >> 6) == CSD_STRUCTURE_SDHC_SDXC
+        ms := ((BYTE[pCsd + 7] & $3F) <> 0) ? WRITE_TIMEOUT_SDXC_MS : WRITE_TIMEOUT_SDHC_MS
+    else
+        tenths := lookupz((BYTE[pCsd + 1] >> 3) & $0F : 0, 10, 12, 13, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 70, 80)
+        unitNs := lookupz(BYTE[pCsd + 1] & $07 : 1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000)
+        r2wShift := ((BYTE[pCsd + 12] >> 2) & $07) <# 5
+        ms := ((((tenths * unitNs) / 100_000) #> 1) << r2wShift) <# WRITE_TIMEOUT_SDSC_MAX_MS
 
 PRI decodeTranSpeed(tranSpeedByte) : hz | timeTenths, unitHz
 ' Decode a CSD TRAN_SPEED byte (Physical Layer 5.3.2, Table 5-6) to a rate in Hz.

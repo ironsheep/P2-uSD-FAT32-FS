@@ -15,6 +15,9 @@ Run:  python3 tools/test_cap_decode.py
 """
 
 import binascii
+import contextlib
+import io
+import json
 import struct
 import os
 import shutil
@@ -499,6 +502,7 @@ def _run():
           refused, "expansion accepted a payload with no initial state")
 
     _run_base56(read_cap, write_cap)
+    _run_stop_grid()
 
     # --- the digest check is the standard, not something of ours -----------
     check("the loader's digest is CRC-32/ISO-HDLC",
@@ -665,6 +669,234 @@ def _run_base56(landed_read, landed_write):
     quiet_map = decode.decode_file(write("q56.cap", read56))
     check("a correctly mapped base-56 capture is not refused by any lane rule",
           quiet_map.ok)
+
+
+def _bits(data):
+    """MSB-first bits of some bytes."""
+    return [(byte >> shift) & 1 for byte in data for shift in range(7, -1, -1)]
+
+
+def _stop_frame():
+    """The CMD12 frame the driver sends: $4C, a zero argument, its CRC-7 and end bit."""
+    head = bytes([0x40 | 12, 0, 0, 0, 0])
+    return head + bytes([(synth.crc7_command(head) << 1) | 1])
+
+
+def _bit_capture(name, pieces, hp=4, start_selected=False, leave_selected=False):
+    """A base-56 capture built one clock at a time, every edge placed here.
+
+    `pieces` is a list of (kind, mosi_bits, miso_bits): "sel" pieces are clocked with CS low,
+    each its own envelope (CS falls before it unless the capture opens selected, and rises after
+    it, unless it is the last and `leave_selected` is set); "desel" pieces are clocked with CS
+    high. Each clock sets MOSI and MISO with SCK low, then raises SCK hp samples later, where the
+    decoder samples, and lowers it hp after that.
+    """
+    wave = synth.Waveform({"CS": 0 if start_selected else 1, "SCK": 0, "MOSI": 1, "MISO": 1},
+                          synth.LAYOUT_BASE56)
+    t = 10
+    selected = start_selected
+    for number, (kind, mosi, miso) in enumerate(pieces):
+        last = number == len(pieces) - 1
+        if kind == "sel" and not selected:
+            wave.set(t, "CS", 0)
+            selected = True
+            t += 2 * hp
+        for out_bit, in_bit in zip(mosi, miso):
+            wave.set(t, "MOSI", out_bit)
+            wave.set(t, "MISO", in_bit)
+            wave.set(t + hp, "SCK", 1)
+            wave.set(t + 2 * hp, "SCK", 0)
+            t += 2 * hp
+        wave.set(t, "MOSI", 1)
+        wave.set(t, "MISO", 1)
+        if kind == "sel" and not (last and leave_selected):
+            t += hp
+            wave.set(t, "CS", 1)
+            selected = False
+        t += 2 * hp
+    length = t + 20
+    header = {"chanmap": synth.LAYOUT_BASE56.chanmap_text(), "hp": str(hp),
+              "sysclk": "320000000", "samples": str(length)}
+    return decode.Capture(name, header, wave.render(length))
+
+
+def _stop_piece(miso_after_stuff, miso_during=b"\xFF" * 7, lead=b"\xFF"):
+    """One envelope: a lead byte, the CMD12 frame and its stuff byte on MOSI, then $FF on MOSI for
+    as many bytes as `miso_after_stuff` holds. MISO carries `lead`, `miso_during` (the 7 bytes the
+    driver's pre-capture keeps) and `miso_after_stuff`."""
+    mosi = _bits(b"\xFF" * len(lead) + _stop_frame() + b"\xFF" + b"\xFF" * len(miso_after_stuff))
+    miso = _bits(lead + miso_during + miso_after_stuff)
+    return ("sel", mosi, miso)
+
+
+def _run_stop_grid():
+    """The stop grid's known answers, each worked by hand from the bytes the driver recorded.
+
+    Byte k of an envelope is clocks 8k..8k+7 from the CS fall, MSB first. The frame below follows
+    one lead byte, so it is clocks 8..55 and its end bit is clock 55; the stuff byte is clocks
+    56..63 and the bytes after it begin at clock 64.
+    """
+    # --- $FF $84 $7F: an R1 of $08 one bit late ----------------------------------------------
+    # $84 is byte 9 (clock 72): 1000_0100, so its first 0 is clock 73. Clocks 73..80 are
+    # 0000100 and the first bit of $7F (0): 0000_1000 = $08, one bit past the grid, 18 clocks
+    # after the end bit at 55. MISO is idle from the stuff byte (clock 56) on.
+    cap = _bit_capture("late1", [_stop_piece(b"\xFF\x84\x7F\xFF\xFF")])
+    items = decode.stop_grid([cap])
+    stop = items[0].stop if items else None
+    check("stop grid: $FF $84 $7F is an R1 of $08 one bit past the grid, 18 clocks after the end bit",
+          stop is not None and stop["reply_value"] == 0x08 and stop["reply_grid"] == 1
+          and stop["reply_clock"] == 73 and stop["reply_from_end_bit"] == 18,
+          str(stop))
+    check("stop grid: the frame is found at clock 8, on the grid from the CS fall, as CMD12 arg 0",
+          stop is not None and stop["frame_clock"] == 8 and stop["frame_end_clock"] == 55
+          and stop["frame_grid"] == 0 and stop["frame_on_cs_grid"] and stop["arg"] == 0
+          and items[0].origin_kind == "cs_fall", str(stop))
+    check("stop grid: the 16 bytes after the stuff byte read as the driver's byte grid reads them",
+          stop is not None and stop["miso_after_stuff"].startswith("ff847fffff"),
+          str(stop and stop["miso_after_stuff"]))
+
+    # --- $E1 $1F: an R1 of $08 three bits late ------------------------------------------------
+    # $E1 is byte 9: 1110_0001, so its first 0 is clock 75. Clocks 75..82 are 00001 and the
+    # first three bits of $1F (000): 0000_1000 = $08, three bits past the grid.
+    cap = _bit_capture("late3", [_stop_piece(b"\xFF\xE1\x1F\xFF\xFF")])
+    stop = decode.stop_grid([cap])[0].stop
+    check("stop grid: $E1 $1F is an R1 of $08 three bits past the grid",
+          stop["reply_value"] == 0x08 and stop["reply_grid"] == 3 and stop["reply_clock"] == 75,
+          str(stop))
+
+    # --- a block, then the stop with a start token one bit early during the frame -------------
+    # The envelope: a lead byte, a token on byte 1, 512 data bytes and the CRC (bytes 1..515,
+    # clocks 8..4127), two idle bytes (clocks 4128..4143), then the frame on byte 518 (clock
+    # 4144). During the frame MISO is $FF $FF $FF $FC $23 $FF $FF. $FC is frame byte 3 (clocks
+    # 4168..4175: 1111_1100), so seven 1s run from clock 4167 (the last bit of the $FF before
+    # it) to 4173 and the 0 is clock 4174: a token whose first bit is clock 4167, grid +7, one
+    # bit ahead of the byte boundary at 4168, 23 clocks from the frame's first bit. $23 (clocks
+    # 4176..4183: 0010_0011) has its last 0 at clock 4181; the end bit is clock 4191, so MISO
+    # data stops 10 clocks before it. After the stuff byte MISO is $FF then $08 on the grid:
+    # the reply's first 0 is clock 4208 (byte 526), grid +0, 17 clocks after the end bit.
+    data = bytes((i * 7 + 3) & 0xFF for i in range(512))
+    crc = synth.crc16_ccitt_zero(data)
+    block = bytes([0xFE]) + data + bytes([crc >> 8, crc & 0xFF])
+    head_miso = b"\xFF" + block + b"\xFF\xFF"
+    tail_miso = b"\xFF\x08\xFF\xFF"
+    mosi = _bits(b"\xFF" * len(head_miso) + _stop_frame() + b"\xFF" + b"\xFF" * len(tail_miso))
+    miso = _bits(head_miso + b"\xFF\xFF\xFF\xFC\x23\xFF\xFF" + tail_miso)
+    items = decode.stop_grid([_bit_capture("early", [("sel", mosi, miso)])])
+    item = items[0]
+    stop = item.stop
+    check("stop grid: the block before the stop validates, its token on the grid at clock 8",
+          len(item.blocks) == 1 and item.blocks[0]["token_clock"] == 8
+          and item.blocks[0]["crc_last_clock"] == 4127 and item.blocks[0]["crc"] == crc,
+          str(item.blocks))
+    check("stop grid: 17 clocks from the last CRC bit (4127) to the frame's first bit (4144)",
+          stop["frame_clock"] == 4144 and stop["gap_from_last_crc"] == 17, str(stop))
+    check("stop grid: $FC $23 during the frame is a start token one bit early (grid +7), 23 "
+          "clocks into the frame",
+          stop["token_clock"] == 4167 and stop["token_grid"] == 7
+          and stop["token_from_frame"] == 23, str(stop))
+    check("stop grid: MISO data stops at clock 4181, 10 clocks before the frame's end bit",
+          stop["data_last_zero_clock"] == 4181 and stop["data_last_zero_from_end_bit"] == -10,
+          str(stop))
+    check("stop grid: the reply is $08 on the grid, 17 clocks after the end bit",
+          stop["reply_value"] == 0x08 and stop["reply_grid"] == 0
+          and stop["reply_from_end_bit"] == 17, str(stop))
+    check("stop grid: the 7 MISO bytes on the frame's grid are the driver's pre-capture",
+          stop["miso_during_frame"] == "fffffffc23ffff", stop["miso_during_frame"])
+
+    # --- a frame off the grid is still found, and its offset said ------------------------------
+    # Two extra 1s ahead of the lead byte put the frame's first bit on clock 10: grid +2.
+    piece = _stop_piece(b"\xFF\x84\x7F\xFF\xFF")
+    shifted = ("sel", [1, 1] + piece[1], [1, 1] + piece[2])
+    stop = decode.stop_grid([_bit_capture("offgrid", [shifted])])[0].stop
+    check("stop grid: a frame two clocks off the grid is found at clock 10, grid +2",
+          stop["frame_clock"] == 10 and stop["frame_grid"] == 2
+          and not stop["frame_on_cs_grid"], str(stop))
+
+    # --- the CS fall cut off: the frame is the grid's origin ----------------------------------
+    cut = _bit_capture("cut", [_stop_piece(b"\xFF\x84\x7F\xFF\xFF")], start_selected=True)
+    item = decode.stop_grid([cut])[0]
+    check("stop grid: with the CS fall cut off, offsets count from the stop frame",
+          item.origin_kind == "stop_frame" and item.stop["reply_grid"] == 1
+          and "frame_on_cs_grid" not in item.stop, str(item.as_dict()))
+
+    # --- a burst stopped at the block's end: where do the CRC bits turn up? -------------------
+    # Envelope A: a lead byte, the token, 512 data bytes, and CS rises with no CRC clocked.
+    # Eight deselected clocks with MISO idle, then envelope B: the card's 16 CRC bits first,
+    # then the stop. The CRC is found 8 clocks into the stream after A: clock 0 of B.
+    a_miso = _bits(b"\xFF" + bytes([0xFE]) + data)
+    a_piece = ("sel", [1] * len(a_miso), a_miso)
+    desel = ("desel", [1] * 8, [1] * 8)
+    b_piece = _stop_piece(b"\xFF\x08\xFF\xFF", miso_during=b"\xFF" * 7,
+                          lead=bytes([crc >> 8, crc & 0xFF]))
+    b_piece = ("sel", [1] * 8 + b_piece[1], b_piece[2][:16] + [1] * 8 + b_piece[2][16:])
+    items = decode.stop_grid([_bit_capture("open", [a_piece, desel, b_piece])])
+    first = items[0]
+    check("stop grid: a block the clocks stopped at its end is an open block owing 16 CRC bits",
+          first.open_block is not None and first.open_block["crc_bits_seen"] == 0
+          and first.open_block["crc_expected"] == crc and first.open_block["token_clock"] == 8,
+          str(first.open_block))
+    check("stop grid: its CRC is found after the 8 deselected clocks, at clock 0 of the next "
+          "envelope",
+          first.continuity is not None and first.continuity["deselected_clocks"] == 8
+          and first.continuity["found_at"] == 8
+          and first.continuity["found_in_next_envelope_at"] == 0, str(first.continuity))
+
+    # The same open block over two captures, as the recorder splits it at a stall's silence: the
+    # first ends with CS still low after A's last clock; the second opens selected, CS rises with
+    # no clock under it, then the deselected clocks and B. The stream crosses the files, and the
+    # rise with no clock is not taken for the next envelope.
+    two = decode.stop_grid([_bit_capture("open-a", [a_piece], leave_selected=True),
+                            _bit_capture("open-b", [("sel", [], []), desel, b_piece],
+                                         start_selected=True)])
+    check("stop grid: the CRC search crosses from one capture into the next",
+          len(two) == 2 and two[0].continuity is not None
+          and two[0].continuity["found_at"] == 8
+          and two[0].continuity["deselected_clocks"] == 8, str(two[0].continuity))
+
+    # And the negative limb: B carries no CRC, so the search says not found.
+    b_none = _stop_piece(b"\xFF\x08\xFF\xFF")
+    items = decode.stop_grid([_bit_capture("open-none", [a_piece, desel, b_none])])
+    check("stop grid: CRC bits that never come are reported not found, never placed",
+          items[0].continuity is not None and items[0].continuity["found_at"] is None,
+          str(items[0].continuity))
+
+    # The text report says the same: the reply, the open block and where its CRC turned up.
+    text = io.StringIO()
+    decode.report_stop_grid(decode.stop_grid([_bit_capture("open", [a_piece, desel, b_piece])]),
+                            ["open"], stream=text)
+    printed = text.getvalue()
+    check("stop grid: the text report names the reply, the open block and where its CRC came",
+          "8 bits $08" in printed and "0 of 16 CRC bits clocked" in printed
+          and "begin 8 clocks on: 8 deselected clocks, then clock 0 of the next envelope"
+          in printed, printed)
+
+    # --- the command line ---------------------------------------------------------------------
+    path = write("stopgrid.cap", _CapShim(_bit_capture("cli", [_stop_piece(b"\xFF\xE1\x1F\xFF")])))
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        code = decode.main([path, "--stop-grid", "--json"])
+    try:
+        envelopes = json.loads(printed.getvalue())["envelopes"]
+    except ValueError:
+        envelopes = []
+    check("cap_decode --stop-grid reads a file and reports its stop: $08 three bits past the grid",
+          code == 0 and len(envelopes) == 1 and envelopes[0]["stop"]["reply_value"] == 0x08
+          and envelopes[0]["stop"]["reply_grid"] == 3, printed.getvalue()[:400])
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            decode.main([path, path])
+            refused_more = False
+        except SystemExit:
+            refused_more = True
+    check("cap_decode takes a second capture only with --stop-grid", refused_more)
+
+
+class _CapShim(object):
+    """A decode.Capture in the shape write() takes (samples and header)."""
+
+    def __init__(self, capture):
+        self.samples = capture.samples
+        self.header = dict(capture.header)
 
 
 if __name__ == "__main__":

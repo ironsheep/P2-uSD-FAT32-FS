@@ -153,9 +153,9 @@ the caller loses track of how much of the file is valid, and `handleError()` car
 reason. When *nothing* was transferred there is no count worth returning, so both return
 the error code.
 
-### `readSectorsRaw()` / `writeSectorsRaw()` return a STATUS, not a count (v1.8.0 breaking change)
+### `readSectorsRaw()` / `writeSectorsRaw()` return a STATUS, not a count (v2.0.0 breaking change)
 
-Before v1.8.0 these two returned a sector count, and a caller comparing that count to the
+Before v2.0.0 these two returned a sector count, and a caller comparing that count to the
 number requested could not tell a genuine full transfer from a full-looking count sitting
 beside a broken worker — `SD_RT_write_integrity_tests #13` passed that way with
 the worker guard broken. They no longer return a count at all:
@@ -534,7 +534,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -1 | `E_TIMEOUT` | Card didn't respond in time |
 | -2 | `E_NO_RESPONSE` | **Reserved** — never produced; a card that does not answer reports `E_TIMEOUT` (-1) or `E_BAD_RESPONSE` (-3) |
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
-| -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 (`setCommandCRCChecking()` returns it then, with the checking state unchanged). A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC and the block could not be written again (see *A multi-block write that meets a refused block stops with CMD12, and a CRC refusal is written again*, below), and `lastRawSectorCount()` says how many landed |
+| -4 | `E_CRC_ERROR` | A CRC check failed: a data block's CRC-16, or a command the card refused on its CRC-7 (`setCommandCRCChecking()`, an `SD_INCLUDE_ADVANCED` method, returns it then, with the checking state unchanged). A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC and the block could not be written again (see *A multi-block write that meets a refused block stops with CMD12, and a CRC refusal is written again*, below), and `lastRawSectorCount()` says how many landed |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation. A single-block write the card refused for a bad CRC -- on the data block or on the write command itself -- has already been sent again (up to 3 attempts) before you see it |
 | -6 | `E_CARD_BUSY` | **Reserved** — never returned. A busy that outlasts its ceiling is `E_CARD_NEEDS_POWER_CYCLE`; the code and its value stand, and nothing produces it, so testing for it will never match |
 | -7 | `E_IO_ERROR` | General I/O error during read or write |
@@ -623,6 +623,22 @@ frame.
 `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) reports the last thing noted: which, the command, the
 byte, how many since the last init, and how many commands found the line busy and waited.
 
+**A stop reply that begins off the byte grid is read from its first 0 bit.** Some cards send the
+R1 of a read's CMD12 stop one to three bits after a byte boundary, so the reply spans two bytes
+(`$84 $7F` is the R1 `$08` one bit late, `$E1 $1F` the same three bits late). The driver reads the
+stop's reply, and no other reply, from its first 0 bit when a shift of one to four bits is
+followed by a byte, not `$FF`, that ends in ones where the line went idle again, and keeps the raw bytes in the capture
+(`getLastCMD12Capture()`). `getStopReplyShifts()` (`SD_INCLUDE_HEALTH`) counts the stops read this
+way and gives the last offset. The stop is judged as before: only an R1 of exactly `$00` or `$04`
+with a status check after it confirms it, so a realigned `$08` still leaves the end unconfirmed and
+the read is recovered and made again.
+
+**A single-sector read sends no status check.** A block whose start token arrived and whose CRC-16
+passed is a complete read: a read that fails sends a data error token instead of the block, and its
+low bits are the same error bits as the status (Physical Layer 7.3.3.3). A write is checked with
+CMD13 once its programming ends (7.2.4), and a multi-sector read keeps its CMD13 as half of its
+stop's confirmation.
+
 **A multi-block write that meets a refused block stops with CMD12, and a CRC refusal is written
 again.** After a block the card answered `$0B` (CRC error) or `$0D` (write error), the driver waits
 for the card to let go of the line, sends CMD12, takes the first byte with bit 7 clear in the 16
@@ -643,7 +659,7 @@ token, and so does one that ends on a block the card answered with anything but 
 
 **The card state and the busy ceiling.** A card that goes busy in the middle of a write and
 never releases is met first by the write's own busy wait. The wait gives up at the busy ceiling
-(2000 ms by default; `getBusyCeiling()` reads it, `setBusyCeiling()` sets it between 2000 and
+(2000 ms by default; with `SD_INCLUDE_ADVANCED`, `getBusyCeiling()` reads it, `setBusyCeiling()` sets it between 2000 and
 60000 ms, and `start()` returns it to the default), the card state goes to
 `CST_NEEDS_POWER_CYCLE`, and the call returns `E_CARD_NEEDS_POWER_CYCLE`. A busy that runs past
 the specification's figure (250 ms, 500 ms on SDXC) but ends before the ceiling is a slow
@@ -693,7 +709,9 @@ card, not a failed one; the driver counts it and goes on.
   reset under the driver: that raises `CST_UNCONFIRMED`, and the call's recovery follows.
 
 **Reading the driver's record of the card.** These are pure accessors: they issue no command,
-leave `ERROR()` as it was, and answer with the worker stopped.
+leave `ERROR()` as it was, and answer with the worker stopped. `cardState()` is in every build,
+`getBusyCeiling()` and `setBusyCeiling()` need `SD_INCLUDE_ADVANCED`, and the rest of the table
+needs `SD_INCLUDE_HEALTH`.
 
 | call | returns |
 |---|---|
@@ -703,6 +721,7 @@ leave `ERROR()` as it was, and answer with the worker stopped.
 | `getLastRecovery()` | the reason that called for the last recovery, the step it ended at, its status, and what its high-speed restore returned; readable after the state is `CST_READY` again |
 | `getLongestWaitMs(waitClass)`, `getLastWaitMs(waitClass)` | the longest and latest wait of a class (`WC_READ_TOKEN`, `WC_WRITE_BUSY`, `WC_STOP_BUSY`, `WC_PRESELECT`, `WC_INIT_READY`, `WC_HANDBACK`), in whole milliseconds; -1 for a class that does not exist |
 | `getOverSpecCount(waitClass)` | waits past the specification's figure (the mark), and waits that reached the ceiling |
+| `getStopReplyShifts()` | `count, lastShift`: CMD12 stops since the last init whose reply began off the byte grid and was read from its first 0 bit, and the last one's offset in bits (1 to 4; 0 when none) |
 | `clearWaitRecords()` | zeroes the wait records and the recovery counts, so a long run can read a window; a queued command, `SUCCESS` or the usual worker errors |
 | `getBusyCeiling()`, `setBusyCeiling(ms)` | the ceiling of the write, stop, preselect and hand-back waits (2000 ms by default; 2000 to 60000 accepted, otherwise `E_INVALID_PARAM`) |
 | `lastHandBackStatus()` | what `stop()`'s hand-back ended as: `SUCCESS`, the code of the first step that failed, or `HAND_BACK_NOT_RUN` (1) before the session's first stop; valid after `stop()` returned |

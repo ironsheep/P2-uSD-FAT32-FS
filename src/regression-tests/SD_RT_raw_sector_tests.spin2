@@ -16,7 +16,7 @@
 ''   It also covers the card-init calls a raw session is built on: what the raw calls answer
 ''   before any worker runs, initCardOnly()'s pin checks and its repeat in RAW mode, the card's
 ''   size against the capacity its own CSD gives, the single-sector transfers' status-check skips,
-''   testCMD13(), the volume's own records where SD_format_card lays them out, and the card's own end
+''   readCardStatusRaw(), the volume's own records where SD_format_card lays them out, and the card's own end
 ''   (its last sector reads, every sector past it is refused). On a card the suite writes it also
 ''   holds the card's first and last sectors to every command the driver addresses a sector with
 ''   (THE CARD'S FIRST AND LAST SECTORS, below).
@@ -727,7 +727,7 @@ CON { suite declaration }
 DAT { suite declaration }
 
 ' The test numbers whose run depends on the card in the socket:
-'   6   The clean R2 of testCMD13() (a card the card table holds; a single check): NOT RUN waits on card-known
+'   6   The clean R2 of readCardStatusRaw() (a card the card table holds; a single check): NOT RUN waits on card-known
 '   29  The CMD18 runs by the CMD23 path (19 checks): NOT RUN waits on cmd23, a card the driver's
 '       init found taking CMD23 (getCmd23Supported() straight after init). The CMD12 path's test
 '       (30) is not listed: it runs on every card, forcing that path where the card takes CMD23
@@ -1929,7 +1929,7 @@ PRI testRawCallsWithoutWorker() | status, errCode, c0, sent, bNoneStarted
     utils.evaluateSubValue(sent, @"and it sent the card nothing (SPI transfers; -1: the write was not made)", 0)
     sd.stop()
     utils.evaluateSubValue(sd.ERROR(), @"stop() with no worker left SUCCESS in ERROR() (precondition)", sd.SUCCESS)
-    utils.evaluateSubValueHex(sd.testCMD13(), @"testCMD13() returns $FFFF, the could-not-ask shape", $FFFF)
+    utils.evaluateSubValueHex(sd.readCardStatusRaw(), @"readCardStatusRaw() returns $FFFF, the could-not-ask shape", $FFFF)
     utils.evaluateSubValue(sd.ERROR(), @"and ERROR() names E_NOT_MOUNTED", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
 
@@ -2148,12 +2148,12 @@ PRI reportedHzFor(targetHz) : hz | halfPeriod
     hz := (clkfreq + (halfPeriod * 2) - 1) / (halfPeriod * 2)
 
 PRI testCmd13Answers(cardIdx) | bArmedHealthy, r2, errCode, bArmedForced, forcedR2, forcedErr, errCount
-' testCMD13() sends one CMD13 and returns the card's R2 as R1 << 8 | STATUS. The worker
+' readCardStatusRaw() sends one CMD13 and returns the card's R2 as R1 << 8 | STATUS. The worker
 ' reports SUCCESS for every answer it gets, an error R2 included: the R2 is the result, and
 ' ERROR() says only that the question was asked. A forced answer shows both halves:
 ' debugForceCMD13Response() replaces the R1 and STATUS the transaction reports, and the word and
-' ERROR() follow what it reports. Before each testCMD13() armError() leaves E_BAD_PIN_CONFIG in ERROR(), and
-' that is checked, so each SUCCESS read afterwards was written by the testCMD13() before it; the
+' ERROR() follow what it reports. Before each readCardStatusRaw() armError() leaves E_BAD_PIN_CONFIG in ERROR(), and
+' that is checked, so each SUCCESS read afterwards was written by the readCardStatusRaw() before it; the
 ' forced answer is armed after armError(), whose call could otherwise use it up.
 '
 ' Two tests. The first is the healthy card's clean R2. It runs on every card the card table
@@ -2168,31 +2168,31 @@ PRI testCmd13Answers(cardIdx) | bArmedHealthy, r2, errCode, bArmedForced, forced
 ' @local r2 - the healthy card's R2
 ' @local errCode - ERROR() after it
 ' @local bArmedForced - armError()'s result before the forced answer
-' @local forcedR2 - the R2 testCMD13() returns for the forced answer
+' @local forcedR2 - the R2 readCardStatusRaw() returns for the forced answer
 ' @local forcedErr - ERROR() after it
 ' @local errCount - injection counter, the precondition
 
     bArmedHealthy := armError()
-    r2 := sd.testCMD13()
+    r2 := sd.readCardStatusRaw()
     errCode := sd.ERROR()
     bArmedForced := armError()
     sd.clearTestErrors()
     sd.debugForceCMD13Response(FORCED_CMD13_R1, FORCED_CMD13_STATUS, 1)
-    forcedR2 := sd.testCMD13()
+    forcedR2 := sd.readCardStatusRaw()
     forcedErr := sd.ERROR()
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
-    utils.noteValues5(@"  [testCMD13] healthy R2=%w ERROR()=%d forced R2=%w ERROR()=%d errCount=%u", r2, errCode, forcedR2, forcedErr, errCount)
-    utils.noteValue(@"  [testCMD13] CW_CMD13_UNRELIABLE=%b", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE)
+    utils.noteValues5(@"  [readCardStatusRaw] healthy R2=%w ERROR()=%d forced R2=%w ERROR()=%d errCount=%u", r2, errCode, forcedR2, forcedErr, errCount)
+    utils.noteValue(@"  [readCardStatusRaw] CW_CMD13_UNRELIABLE=%b", sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE)
 
-    utils.startTest(@"testCMD13() on a card the card table knows returns a clean R2")
+    utils.startTest(@"readCardStatusRaw() on a card the card table knows returns a clean R2")
     if cardIdx == cards.CARD_UNKNOWN
         utils.noteValue(@"  premise: the card table holds no entry for this CID (findCard() returned %d, or the CID could not be read)", cardIdx)
         utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"card not in the card table (unknown CID): whether its CMD13 answer is clean is unknown")
     else
         utils.evaluateSingleValueHex(r2, @"the healthy card's R2", $0000)
 
-    utils.startTest(@"testCMD13() returns the card's R2, and the worker reports SUCCESS for any answer")
+    utils.startTest(@"readCardStatusRaw() returns the card's R2, and the worker reports SUCCESS for any answer")
     utils.setCheckCountPerTest(6)
     utils.evaluateSubBool(bArmedHealthy, @"precondition: ERROR() read E_BAD_PIN_CONFIG before the healthy answer", true)
     utils.evaluateSubValue(errCode, @"ERROR() reads SUCCESS after the healthy answer", sd.SUCCESS)
@@ -2328,85 +2328,92 @@ PRI testWritesLanded(bSnapped) | nChanged, nHits, bMulti, nExpected, nWrong
     utils.evaluateSubBool(bMulti, @"the five sectors read by CMD18 hold the five patterns", true)
     utils.showSubTestResults()
 
-PRI resetSingleSites(sector) : bOk | st1, st2, mask, skipsBefore, skips
-' Put the two single-sector status-check bits of lastStatusUnverified() at SU_NONE by running
-' each site once with its check made (CMD13 forced on): a write and a read. A bit is cleared
-' only by the next call at its own site that made the check, so each skip is measured from here.
-' The fixture is held to what it did: the two transfers return SUCCESS; no site skipped its check
-' (debugGetStatusChecksSkipped() does not move); and the two bits read clear. On a card whose
-' CMD13 the init found unreliable a real CMD13 may answer anything, so there the checks' answers
-' are forced clean (debugForceCMD13Response()) and the fixture does not depend on the card; the
-' answers left over are disarmed with the rest. Leaves nothing armed.
+PRI resetSingleSites(sector) : bOk | st1, mask, skipsBefore, skips
+' Put the single-sector status-check bit of lastStatusUnverified() at SU_NONE by running the
+' write site once with its check made (CMD13 forced on). A bit is cleared only by the next call
+' at its own site that made the check, so each skip is measured from here. A single-sector read
+' sends no status check and has no bit. The fixture is held to what it did: the write returns
+' SUCCESS; it skipped no check (getStatusChecksSkipped() does not move); and the bit reads clear.
+' On a card whose CMD13 the init found unreliable a real CMD13 may answer anything, so there the
+' check's answer is forced clean (debugForceCMD13Response()) and the fixture does not depend on
+' the card; the answers left over are disarmed with the rest. Leaves nothing armed.
 '
-' @param sector - the sector the transfers use
+' @param sector - the sector the write uses
 ' @returns bOk - the fixture did what it is for
 ' @local st1 - the write's return
-' @local st2 - the read's return
-' @local mask - the two single-sector bits afterwards
-' @local skipsBefore - debugGetStatusChecksSkipped() before the two transfers
-' @local skips - the skips they made
+' @local mask - the single-sector write bit afterwards
+' @local skipsBefore - getStatusChecksSkipped() before the write
+' @local skips - the skips it made
 
     sd.clearTestErrors()
     sd.setForceCmd13(TRUE)                                                      ' clearTestErrors() resets the override
     if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
-        sd.debugForceCMD13Response($00, $00, 8)                                 ' more clean answers than the two transfers ask for
-    skipsBefore := sd.debugGetStatusChecksSkipped()
+        sd.debugForceCMD13Response($00, $00, 8)                                 ' more clean answers than the write asks for
+    skipsBefore := sd.getStatusChecksSkipped()
     st1 := sd.writeSectorRaw(sector, @write_buf)
-    st2 := readPoisoned(sector, READ_POISON_A)
     ' Disabled: the forced write-error and CRC-refusal tokens make the card store a block a real card discards; they need the old content placed and the forced block suppressed first.
     ' sd.setTestForceDataResponse(TOKEN_WRITE_ERROR)
     ' st3 := sd.writeSectorRaw(sector, @write_buf)
     ' sd.setTestForceDataResponse(TOKEN_CRC_REFUSED)
     ' st4 := sd.writeSectorRaw(sector, @write_buf)
-    skips := sd.debugGetStatusChecksSkipped() - skipsBefore
-    mask := sd.lastStatusUnverified() & (sd.SU_READ_SECTOR | sd.SU_WRITE_SECTOR)
+    skips := sd.getStatusChecksSkipped() - skipsBefore
+    mask := sd.lastStatusUnverified() & sd.SU_WRITE_SECTOR
     sd.clearTestErrors()
-    bOk := st1 == sd.SUCCESS AND st2 == sd.SUCCESS AND skips == 0 AND mask == sd.SU_NONE
+    bOk := st1 == sd.SUCCESS AND skips == 0 AND mask == sd.SU_NONE
     ifnot bOk
-        utils.noteValues4(@"  [status-skip fixture] write %d, read %d, skips %u, mask %b", st1, st2, skips, mask)
+        utils.noteValues3(@"  [status-skip fixture] write %d, skips %u, mask %b", st1, skips, mask)
 
-PRI testStatusCheckSkipped() | sector, bResetW, wStatus, wMask, bResetR, rStatus, rMask, singleSites
-' On a card whose CMD13 is unreliable the driver sends no CMD13 after a transfer. The check it
+PRI testStatusCheckSkipped() | sector, bResetW, wStatus, wMask, bResetR, rStatus, rSkips, rStatus2, rInjections
+' On a card whose CMD13 is unreliable the driver sends no CMD13 after a write. The check it
 ' skipped returns a value of its own (CSTAT_NOT_CHECKED), not the SUCCESS of a card that was
-' asked, and every site that makes the check records the skip, which lastStatusUnverified()
-' reports. None of the sites turns a skip into a failure: the transfer was
-' accepted and the card reported nothing wrong, so each call still returns SUCCESS (failing every
-' transfer on such a card would make it unusable). This test holds the single-sector write and
-' read sites; the multi-sector sites are held by the multi-block suite.
+' asked, and the single-sector write site records the skip, which lastStatusUnverified()
+' reports. The site does not turn a skip into a failure: the transfer was
+' accepted and the card reported nothing wrong, so the call still returns SUCCESS (failing every
+' transfer on such a card would make it unusable). A single-sector read sends no CMD13 on any card
+' (a block whose start token arrived and whose CRC-16 passed is a complete read), so it has no
+' site: it counts no skipped check, and with the check forced on and an answer armed for it, it
+' leaves the answer unused. This test holds the single-sector write and read; the multi-sector
+' sites are held by the multi-block suite.
 '
 ' The skip is forced (debugSetCmd13Reliable(FALSE)) so the test does not depend on the card in
 ' the socket, and so is the check before it (resetSingleSites(), which forces clean answers on a
-' card whose CMD13 is unreliable). Each site is measured from a mask of its own: resetSingleSites() runs both
-' with the check forced on, which clears both bits, and the skip is then forced and the one site
-' run, so a site that records another site's bit, none, or one it should not, fails its own
-' line. The mask is cut to the two single-sector bits: the multi-sector bits describe transfers
-' this suite makes elsewhere (the CMD18 cross-check), and on a card with an unreliable CMD13
-' that one carries a bit of its own.
+' card whose CMD13 is unreliable). resetSingleSites() runs the write with the check forced on,
+' which clears the write bit, and the skip is then forced and the write run, so a write that
+' records no bit, or another bit, fails its own line. The mask is cut to the single-sector write
+' bit: the multi-sector bits describe transfers this suite makes elsewhere (the CMD18
+' cross-check), and on a card with an unreliable CMD13 that one carries a bit of its own.
 '   - a single-sector write records SU_WRITE_SECTOR;
-'   - a single-sector read records SU_READ_SECTOR.
+'   - a single-sector read with the check skipped counts no skipped check;
+'   - a single-sector read with the check forced on takes no armed CMD13 answer.
 '
 ' @local sector - the scratch sector the transfers use (pattern A's, rewritten)
-' @local bResetW - the mask read clear before the write (likewise for the read)
+' @local bResetW - the bit read clear before the write (likewise before the read)
 ' @local wStatus - the write's return with the check skipped
-' @local wMask - the two bits afterwards
+' @local wMask - the write bit afterwards
 ' @local rStatus - the read's return with the check skipped
-' @local rMask - the two bits afterwards
-' @local singleSites - the mask of the two single-sector bits
+' @local rSkips - the skipped checks that read counted
+' @local rStatus2 - the read's return with the check forced on and an answer armed for it
+' @local rInjections - getTestErrorCount() after that read
 
     sector := scratchBase + SCRATCH_A
     buildPattern(sector, PATTERN_A)
-    singleSites := sd.SU_READ_SECTOR | sd.SU_WRITE_SECTOR
 
     bResetW := resetSingleSites(sector)
     sd.debugSetCmd13Reliable(FALSE)
     wStatus := sd.writeSectorRaw(sector, @write_buf)
-    wMask := sd.lastStatusUnverified() & singleSites
+    wMask := sd.lastStatusUnverified() & sd.SU_WRITE_SECTOR
     sd.clearTestErrors()
 
     bResetR := resetSingleSites(sector)
     sd.debugSetCmd13Reliable(FALSE)
+    rSkips := sd.getStatusChecksSkipped()
     rStatus := readPoisoned(sector, READ_POISON_A)
-    rMask := sd.lastStatusUnverified() & singleSites
+    rSkips := sd.getStatusChecksSkipped() - rSkips
+    sd.clearTestErrors()
+    sd.setForceCmd13(TRUE)                                                      ' clearTestErrors() resets the override
+    sd.debugForceCMD13Response(FORCED_CMD13_R1, $00, 1)                         ' an answer for a CMD13 a read does not send
+    rStatus2 := readPoisoned(sector, READ_POISON_A)
+    rInjections := sd.getTestErrorCount()
     sd.clearTestErrors()
 
     ' Disabled: the forced write-error and CRC-refusal tokens make the card store a block a real card discards; they need the old content placed and the forced block suppressed first.
@@ -2424,17 +2431,17 @@ PRI testStatusCheckSkipped() | sector, bResetW, wStatus, wMask, bResetR, rStatus
     ' sendMask := sd.lastStatusUnverified() & singleSites
     ' sd.clearTestErrors()
 
-    utils.noteValues2(@"  [status-skip] lastStatusUnverified() write=%b read=%b", wMask, rMask)
-    utils.noteValues2(@"  [status-skip] statuses: write %d read %d", wStatus, rStatus)
+    utils.noteValues2(@"  [status-skip] lastStatusUnverified() write=%b, skipped checks counted by the read %u", wMask, rSkips)
+    utils.noteValues4(@"  [status-skip] statuses: write %d, read %d, read with the check forced on %d (armed answers it took %u)", wStatus, rStatus, rStatus2, rInjections)
 
-    utils.startTest(@"A skipped status check is reported by the single-sector write and by the single-sector read, and fails neither transfer")
+    utils.startTest(@"A skipped status check is reported by the single-sector write and fails no transfer; the single-sector read sends no status check, so it skips none and takes no armed answer")
     utils.setCheckCountPerTest(6)
-    utils.evaluateSubBool(bResetW, @"precondition: with the check made at both sites each returned its status and no site reports a skip (before the write)", true)
+    utils.evaluateSubBool(bResetW, @"precondition: with the check made the write returned its status and reports no skip (before the write)", true)
     utils.evaluateSubValue(wStatus, @"single-sector write with the check skipped still returns SUCCESS", sd.SUCCESS)
     utils.evaluateSubValueHex(wMask, @"single-sector write reports its skip and no other site's", sd.SU_WRITE_SECTOR)
-    utils.evaluateSubBool(bResetR, @"precondition: with the check made at both sites each returned its status and no site reports a skip (before the read)", true)
-    utils.evaluateSubValue(rStatus, @"single-sector read with the check skipped still returns SUCCESS", sd.SUCCESS)
-    utils.evaluateSubValueHex(rMask, @"single-sector read reports its skip and no other site's", sd.SU_READ_SECTOR)
+    utils.evaluateSubBool(bResetR, @"precondition: with the check made the write returned its status and reports no skip (before the read)", true)
+    utils.evaluateSubBool(rStatus == sd.SUCCESS AND rSkips == 0, @"single-sector read with the check skipped returns SUCCESS and counts no skipped check: it asked for no status", true)
+    utils.evaluateSubBool(rStatus2 == sd.SUCCESS AND rInjections == 0, @"single-sector read with the check forced on and an answer armed returns SUCCESS and takes no answer: it sent no CMD13", true)
     ' utils.evaluateSubBool(bResetRej, @"precondition: with the check made at all three sites each returned its status and no site reports a skip (before the rejected write)", true)
     ' utils.evaluateSubValue(rejStatus, @"a forged write-error token still returns E_WRITE_REJECTED: a skipped check does not change the refusal", sd.E_WRITE_REJECTED)
     ' utils.evaluateSubValueHex(rejMask, @"the refusal reports that the cause was not asked for, and no other site", sd.SU_WRITE_REJECTED)

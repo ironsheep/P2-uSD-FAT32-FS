@@ -146,7 +146,7 @@
 '' geometry and the FAT1 sector that proves the block free; the never-format and card-table refusals
 '' come in that stretch, so nothing has been written when they fire. Only then does it call mount(),
 '' which upgrades the RAW session without initialising the card again and writes nothing itself. The
-'' raw sector reads and writes and testCMD13() work in both modes. While the filesystem is mounted
+'' raw sector reads and writes and readCardStatusRaw() work in both modes. While the filesystem is mounted
 '' the driver counts the seed write as a write of the session. The first one makes markVolumeDirty()
 '' read FAT1's first sector, clear the clean-shutdown bit of FAT[1] in it and write that whole sector
 '' to FAT1's first sector and then to FAT2's first sector (so FAT2's first sector becomes a copy of
@@ -180,16 +180,16 @@
 ''               flush owes the FSInfo sector a write. Before the seed, so that the file's cluster,
 ''               if it lands in the erase block, is free again before the seed sector is written
 ''   1. seed    write a nonce pattern into one sector of the block, read it back, require it
-''   2. idle     start the bus recorder (cog 7), testCMD13(), freeze the recorder. The wire frame
+''   2. idle     start the bus recorder (cog 7), readCardStatusRaw(), freeze the recorder. The wire frame
 ''               is decoded first and must agree with the driver's capture; it must show both
 ''               levels (see KNOWN ANSWERS); byte 0 of getLastCMD13PreCapture() must be $FF, the
 ''               known answer of an idle card. A byte 0 other than $FF on which wire and driver
 ''               agree is a fact about the card: it is printed as a RESULT, scored as the setup
 ''               failure `SETUP: the card reads idle before the erase` in every iteration, and
 ''               the run stops without erasing
-''   3. erase    start the recorder again, call debugEraseBlock(), then at once testCMD13() and
+''   3. erase    start the recorder again, call debugEraseBlock(), then at once readCardStatusRaw() and
 ''               keep that CMD13's capture; freeze the recorder
-''   4. poll     repeat testCMD13() and byte 0, with getms() times, until an answered CMD13 reads
+''   4. poll     repeat readCardStatusRaw() and byte 0, with getms() times, until an answered CMD13 reads
 ''               $FF or the busy-wait window passes. Nothing is printed between the erase's return
 ''               and the end of the polls. Then print the erase's status and duration, the first
 ''               byte and whether it was answered, the polls, the ms until $FF and a histogram of
@@ -263,20 +263,20 @@
 ''       read back, the idle CMD13 got no answer, or the card was not idle before an erase,
 ''       the first included. Each is a scored setup failure, and stops the run.
 ''
-'' WHAT BYTE 0 IS. testCMD13() is a worker command (CMD_TEST_CMD13) that runs do_test_cmd13(), which
+'' WHAT BYTE 0 IS. readCardStatusRaw() is a worker command (CMD_TEST_CMD13) that runs do_test_cmd13(), which
 '' calls sendCmd13Transaction(). That routine clocks two bytes with CS high, lowers CS, and in a
 '' build with SD_INCLUDE_DEBUG stores the MISO byte received while it sends the CMD13 command
 '' byte: cmd13_pre_capture[0] (the array is first filled with $FF). getLastCMD13PreCapture() copies
 '' that array. So byte 0 is what the card drove during the first eight clocks after CS fell. A
 '' card reselected while it is busy holds DataOut low, so it is $00; an idle card gives $FF. A
 '' byte whose receive expired is stored as $FF in that array, and the wire view of the same
-'' clocks shows what MISO really did. testCMD13() does not go through cmd(), so
+'' clocks shows what MISO really did. readCardStatusRaw() does not go through cmd(), so
 '' getCmdPreselectByte() says nothing about it. An R2 of $0000 does not tell a busy card from an
 '' idle one (a busy card gives R1 $00 and status $00 too), so R2 is not printed as a reading. The
-'' probe keeps two things for every CMD13: byte 0 and an answered flag (an R1 arrived: testCMD13()
+'' probe keeps two things for every CMD13: byte 0 and an answered flag (an R1 arrived: readCardStatusRaw()
 '' did not return $FFFF). When no R1 arrived, pre[0..5] are still real bytes, the ones the card
 '' drove while the command went out, so they are printed; only the capture after them is empty.
-'' The build flags the capture needs are SD_INCLUDE_RAW (testCMD13, the raw sector calls) and
+'' The build flags the capture needs are SD_INCLUDE_RAW (readCardStatusRaw, the raw sector calls) and
 '' SD_INCLUDE_DEBUG (the capture); SD_INCLUDE_ALL gives both.
 ''
 '' WIRE BYTE AND CAPTURE BYTE. Wire byte k of a CMD13 frame is the byte formed from the SCK rising
@@ -320,7 +320,7 @@
 '' WHAT THE CMD38 CLOCKS SHOW. The frozen ring usually holds the CMD38 transaction too. The probe
 '' takes the newest CS rise before the CMD13's fall as CMD38's, the CS fall before it as CMD38's
 '' start, and decodes both: the CS-low bytes (a pre-select byte, the six frame bytes, the R1
-'' polls, then the busy poll's bytes, all with CS low) and the clocks after the rise (testCMD13's own
+'' polls, then the busy poll's bytes, all with CS low) and the clocks after the rise (readCardStatusRaw's own
 '' two dummy bytes, because the driver raises CS only when its poll ends). It prints MISO at S1 for
 '' each, how many of the bytes after the rise read $FF and $00, and debugEraseBlock()'s duration.
 '' A CMD38 transaction that ran with CS low shows $00 bytes in its busy poll (up to the first
@@ -1286,10 +1286,10 @@ PRI cmd13Read() : value, bAnswered | r2
 ' the pre-capture and the capture in cmd13Pre and cmd13Cap.
 '
 ' @returns value - byte 0, 0..255
-' @returns bAnswered - TRUE when an R1 arrived (testCMD13() did not return $FFFF)
-' @local r2 - testCMD13()'s answer; $FFFF is "no answer"
+' @returns bAnswered - TRUE when an R1 arrived (readCardStatusRaw() did not return $FFFF)
+' @local r2 - readCardStatusRaw()'s answer; $FFFF is "no answer"
 
-    r2 := sd.testCMD13()
+    r2 := sd.readCardStatusRaw()
     sd.getLastCMD13PreCapture(@cmd13Pre)
     lastCapCount := sd.getLastCMD13Capture(@cmd13Cap)
     bAnswered := (r2 <> $FFFF)
@@ -2160,7 +2160,7 @@ PRI showEraseClocks(eraseUs, bErased) | jr, j38, idx, r1Idx, nShow, pTx
     lbDec(dcEdges)
     lbStr(@" rising edges = ")
     lbDec(dcBytes)
-    lbStr(@" bytes, the last 2 are testCMD13's own; MISO @S1 read $FF in ")
+    lbStr(@" bytes, the last 2 are readCardStatusRaw's own; MISO @S1 read $FF in ")
     lbDec(dcBytesFF)
     lbStr(@" of them and $00 in ")
     lbDec(dcBytes00)

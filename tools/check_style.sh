@@ -77,7 +77,7 @@ case "${1:-}" in
         echo "  --changed  Audit only files that differ from HEAD (staged, unstaged, untracked)."
         echo "             The full run stays the gate before a flip and at a release."
         echo "  --strict   Accepted and ignored. The grace period it opted out of was"
-        echo "             retired at v1.8.0; strict is now the only behaviour."
+        echo "             retired at v2.0.0; strict is now the only behaviour."
         echo ""
         echo "  Exit: 0 = no FAIL findings, 1 = at least one FAIL."
         exit 0 ;;

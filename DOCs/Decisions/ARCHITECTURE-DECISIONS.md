@@ -1191,7 +1191,7 @@ Every `writeSector()` call in the driver was audited. The write sites fall into 
 
 1. **SPI protocol**: The card cannot accept a new command while its internal flash is programming. `waitBusyComplete()` between sequential writes is mandatory — the card will reject the next command.
 
-2. **CMD13 is too cheap to skip**: ~50µs per call vs 2-50ms busy-wait = less than 1% of write time. Skipping it saves almost nothing while losing the only way to detect flash programming failures.
+2. **CMD13 after a write is cheap next to the write**: ~50µs per call against a healthy write that takes about 1 ms in all (one single-sector write measured 974µs from its command to the end of its status check), so about 5% of the write. Skipping it saves that and loses the only way to detect errors the card finds while programming, which the specification names for exactly this check (Physical Layer 7.2.4: "the host should check the results of the programming using the SEND_STATUS command (CMD13). Some errors ... are detected during programming only").
 
 3. **Skipping CMD13 on intermediate writes risks FAT inconsistency**: Example — `allocateCluster()` writes a FAT sector then writes FSInfo. If the FAT write silently fails but CMD13 is skipped, the FSInfo update succeeds. The free cluster count now disagrees with the actual FAT. Recovery requires fsck.
 
@@ -1203,10 +1203,13 @@ Every read path was audited for the same question: can the worker signal the cal
 ```
 1. Read 2 CRC bytes from card
 2. CRC-16 validation (calcDataCRC) with retry loop on mismatch
-3. CMD13 status check for card-internal state (ECC, addressing)
 ```
 
 Early signal is impossible — CRC validation must complete before data can be trusted. If the worker signals before CRC check, corrupted data could be consumed by the caller while the worker retries.
+
+**Update: a single-sector read sends no CMD13.** This audit first listed a CMD13 status check as a third step, "for card-internal state (ECC, addressing)". The specification gives a read no such step. A read that fails sends a data error token in place of the block, and the four low bits of that token (Error, CC Error, Card ECC Failed, Out of range) are the same error bits as in the R2 status (Physical Layer 7.3.3.3). So a block whose start token arrived and whose CRC-16 passed, or whose check the card's dummy CRC made unavailable, is complete, and the CMD13 after it asked the card a question the token had already answered. The check the specification asks for after a write (7.2.4) is for errors "detected during programming only", which a read has no counterpart of. Dropping it removes one transaction from every single-sector read and leaves nothing the card can report unseen. The bytes on the wire are otherwise unchanged. `lastStatusUnverified()` lost its single-sector read bit with it, since a read that asks for no status has none to skip.
+
+**What stays.** The CMD13 after a multi-sector read stays on both of its paths, the CMD23 count and the CMD12 stop. There it is half of the stop's confirmation (the stop's R1 exactly `$00` or `$04`, and a status check answering in frame after it), because a stop's R1 alone cannot be trusted: a card has been seen to send it off the byte grid, and another to start its next block where the reply belongs. Every CMD13 after a write stays, with the preselect byte before it.
 
 **`readSectors()` (CMD18 multi-block)** post-transfer work (lines 5303-5360):
 ```

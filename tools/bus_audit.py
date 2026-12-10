@@ -1979,7 +1979,7 @@ def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment,
     guard = cap.guard and first_segment
     if guard and insts and txns[0].envelope.complete and not insts[0].fragment and \
             insts[0].cmd == 13:
-        # the capture's own guard status check (testCMD13) is a different call path from the
+        # the capture's own guard status check (readCardStatusRaw) is a different call path from the
         # status check the audited call makes, so it is not pooled with it
         insts[0].kind += " guard"
     # sequence: the CMD13 cycle after a data command, and the CS-high gaps between envelopes

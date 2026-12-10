@@ -1,6 +1,6 @@
-# Migration Guide -- P2-uSD-FAT32-FS v1.8.0
+# Migration Guide -- P2-uSD-FAT32-FS v2.0.0
 
-If you have code written for v1.7.x, this guide covers what changed in v1.8.0 for the raw
+If you have code written for v1.7.x, this guide covers what changed in v2.0.0 for the raw
 multi-sector calls, for file and directory handles, for file sizes and positions of
 2 GB and over, for a failed close and an unmount with handles open, and for three handle
 refusals: the wrong kind of handle, renaming or moving an open file, and a negative count.
@@ -16,19 +16,22 @@ calling the driver at once. Section 21 covers the clock: measured from the syste
 owned by the driver session, and set by a queued `setDate()`. Section 24 covers the last driver
 changes: starting the driver from several cogs, a refused block in a multi-block write written
 again, the formatter's alignment, `volumeFlagsAtMount()` in every build, and the smaller
-changes that followed.
+changes that followed. Section 26 covers the methods that moved to another flag, the new
+`SD_INCLUDE_ADVANCED`, and the methods that were renamed or removed. Section 27 covers the
+single-sector read that no longer sends a status check, and the stop reply read from its first
+0 bit.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
 
-**Moving from v1.6.1.** v1.7.0 was tagged but never shipped, so code written for v1.6.1 moves straight to v1.8.0.
+**Moving from v1.6.1.** v1.7.0 was tagged but never shipped, so code written for v1.6.1 moves straight to v2.0.0.
 Read [MIGRATION-GUIDE-v1.7.0.md](MIGRATION-GUIDE-v1.7.0.md) first, which covers v1.6.x to v1.7.0, then this guide.
 A "Before" in this guide describes v1.7.x; where v1.6.1 differed, the v1.7.0 guide says so.
 
 - **High speed needs no change.** It stays opt-in: nothing happens unless you call `attemptHighSpeed()` or set
   `setHighSpeedNegotiation(HS_ALWAYS)` before `mount()`. `attemptHighSpeed()` now verifies the switch and returns
   `FALSE` for a card that fails it; v1.6.1's check could not fail (CHANGELOG, v1.7.0). `unmount()` puts the
-  negotiation mode back to `HS_AUTO`. What 1.8.0 changes inside it is in section 24.
+  negotiation mode back to `HS_AUTO`. What 2.0.0 changes inside it is in section 24.
 - **Known issues.** *«TBD: burn-down — the known-issues dispositions of the release, each stated as what a user
   sees and what to do, and any item the certified build changes.»*
 
@@ -98,7 +101,7 @@ is the negative `E_METADATA_PROTECTED`, and `lastRawSectorCount()` reads 0.
 ## 4. A handle is an opaque token, not a slot number
 
 In v1.7.x `openFileRead()`, `openFileWrite()`, `createFileNew()` and `openDirectory()`
-returned the pool slot itself, 0 to `MAX_OPEN_FILES`-1. In v1.8.0 they return a token: the
+returned the pool slot itself, 0 to `MAX_OPEN_FILES`-1. In v2.0.0 they return a token: the
 slot in the low byte and, above it, a count of how many times that slot has been reused.
 The value is still non-negative on success and negative on error, so the usual
 `if h < 0` check is unchanged.
@@ -118,7 +121,7 @@ handle from before the mount is refused afterwards.
 ## 5. Sizes and positions are unsigned: test them with `isHandleError()`, not `< 0`
 
 In v1.7.x a file of 2 GB or more did not work: it read as empty, its size could not grow
-past 2 GB, and seeks and appends in it went wrong. In v1.8.0 files work up to
+past 2 GB, and seeks and appends in it went wrong. In v2.0.0 files work up to
 `MAX_FILE_SIZE` (`$FFFF_FF00`, 4 GB − 256), and every size and position is an unsigned
 32-bit value. A size or position of 2 GB or more is negative as a signed long.
 
@@ -160,7 +163,7 @@ In v1.7.x `closeFileHandle()` released the handle whatever happened. When the cl
 not write the buffered bytes or the directory entry, it returned the error and dropped the
 data with the handle, so nothing could retry it.
 
-In v1.8.0 a close that cannot write keeps the handle open: it is still valid, still holds
+In v2.0.0 a close that cannot write keeps the handle open: it is still valid, still holds
 the unwritten data, and is at the same position and size. Close it again once the cause is
 resolved; a close that then writes everything releases it. A close that writes everything
 but finds an earlier failure latched on the handle (a short read or write) still releases
@@ -194,10 +197,10 @@ and the failure is what `unmount()` returns.
 
 **-93 in both directions.** In v1.7.x a file method given a directory handle returned
 `E_NOT_A_DIR_HANDLE` (-93), but `readDirectoryHandle()` and `closeDirectoryHandle()` given a
-file handle returned `E_INVALID_HANDLE` (-91). In v1.8.0 both directions return -93, renamed
+file handle returned `E_INVALID_HANDLE` (-91). In v2.0.0 both directions return -93, renamed
 `E_WRONG_HANDLE_KIND`, and the handle stays open. `E_NOT_A_DIR_HANDLE` is kept as an alias
 with the same value. `writeHandle()` on a handle opened for reading is the wrong kind of
-handle too: it returned -91 in v1.7.x and returns -93 in v1.8.0, and the read handle stays
+handle too: it returned -91 in v1.7.x and returns -93 in v2.0.0, and the read handle stays
 open, as before. -91 now means exactly one thing: a value that is not a live handle (out of
 range, never issued, closed or stale).
 
@@ -221,14 +224,14 @@ if sd.writeHandle(h, @buf, n) == sd.E_WRONG_HANDLE_KIND
 
 **`rename()` and `moveFile()` refuse an open file.** In v1.7.x they renamed or moved a
 file that a handle still had open, and the handle's next sync or close then wrote the size
-into the directory slot the file had left. In v1.8.0 they return `E_FILE_OPEN` (-47), as
+into the directory slot the file had left. In v2.0.0 they return `E_FILE_OPEN` (-47), as
 `deleteFile()` always has, when any read or write handle has the file open, and the file
 is left as it was. `rename()` also refuses a directory that `openDirectory()` has open.
 
 **`deleteFile()` refuses a directory that is open or is a cog's working directory.** In
 v1.7.x it deleted an empty directory that a directory handle had open, or that a cog had
 made its current directory with `changeDirectory()`, and the handle then read, and the cog's
-next create wrote an entry into, clusters the FAT called free. In v1.8.0 it returns
+next create wrote an entry into, clusters the FAT called free. In v2.0.0 it returns
 `E_FILE_OPEN` (-47) and leaves the directory, whether or not it is empty; this is checked
 before `E_DIR_NOT_EMPTY`. A directory that holds another cog's working directory is not
 empty and still returns `E_DIR_NOT_EMPTY`. The working directory of a cog that has stopped
@@ -242,7 +245,7 @@ ever.
 
 **A negative count is `E_INVALID_PARAM` (-94).** In v1.7.x `readHandle()` and
 `writeHandle()` with a negative count returned 0, which a read loop takes as end of file.
-In v1.8.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position unchanged;
+In v2.0.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position unchanged;
 `startReadHandle()` and `startWriteHandle()` give the same code at `getResult()`. A later
 `closeFileHandle()` does not report it. A count of 0 still returns 0.
 
@@ -265,7 +268,7 @@ In v1.8.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position
 
 **`mount()` refuses a volume whose boot sector does not describe a mountable one.** In
 v1.7.x it mounted any FAT32 volume whose sector size, FAT count and sectors per cluster
-looked right, and read the rest from wherever the boot sector said. In v1.8.0 it returns
+looked right, and read the rest from wherever the boot sector said. In v2.0.0 it returns
 `E_NOT_FAT32` (-22) when the sizes disagree with each other, when the boot sector claims
 more sectors than the MBR partition holds, when the sector counts leave no data cluster or
 more clusters than the FAT has cells for, when the volume has fewer than 65,525 data
@@ -290,7 +293,7 @@ Windows, macOS and Linux carry none of these.
 that is not a power of 2, a filesystem version other than 0:0, a FAT12/FAT16 size field, or a
 total beyond the partition, and "repaired" the volume from geometry that named the wrong sectors.
 With FAT mirroring disabled it repaired lost clusters from FAT1 and wrote FAT1's sectors over the
-live FAT. In v1.8.0 both tools print a line for each field the driver's `mount()`
+live FAT. In v2.0.0 both tools print a line for each field the driver's `mount()`
 refuses, end with `nothing is checked or repaired`, and write nothing. A field the specification
 forbids (a nonzero root entry count, 16-bit total sectors or 16-bit FAT size; a filesystem
 version other than 0:0; a bytes-per-sector value that is not 512, 1024, 2048 or 4096; a
@@ -361,7 +364,7 @@ returned.
 **A root directory away from cluster 2 now works.** FAT32 lets the boot sector name any
 cluster as the root's first (usually 2, but a utility that moves the root off a bad
 cluster 2 names another). v1.7.x read cluster 2 as the root whatever the boot sector said;
-v1.8.0 reads the root from the cluster the boot sector names, so such a volume mounts and
+v2.0.0 reads the root from the cluster the boot sector names, so such a volume mounts and
 behaves like any other. Nothing changes for a volume with the root at cluster 2.
 
 **`E_BAD_CHAIN` (-25) for a cluster the volume cannot have.** A FAT link of 0, 1, the
@@ -867,10 +870,10 @@ which expired a wait that was running at that instant, once per driver start, as
 `E_TIMEOUT` from a healthy card. The waits are now differences of the lower long, exact in any
 cog layout. A wait now ends at its stated length exactly, where the old test fired between that
 length and a millisecond after it, so each is up to 1 ms shorter. `getCmdR1Diag()`'s `r1_ms` and
-`debugGetLastBusyMs()` count whole elapsed milliseconds (up to 1 ms below the true time); after a
-forced busy timeout `debugGetLastBusyMs()` reads the ceiling; and in an instrumented build whose
+`getLastBusyMs()` (`debugGetLastBusyMs()` before section 26) count whole elapsed milliseconds (up to 1 ms below the true time); after a
+forced busy timeout `getLastBusyMs()` reads the ceiling; and in a build whose
 raised write ceiling exceeds `GETCT_SAFE_SYSCLKS / (clkfreq / 1000)` milliseconds,
-`debugGetLastBusyTicks()` reads -1. *What to change:* nothing, unless a test compares those
+`getLastBusyTicks()` reads -1. *What to change:* nothing, unless a test compares those
 diagnostics to the millisecond. A program that uses `GETMS()` or `GETSEC()` for its own
 deadlines in a cog of a group that may have missed a wrap has the same exposure: time those with
 a `GETCT()` difference (exact for under one wrap, 13.4 s at 320 MHz), as
@@ -1101,7 +1104,8 @@ only debug output. `E_CARD_BUSY` (-6) was returned by a write whose busy outlast
   state across a stop.
 - **`E_CARD_BUSY` (-6) is no longer returned.** A busy that outlasts its ceiling is
   `E_CARD_NEEDS_POWER_CYCLE`. The constant stays, so code that tests it compiles and never matches.
-- **The busy ceiling is 2000 ms and settable.** `getBusyCeiling()` and `setBusyCeiling(ms)` (2000
+- **The busy ceiling is 2000 ms and settable.** `getBusyCeiling()` and `setBusyCeiling(ms)`
+  (`SD_INCLUDE_ADVANCED`; 2000
   to 60000; otherwise `E_INVALID_PARAM`; `start()` returns it to the default) govern the write,
   stop, preselect and hand-back waits, and the recovery budget (twice the ceiling plus 12 s per
   call). A wait past the specification's figure (250 ms, 500 ms on SDXC, "the mark") that ends
@@ -1122,7 +1126,77 @@ only debug output. `E_CARD_BUSY` (-6) was returned by a write whose busy outlast
 
 **What to change:** check `stop()`'s return and handle `E_CARD_NEEDS_POWER_CYCLE` from it as from
 any other call. Code that tested `E_CARD_BUSY` should test `E_CARD_NEEDS_POWER_CYCLE`. Code that
-relied on `getWriteTimeout()` reading 1000 should expect the busy ceiling, 2000 by default.
+used `getWriteTimeout()` as the driver's write wait should read `getBusyCeiling()`, 2000 by
+default; `getWriteTimeout()` is the card's own figure from its CSD again (section 26).
+
+---
+
+## 26. Where methods live now: nine flags, and which method is behind which
+
+**Before (v1.7.x):** `getSPIFrequency()`, `isHighSpeedActive()`, `getCardMaxSpeed()`,
+`getManufacturerID()`, `getReadTimeout()`, `getWriteTimeout()`, `eraseBlockSectors()`,
+`setCommandCRCChecking()` and `commandCRCChecking()` were in every build; `testCMD13()` was
+`SD_INCLUDE_RAW`; `setCRCValidation()` was `SD_INCLUDE_DEBUG`. The busy and refusal getters
+and `debugSetWriteTimeout()` did not exist in v1.7.0.
+
+**Now:** a new flag, `SD_INCLUDE_ADVANCED`, holds the bounded controls a product may ship to
+make an out-of-spec card cooperate, and each method sits behind the flag that matches what it
+does (the test is in `CONDITIONAL-COMPILATION-GUIDE.md`). `SD_INCLUDE_ALL` includes it, so a
+program that exports `SD_INCLUDE_ALL` changes nothing. A program that names its flags adds the
+one in the last column:
+
+| v1.7.x | v2.0.0 | Flag the program now needs |
+|---|---|---|
+| `setCommandCRCChecking()`, `commandCRCChecking()` | same names | `SD_INCLUDE_ADVANCED` |
+| `setCRCValidation()` | same name, with a new reading `crcValidation()` | `SD_INCLUDE_ADVANCED` |
+| `getSPIFrequency()`, `isHighSpeedActive()` | same names | `SD_INCLUDE_SPEED` (which needs `SD_INCLUDE_REGISTERS`) |
+| `getCardMaxSpeed()`, `getManufacturerID()`, `getReadTimeout()`, `getWriteTimeout()`, `eraseBlockSectors()` | same names | `SD_INCLUDE_REGISTERS` |
+| `testCMD13()` | `readCardStatusRaw()` | `SD_INCLUDE_RAW` |
+| `debugGetWriteRefusedCount()`, `debugGetWriteRefusedSector()`, `debugGetStatusChecksSkipped()` | `getWriteRefusedCount()`, `getWriteRefusedSector()`, `getStatusChecksSkipped()` | `SD_INCLUDE_HEALTH` |
+| `debugGetLastBusyMs()`, `debugGetLastBusyPolls()`, `debugGetLastBusyTimedOut()`, `debugGetLastBusyTicks()`, `debugGetLastBusyTicksMs()` | `getLastBusyMs()`, `getLastBusyPolls()`, `getLastBusyTimedOut()`, `getLastBusyTicks()`, `getLastBusyTicksMs()` | `SD_INCLUDE_HEALTH` |
+| `debugSetWriteTimeout()` | removed: `setBusyCeiling()` covers the write wait up to 60 s | `SD_INCLUDE_ADVANCED` for `setBusyCeiling()` |
+
+`cardState()` is in every build. `getBusyCeiling()` and `setBusyCeiling()` are new in v2.0.0 and
+sit behind `SD_INCLUDE_ADVANCED` as a pair. The wait records and the recovery counts
+(`getLongestWaitMs()`, `getRecoveryCounts()` and the rest, section 25) are written and held only
+in an `SD_INCLUDE_HEALTH` build, which is also the flag that reads them.
+
+`getWriteTimeout()` reports the card's write timeout as Physical Layer 4.6.2.2 gives it from
+the CSD: 250 ms for an SDHC card, 500 ms for an SDXC card, and for an SDSC card 100 times the
+typical program time or 250 ms, the lower. v1.7.0 reported 500 ms for every SDHC and SDXC card,
+and for an SDSC card at least 250 ms and up to 30 s, so a program that sized a wait from it now
+sees 250 ms on an SDHC card. It does not report the driver's busy ceiling,
+which `getBusyCeiling()` does. The driver's own write wait ran to the busy ceiling in v1.7.x as
+well and still does, for every card class.
+
+**What to change:** add the flag in the last column to the program's `#pragma exportdef` lines
+for each method it calls, and rename `testCMD13()` and the `debugGet*` calls in the table. A
+program that read `getWriteTimeout()` to learn the driver's wait reads `getBusyCeiling()`.
+
+---
+
+## 27. A single-sector read sends no CMD13; a stop reply off the byte grid is read from its first 0 bit
+
+**Before (v1.7.x):** every single-sector read ended with a CMD13 status check once its CRC-16
+passed, and `lastStatusUnverified()` had a bit for it, `SU_READ_SECTOR` (`$01`).
+
+**Now:** a single-sector read sends no CMD13. A read that fails sends a data error token instead
+of the block, whose four low bits are the same error bits as the status (Physical Layer 7.3.3.3),
+so a block whose start token arrived and whose CRC-16 passed is a complete read. The CMD13 after
+a write (7.2.4) and after a multi-sector read stays. `SU_READ_SECTOR` is gone and bit `$01` is not
+used; `SU_READ_SECTORS` and the write bits keep their values. On a card with `CW_CMD13_UNRELIABLE`
+a single-sector read no longer counts in `getStatusChecksSkipped()`, since it asks for no status.
+
+A CMD12 stop whose reply the card sends a few bits after a byte boundary (`$84 $7F` is the R1
+`$08` one bit late) is now read as the R1 it is, where the driver used to record the byte after
+the first one. `getLastCMD12R1()` holds the realigned R1, the capture keeps the raw bytes, and
+`getStopReplyShifts()` (`SD_INCLUDE_HEALTH`) counts such stops. The stop is judged as before, so
+a reply of `$08` still leaves the end unconfirmed and the read is recovered and made again.
+
+**What to change:** a program that tests `lastStatusUnverified() & sd.SU_READ_SECTOR` stops
+compiling: delete the test, since a single-sector read has nothing to skip. A program that counted
+on a CMD13 after a single-sector read (a CMD13 capture or reply read after one, such as
+`getLastCMD13()`) must send the check itself with `readCardStatusRaw()`.
 
 ---
 
@@ -1219,6 +1293,12 @@ relied on `getWriteTimeout()` reading 1000 should expect the busy ceiling, 2000 
 29. Code that discarded `stop()`'s return, or tested `E_CARD_BUSY` (it is no longer returned; a
     busy that outlasts its ceiling is `E_CARD_NEEDS_POWER_CYCLE`), or assumed a write's busy
     gave up at 1000 ms (the default ceiling is 2000 ms, settable): see section 25.
+30. A program that names its flags and calls a method in the table of section 26: add the flag
+    that table gives, and use the new names `readCardStatusRaw()`, `getLastBusyMs()` and its
+    siblings.
+31. A program that tests `lastStatusUnverified() & sd.SU_READ_SECTOR`, or reads
+    `getLastCMD13()` after a single-sector read: a single-sector read sends no CMD13 and the bit
+    is gone (section 27).
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

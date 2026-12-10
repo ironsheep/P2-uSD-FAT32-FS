@@ -5,11 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.0] - unreleased
+## [2.0.0] - unreleased
 
 A card that stopped responding after a reset now starts normally. Cards that sat at
 the edge of the driver's read timing carry full margin, both SD sockets on a board
 behave alike, and high-speed mode can be left without stranding the card.
+
+Version 1.8.0 was not released; its changes ship in 2.0.0.
 
 ### Bug Fixes
 
@@ -26,11 +28,11 @@ behave alike, and high-speed mode can be left without stranding the card.
   those differences, so any ceiling is exact. A wait now ends
   at its stated length exactly, where the millisecond-clock test fired between that length and
   a millisecond after it, so each is up to 1 ms shorter than before. `cmd_r1_ms`
-  (`getCmdR1Diag()`) and `last_busy_ms` (`debugGetLastBusyMs()`) now count whole elapsed
+  (`getCmdR1Diag()`) and `last_busy_ms` (`getLastBusyMs()`) now count whole elapsed
   milliseconds from the lower long, up to 1 ms below the true time; after a forced busy timeout
   `last_busy_ms` reads the ceiling; and in an instrumented build whose raised ceiling exceeds
   `GETCT_SAFE_SYSCLKS / (clkfreq / 1000)` milliseconds, `last_busy_ticks`
-  (`debugGetLastBusyTicks()`) reads -1.
+  (`getLastBusyTicks()`) reads -1.
 - **A card that went busy mid-write and stopped answering was reported as an empty socket.**
   It walked `E_CARD_BUSY` → `E_BAD_RESPONSE` → `E_NO_CARD`, and a user seeing `E_NO_CARD` checks
   the socket while the card is present and needs power removed. `E_CARD_WEDGED` (-11), defined
@@ -933,6 +935,22 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Changes
 
+- **A single-sector read sends no CMD13.** A read that fails sends a data error token in place
+  of the block, whose four low bits are the same error bits as the status (Physical Layer
+  7.3.3.3), so a block whose start token arrived and whose CRC-16 passed is a complete read.
+  The status check the specification asks for after a write (7.2.4) stays after every write,
+  and the CMD13 after a multi-sector read stays on both of its paths as half of the stop's
+  confirmation. Each single-sector read is one transaction shorter. `lastStatusUnverified()` has
+  no bit for a single-sector read (see Breaking Changes), and `getStatusChecksSkipped()` no
+  longer counts one.
+- **The stop of a read finds its reply by the first 0 bit.** A card may send the CMD12 stop's R1
+  a few bits after a byte boundary (`$84 $7F` is the R1 `$08` one bit late, `$E1 $1F` three bits
+  late). The driver took the byte after the first for the reply and recorded `$7F` or `$1F`; it
+  now reads the R1 from the first 0 bit when the byte after one with bit 7 set ends in ones, as
+  the Linux MMC SPI driver does. `getLastCMD12R1()` holds the realigned R1 and the capture keeps
+  the raw bytes. `getStopReplyShifts()` (`SD_INCLUDE_HEALTH`) returns how many stops were read
+  this way since the last init and the last offset in bits. The stop is judged as before: only an
+  R1 of exactly `$00` or `$04`, and a status check after it, confirms it.
 - **`sync()` is documented as it behaves: it does not mark the volume clean.** `sync()` makes
   the open files' data and directory entries, both FATs and the FSInfo sector durable. The
   volume stays marked in use (FAT[1]'s clean-shutdown bit stays clear once the session has
@@ -1104,6 +1122,29 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Breaking Changes
 
+- **`SU_READ_SECTOR` is gone.** A single-sector read sends no CMD13, so it has no status check to
+  skip and `lastStatusUnverified()` has no bit for it; bit `$01` is not used, and `SU_READ_SECTORS`
+  and the write bits keep their values. A program that tests `lastStatusUnverified() &
+  sd.SU_READ_SECTOR` no longer compiles: delete the test. A program that read `getLastCMD13()` or
+  its capture after a single-sector read sends the check itself with `readCardStatusRaw()`.
+- **Methods sit behind the flag that matches what they do, and a program that names its flags
+  adds one.** `setCommandCRCChecking()` and `commandCRCChecking()` need `SD_INCLUDE_ADVANCED`
+  (they were in every build); `getSPIFrequency()` and `isHighSpeedActive()` need
+  `SD_INCLUDE_SPEED`; `getCardMaxSpeed()`, `getManufacturerID()`, `getReadTimeout()`,
+  `getWriteTimeout()` and `eraseBlockSectors()` need `SD_INCLUDE_REGISTERS`. `testCMD13()` is now
+  `readCardStatusRaw()`. The busy and refusal getters lost their `debug` prefix and need
+  `SD_INCLUDE_HEALTH`: `getWriteRefusedCount()`, `getWriteRefusedSector()`,
+  `getStatusChecksSkipped()`, `getLastBusyMs()`, `getLastBusyPolls()`, `getLastBusyTimedOut()`,
+  `getLastBusyTicks()` and `getLastBusyTicksMs()`. `debugSetWriteTimeout()` is removed; the busy
+  ceiling covers the write wait up to 60 s. `getWriteTimeout()` reports the card's write
+  timeout as the specification gives it from the CSD (250 ms SDHC, 500 ms SDXC, and for SDSC 100
+  times the typical program time or 250 ms, the lower), where v1.7.0 reported 500 ms for SDHC
+  and SDXC and at least 250 ms for SDSC. A program that exports
+  `SD_INCLUDE_ALL` changes nothing. `DOCs/MIGRATION-GUIDE-v2.0.0.md` section 26 lists each move.
+- **The wait records and the recovery counts are written only in a `SD_INCLUDE_HEALTH` build.**
+  `getLongestWaitMs()`, `getLastWaitMs()`, `getOverSpecCount()`, `getRecoveryCounts()`,
+  `getRecoveryDetail()` and `getLastRecovery()` were written in every build and read only in a
+  HEALTH build. `cardState()` is in every build.
 - **`E_DIR_FULL` now means only "the directory is at its size limit".** `createFileNew()`,
   `newDirectory()`, `moveFile()` and `setVolumeLabel()` into a directory with no free slot used to return it
   whenever the directory's chain had ended; the directory now grows instead. A caller that
@@ -1234,6 +1275,14 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### New Features
 
+- **`SD_INCLUDE_ADVANCED` holds the bounded controls a product may ship for an out-of-spec
+  card.** `setBusyCeiling()` and `getBusyCeiling()` (2000 to 60000 ms), `setCommandCRCChecking()`
+  and `commandCRCChecking()`, and `setCRCValidation()` with a new reading, `crcValidation()`.
+  Every value they accept is bounded and documented, the default is the safe one, and a setting
+  that gives up a safeguard says what it gives up (a CRC check turned off lets a block damaged on
+  the wire through), which is the flag's admission test. `SD_INCLUDE_ALL` includes it, so it enables nine flags, and
+  `compiledFeatures()` reports it as `SD_FEAT_ADVANCED` (bit 11; bit 10 stays reserved). `tools/run_regression.sh
+  --flags advanced` builds the smoke suite with it alone.
 - **`freeSpaceExact()` counts the FAT; `freeSpace()` returns at once.** `freeSpace()` read
   every FAT sector on every call, about ten seconds on a 64 GB card, while the driver already
   kept the answer to write back to the volume. It now returns the count the driver maintains

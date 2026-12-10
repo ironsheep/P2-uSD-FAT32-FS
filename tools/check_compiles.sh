@@ -4,7 +4,7 @@
 # WHY THIS EXISTS. run_test.sh builds one file at a time, on request, so a file
 # nobody asks for can stop compiling and nothing reports it. Found on the first
 # run: diagnostic-tests/SD_diag_cmd13_capture.spin2 had referenced
-# sd.CW_CMD23_SUPPORTED since v1.8.0 moved that constant to cardCapabilities()
+# sd.CW_CMD23_SUPPORTED since v2.0.0 moved that constant to cardCapabilities()
 # as CC_CMD23_SUPPORTED -- a dead diagnostic, silently, for an entire release.
 #
 # It is also the cheapest check after a compiler upgrade: it says in one pass

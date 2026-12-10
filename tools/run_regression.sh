@@ -66,19 +66,19 @@
 #                            registers   register                 REGISTERS RAW
 #                            speed       speed                    SPEED REGISTERS RAW
 #                            debug       error_handling           DEBUG
-#                            test_hooks  test_hooks               TEST_HOOKS RAW REGISTERS DEBUG
-#                            all         volume, directory, mount, mount_interaction, crc_validation,
+#                            test_hooks  test_hooks               TEST_HOOKS RAW REGISTERS DEBUG ADVANCED
+#                            all        volume, directory, mount, mount_interaction, crc_validation,
 #                                        multiblock, recovery, error_injection, cogcwd, stress
 #                                                                 ALL TEST_HOOKS
-#                            core, health, instrument, demo   the smoke suite only (health has no suite
+#                            core, health, advanced, instrument, demo   the smoke suite only (health has no suite
 #                                        of its own: mount and crc_validation need the raw, debug, speed
 #                                        and hook tiers together and run in 'all')
 #                          A set with an owed feature suite exits non-zero, with the owed suites printed.
 #                          Sets: core, async, defrag, raw, registers, speed (SPEED needs REGISTERS,
 #                          the driver refuses it alone, so the set carries both), health, debug,
-#                          instrument, test_hooks, all (SD_INCLUDE_ALL), demo (the flags
-#                          src/DEMO/SD_demo_shell.spin2 exports: ASYNC, RAW, REGISTERS, DEFRAG,
-#                          HEALTH). A flag build is a user build; it does not combine with the
+#                          advanced, instrument, test_hooks, all (SD_INCLUDE_ALL), demo (the flags
+#                          src/DEMO/SD_demo_shell.spin2 exports: ASYNC, RAW, REGISTERS, SPEED,
+#                          DEFRAG, HEALTH). A flag build is a user build; it does not combine with the
 #                          other knobs or with --layer and --only.
 #   --max-open-files <n>   Builds the suites with -D RT_MAX_OPEN_FILES_<n>, n = 1 or 8; the driver's
 #                          default is 6. A suite honors it when it has an "#ifdef RT_MAX_OPEN_FILES_"
@@ -524,7 +524,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --flags)
             if [[ -z "$2" || "$2" == -* ]]; then
-                echo -e "${RED}Error: --flags requires a set: core, async, defrag, raw, registers, speed, health, debug, instrument, test_hooks, all or demo${NC}"
+                echo -e "${RED}Error: --flags requires a set: core, async, defrag, raw, registers, speed, health, advanced, debug, instrument, test_hooks, all or demo${NC}"
                 exit 1
             fi
             FLAGS_SET="$2"
@@ -641,18 +641,18 @@ while [[ $# -gt 0 ]]; do
             echo "                     build line's flags (the others are listed as owed), built with"
             echo "                     the -D flags of the set (a user build, without STACK_CHECK):"
             echo "                       core         no flag"
-            echo "                       health debug  that flag alone (debug: error_handling too)"
+            echo "                       health advanced debug  that flag alone (debug: error_handling too)"
             echo "                       async        ASYNC + DEBUG + RAW + TEST_HOOKS (async, error_handling suites)"
             echo "                       defrag       DEFRAG + RAW + DEBUG (defrag suite)"
             echo "                       raw          RAW + DEBUG + SPEED + REGISTERS + TEST_HOOKS + INSTRUMENT (raw_sector suite)"
             echo "                       registers    REGISTERS + RAW (register suite)"
             echo "                       speed        SPEED + REGISTERS + RAW (speed suite)"
             echo "                       instrument   INSTRUMENT (implies DEBUG and HEALTH)"
-            echo "                       test_hooks   TEST_HOOKS + RAW + REGISTERS + DEBUG (test_hooks suite)"
+            echo "                       test_hooks   TEST_HOOKS + RAW + REGISTERS + DEBUG + ADVANCED (test_hooks suite)"
             echo "                       all          ALL + TEST_HOOKS (volume, directory, mount, mount_interaction,"
             echo "                                    crc_validation, multiblock, recovery, error_injection,"
             echo "                                    cogcwd, stress)"
-            echo "                       demo         ASYNC + RAW + REGISTERS + DEFRAG + HEALTH, the demo shell's set"
+            echo "                       demo         ASYNC + RAW + REGISTERS + SPEED + DEFRAG + HEALTH, the demo shell's set"
             echo "                     Does not combine with --user-build, --max-open-files, --debug-channels,"
             echo "                     --layer or --only."
             echo "  --max-open-files <n>  BUILD ARM: the handle pool at n slots (1 or 8; the default is 6)."
@@ -854,13 +854,14 @@ if [[ -n "$FLAGS_SET" ]]; then
         registers)   FLAG_SYMBOLS="SD_INCLUDE_REGISTERS SD_INCLUDE_RAW" ;;
         speed)       FLAG_SYMBOLS="SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS SD_INCLUDE_RAW" ;;
         health)      FLAG_SYMBOLS="SD_INCLUDE_HEALTH" ;;
+        advanced)    FLAG_SYMBOLS="SD_INCLUDE_ADVANCED" ;;
         debug)       FLAG_SYMBOLS="SD_INCLUDE_DEBUG" ;;
         instrument)  FLAG_SYMBOLS="SD_INCLUDE_INSTRUMENT" ;;
-        test_hooks)  FLAG_SYMBOLS="SD_INCLUDE_TEST_HOOKS SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_DEBUG" ;;
+        test_hooks)  FLAG_SYMBOLS="SD_INCLUDE_TEST_HOOKS SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_DEBUG SD_INCLUDE_ADVANCED" ;;
         all)         FLAG_SYMBOLS="SD_INCLUDE_ALL SD_INCLUDE_TEST_HOOKS" ;;
-        demo)        FLAG_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_DEFRAG SD_INCLUDE_HEALTH" ;;
+        demo)        FLAG_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_SPEED SD_INCLUDE_DEFRAG SD_INCLUDE_HEALTH" ;;
         *)
-            echo -e "${RED}Error: --flags: unknown set '${FLAGS_SET}'. Sets: core, async, defrag, raw, registers, speed, health, debug, instrument, test_hooks, all, demo${NC}"
+            echo -e "${RED}Error: --flags: unknown set '${FLAGS_SET}'. Sets: core, async, defrag, raw, registers, speed, health, advanced, debug, instrument, test_hooks, all, demo${NC}"
             exit 1
             ;;
     esac
@@ -878,11 +879,12 @@ if [[ -n "$FLAGS_SET" ]]; then
         registers)   SMOKE_SYMBOLS="SD_INCLUDE_REGISTERS" ;;
         speed)       SMOKE_SYMBOLS="SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS" ;;
         health)      SMOKE_SYMBOLS="SD_INCLUDE_HEALTH" ;;
+        advanced)    SMOKE_SYMBOLS="SD_INCLUDE_ADVANCED" ;;
         debug)       SMOKE_SYMBOLS="SD_INCLUDE_DEBUG" ;;
         instrument)  SMOKE_SYMBOLS="SD_INCLUDE_INSTRUMENT" ;;
         test_hooks)  SMOKE_SYMBOLS="SD_INCLUDE_TEST_HOOKS" ;;
         all)         SMOKE_SYMBOLS="SD_INCLUDE_ALL" ;;
-        demo)        SMOKE_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_DEFRAG SD_INCLUDE_HEALTH" ;;
+        demo)        SMOKE_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_SPEED SD_INCLUDE_DEFRAG SD_INCLUDE_HEALTH" ;;
     esac
     SMOKE_DEFS=""
     for _sym in $SMOKE_SYMBOLS; do SMOKE_DEFS="$SMOKE_DEFS -D $_sym"; done

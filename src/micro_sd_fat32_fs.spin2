@@ -17,7 +17,7 @@
 ' To enable optional features, use #pragma exportdef in your top-level file:
 '
 '   Application features:
-'   #pragma exportdef SD_INCLUDE_ASYNC      ' Non-blocking file I/O: startReadHandle, startWriteHandle, isComplete, getResult
+'   #pragma exportdef SD_INCLUDE_ASYNC      ' Non-blocking file I/O: startReadHandle, startWriteHandle, isComplete, getResult, cancelAsync
 '   #pragma exportdef SD_INCLUDE_DEFRAG     ' Defragmentation: fileFragments, compactFile, createFileContiguous
 '
 '   Utility features:
@@ -25,6 +25,7 @@
 '   #pragma exportdef SD_INCLUDE_REGISTERS  ' Card register access (CID/CSD/SCR)
 '   #pragma exportdef SD_INCLUDE_SPEED      ' High-speed mode control (requires SD_INCLUDE_REGISTERS)
 '   #pragma exportdef SD_INCLUDE_HEALTH     ' Card/link health counters and failure forensics (OBSERVE, non-perturbing)
+'   #pragma exportdef SD_INCLUDE_ADVANCED   ' Bounded controls for an out-of-spec card: busy ceiling, command-CRC checking, read-data CRC validation (ALTER, shippable)
 '
 '   Diagnostic features:
 '   #pragma exportdef SD_INCLUDE_DEBUG      ' Debug/diagnostic methods & CRC getters (OBSERVE)
@@ -39,13 +40,25 @@
 '   #pragma exportdef SD_INCLUDE_TEST_HOOKS ' Fault injection (BREAK) + destructive card
 '                                           '   operations (DESTROY) -- never shippable
 '
-'   SD_INCLUDE_INSTRUMENT is the middle of three points on one axis: DEBUG methods
+'   SD_INCLUDE_INSTRUMENT is one of the points on one axis: DEBUG methods
 '   OBSERVE state the driver already computes and are safe to ship; INSTRUMENT methods
-'   ALTER what the driver does (sample edge, streamer phase, busy limits, CMD13 policy,
-'   speed ceiling) and are not; TEST_HOOKS methods BREAK an operation on purpose. A
+'   ALTER what the driver does (sample edge, streamer phase, CMD13 policy, speed ceiling)
+'   and are not; ADVANCED methods ALTER within bounds a product may ship (the busy ceiling,
+'   the CRC checks); TEST_HOOKS methods BREAK an operation on purpose. A
 '   mis-set instrument knob does not raise an error, it corrupts a sector silently --
 '   which is why altering is not on the flag a product may carry. Placement rule and
-'   the two-question test: DOCs/CONDITIONAL-COMPILATION-GUIDE.md.
+'   the observe / alter / break test: DOCs/CONDITIONAL-COMPILATION-GUIDE.md.
+'
+'   SD_INCLUDE_ADVANCED is the one ALTER tier a product MAY ship. Its methods change what
+'   the driver does, but only to let a card that is uncooperative or out of specification
+'   cooperate: setBusyCeiling()/getBusyCeiling(), setCommandCRCChecking()/commandCRCChecking()
+'   and setCRCValidation()/crcValidation(). *** ITS ADMISSION TEST: every value a method in it
+'   accepts is bounded and documented, the default is the safe one, and a value that gives up a
+'   safeguard does so by name and says what it gives up (a CRC check turned off lets a block
+'   damaged on the wire through). *** A knob whose mis-set value corrupts a sector while looking
+'   like an ordinary setting (a sample edge, a streamer phase) is INSTRUMENT, and a diagnostic is
+'   HEALTH or DEBUG, never here. It implies nothing and is implied by
+'   SD_INCLUDE_ALL.
 '
 '   SD_INCLUDE_STACK_CHECK compiles in the worker-stack instrument, and SD_INCLUDE_ALL
 '   does NOT imply it. Its whole cost is on the worker side. Each start() folds the
@@ -97,8 +110,8 @@
 '   OBJ
 '       sd : "micro_sd_fat32_fs"
 '
-' Or define SD_INCLUDE_ALL to include the EIGHT feature tiers below -- ASYNC, DEFRAG, RAW,
-' REGISTERS, SPEED, DEBUG, HEALTH and INSTRUMENT. It does NOT include TEST_HOOKS,
+' Or define SD_INCLUDE_ALL to include the NINE feature tiers below -- ASYNC, DEFRAG, RAW,
+' REGISTERS, SPEED, DEBUG, HEALTH, ADVANCED and INSTRUMENT. It does NOT include TEST_HOOKS,
 ' STACK_CHECK or STACK_REPORT; a program that wants one of those exports
 ' it by name alongside ALL:
 '   #pragma exportdef SD_INCLUDE_ALL
@@ -124,6 +137,9 @@
 #endif
 #ifndef SD_INCLUDE_HEALTH
 #define SD_INCLUDE_HEALTH
+#endif
+#ifndef SD_INCLUDE_ADVANCED
+#define SD_INCLUDE_ADVANCED
 #endif
 #ifndef SD_INCLUDE_INSTRUMENT
 #define SD_INCLUDE_INSTRUMENT
@@ -184,8 +200,8 @@ CON ' ---- Driver Version ----
   '
   ' KEEP IN STEP WITH CHANGELOG.md -- tools/check_doc_version.sh fails the build
   ' gate if the newest changelog heading and these three numbers disagree.
-  DRIVER_VERSION_MAJOR = 1
-  DRIVER_VERSION_MINOR = 8
+  DRIVER_VERSION_MAJOR = 2
+  DRIVER_VERSION_MINOR = 0
   DRIVER_VERSION_PATCH = 0
 
 CON ' ---- Compiled feature set ----
@@ -204,7 +220,7 @@ CON ' ---- Compiled feature set ----
   '      and a literal is an assertion the code never checks.
   '   2. `-D X` on the compile line IS visible to `#ifdef X` in the top file.
   '   3. *** THE DECIDING ONE: this driver resolves its own implication rules with plain
-  '      `#define`s INSIDE ITSELF (see the block above -- ALL implies eight, INSTRUMENT implies
+  '      `#define`s INSIDE ITSELF (see the block above -- ALL implies nine, INSTRUMENT implies
   '      DEBUG, DEBUG implies HEALTH), and a plain `#define` is FILE-LOCAL. A vehicle that
   '      exports INSTRUMENT and then asks `#ifdef SD_INCLUDE_DEBUG` is told "absent" while
   '      this file is compiling DEBUG in -- the answer comes back backwards.
@@ -227,6 +243,8 @@ CON ' ---- Compiled feature set ----
   SD_FEAT_TEST_HOOKS    = 1 << 8
   SD_FEAT_STACK_CHECK   = 1 << 9
   ' Bit 10 is unassigned and reserved: never reuse it, so a recorded mask keeps its meaning.
+  SD_FEAT_ADVANCED      = 1 << 11
+  ' Bit 12 is unassigned and reserved: never reuse it, so a recorded mask keeps its meaning.
 
 #ifdef SD_INCLUDE_ASYNC
   FEAT_IN_ASYNC         = SD_FEAT_ASYNC
@@ -278,11 +296,16 @@ CON ' ---- Compiled feature set ----
 #else
   FEAT_IN_STACK_CHECK   = 0
 #endif
+#ifdef SD_INCLUDE_ADVANCED
+  FEAT_IN_ADVANCED      = SD_FEAT_ADVANCED
+#else
+  FEAT_IN_ADVANCED      = 0
+#endif
 
   ' One line on purpose: "..." continuation is used in this file only inside debug() calls,
   ' and there is no precedent for it in a CON expression. An unverified syntax risk in the one
   ' constant that identifies the build is not worth the tidier formatting.
-  SD_COMPILED_FEATURES = FEAT_IN_ASYNC | FEAT_IN_DEFRAG | FEAT_IN_RAW | FEAT_IN_REGISTERS | FEAT_IN_SPEED | FEAT_IN_HEALTH | FEAT_IN_DEBUG | FEAT_IN_INSTRUMENT | FEAT_IN_TEST_HOOKS | FEAT_IN_STACK_CHECK
+  SD_COMPILED_FEATURES = FEAT_IN_ASYNC | FEAT_IN_DEFRAG | FEAT_IN_RAW | FEAT_IN_REGISTERS | FEAT_IN_SPEED | FEAT_IN_HEALTH | FEAT_IN_DEBUG | FEAT_IN_INSTRUMENT | FEAT_IN_TEST_HOOKS | FEAT_IN_STACK_CHECK | FEAT_IN_ADVANCED
 
 CON ' flags
   F_NEWDIR   = decod 1
@@ -830,8 +853,8 @@ CON ' status-check skip flags -- which transfers were not verified by the card's
   ' (CW_CMD13_UNRELIABLE). A bit is set by the call that skipped its check and cleared by the
   ' next call at the same site that made it.
   SU_NONE              = $00                                                  ' No transfer is known to have skipped its status check
-  SU_READ_SECTOR       = $01                                                  ' The last single-sector read from the card skipped its status check
-  SU_READ_SECTORS      = $02                                                  ' The last multi-sector read skipped its status check
+  ' Bit $01 is not used: a single-sector read sends no CMD13, so it has no check to skip.
+  SU_READ_SECTORS     = $02                                                  ' The last multi-sector read skipped its status check
   SU_WRITE_SECTOR      = $04                                                  ' The last single-sector write was accepted but its status check was skipped
   SU_WRITE_SECTORS     = $08                                                  ' The last multi-sector write was accepted but its status check was skipped
   SU_WRITE_REJECTED    = $10                                                  ' A rejected single-sector write skipped the status check that names the cause (the rejection is still reported)
@@ -1536,9 +1559,8 @@ DAT  ' ---- Singleton Control ----
         ' the card was in high-speed mode.
         '
         ' Declared unconditionally although only [SD_INCLUDE_SPEED] code can set it:
-        ' isHighSpeedActive() is compiled in every build, and in a build without the
-        ' speed feature this stays 0 forever -- correct by construction, since there
-        ' is then no way into high-speed mode at all.
+        ' in a build without the speed feature this stays 0 forever -- correct by
+        ' construction, since there is then no way into high-speed mode at all.
         hs_mode_active                          LONG    0                        ' TRUE while the card is in CMD6 high-speed mode
         ' The read streamer's delay while High-Speed is in use, chosen at entry by
         ' do_attempt_high_speed() and read by effectiveAlignDelay(): a positive value is the delay in
@@ -1668,6 +1690,8 @@ DAT  ' ---- Singleton Control ----
         reply_fault_count                       LONG    0                        ' Things noted since the last init
         preselect_busy_waits                    LONG    0                        ' Commands that found the line busy in the byte before them and waited for it (since the last init)
         busy_late_starts                        LONG    0                        ' Busy waits whose line read released before it read held (since the last init): getBusyLateStarts()
+        stop_reply_shifts                       LONG    0                        ' CMD12 stops whose reply was found off the byte grid (since the last init): getStopReplyShifts()
+        stop_reply_last_shift                   LONG    0                        ' The bit offset of the last such reply (1..4)
 #endif
 #ifdef SD_INCLUDE_DEBUG
         cmd13_pre_capture                     BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
@@ -1678,9 +1702,12 @@ DAT  ' ---- Singleton Control ----
         ' WAIT RECORDS AND RECOVERY COUNTS. Read by getLongestWaitMs(), getLastWaitMs(),
         ' getOverSpecCount(), getRecoveryCounts(), getRecoveryDetail() and getLastRecovery(),
         ' which run on the caller's cog, so they are DAT and not worker state. start() and
-        ' clearWaitRecords() zero them. They are written by the worker only, and never HEALTH-gated: a
-        ' field run records its longest waits whatever the build.
+        ' clearWaitRecords() zero them. They are written by the worker only. Only HEALTH reads
+        ' them, so the fields and every write to them exist only in a HEALTH build; the five
+        ' that the driver's own logic or a TEST_HOOKS method reads (hand_back_status,
+        ' hand_back_cmd0_r1, busy_ceiling_now, episode_ct and episode_ms) are in every build.
                                                 ALIGNL
+#ifdef SD_INCLUDE_HEALTH
         longest_wait_ms                         LONG    0[WC_COUNT]              ' The longest wait of each class, whole milliseconds
         last_wait_ms                            LONG    0[WC_COUNT]              ' The last wait of each class, whole milliseconds
         over_mark                               LONG    0[WC_COUNT]              ' Waits of each class that ran past the specification's maximum (the class's mark)
@@ -1701,8 +1728,9 @@ DAT  ' ---- Singleton Control ----
         last_recovery_step                      LONG    0                        ' The RIF_* step it ended at, RIF_NONE when it was proven
         last_recovery_result                    LONG    0                        ' Its status
         last_recovery_hs                        LONG    0                        ' What the high-speed restore returned: SUCCESS, HS_RESTORE_NOT_RUN, or applyHighSpeed()'s failure code
-        hand_back_cmd0_r1                       LONG    -1                       ' The R1 the hand-back's CMD0 drew: -1 when it drew none or was not sent
-        hand_back_status                        LONG    HAND_BACK_NOT_RUN       ' What the last stop() hand-back ended as: SUCCESS, the first failing step's code, or HAND_BACK_NOT_RUN before the session's first stop()
+#endif
+        hand_back_cmd0_r1                       LONG    -1                       ' The R1 the hand-back's CMD0 drew: -1 when it drew none or was not sent. In every build because getTestHandBackCmd0R1() reads it in a TEST_HOOKS-only build
+        hand_back_status                      LONG    HAND_BACK_NOT_RUN       ' What the last stop() hand-back ended as: SUCCESS, the first failing step's code, or HAND_BACK_NOT_RUN before the session's first stop()
         busy_ceiling_now                         LONG    BUSY_CEILING_MS          ' The ceiling of the write, stop, preselect and hand-back busy waits, in milliseconds (setBusyCeiling())
         episode_ct                              LONG    0                        ' GETCT() at the last whole millisecond counted of this command's recovery budget
         episode_ms                              LONG    0                        ' Whole milliseconds of that budget spent
@@ -2176,8 +2204,8 @@ DAT  ' ---- Singleton Control ----
         id_degraded                             BYTE    FALSE                    ' The last identification used a default: the CSD's TRAN_SPEED decoded to 0 Hz and the 25 MHz default stayed (getLastInitProbe() bit 2)
         card_sector_count                       LONG    0                        ' User-area capacity in sectors, from the CSD at init; 0 = not known (see pastCardEnd())
         card_read_timeout_ms                    LONG    100                      ' Read timeout in ms (from CSD or spec default)
-#ifdef SD_INCLUDE_INSTRUMENT
-        card_write_timeout_ms                   LONG    0                        ' Override of the WRITE busy ceiling alone, in ms (debugSetWriteTimeout()); 0 = no override, the class's ceiling applies
+#ifdef SD_INCLUDE_REGISTERS
+        card_write_timeout_ms                   LONG    250                      ' The card's write timeout in ms, from its CSD (Physical Layer 4.6.2.2): getWriteTimeout() reads it; the driver's own write wait runs to the busy ceiling
 #endif
         ' BUSY-DURATION INSTRUMENTATION. Two LONGs, ZERO bus time --
         ' they record what waitBusyLine() already observes, so the card's real busy
@@ -2272,8 +2300,9 @@ DAT  ' ---- Singleton Control ----
         ' UNGATED on every sector read, so gating it -- the obvious step for anything
         ' wearing the diag_ prefix -- would silently disable CRC validation in
         ' production. Like crc_sent, crc_calc, crc_recv and cmd_r1_ms, it carries no
-        ' prefix that would make it look safe to gate. Its one WRITE is still behind
-        ' SD_INCLUDE_INSTRUMENT (setCRCValidation); production runs on this initialiser.
+        ' prefix that would make it look safe to gate. Its one WRITE is behind
+        ' SD_INCLUDE_ADVANCED (setCRCValidation), and crcValidation() reads it there;
+        ' production runs on this initialiser.
         crc_enabled                             BYTE    1                        ' CRC validation enabled (1=on, 0=off)
 
         ' WRITE DIAGNOSTICS (set by writeSector, readable from any cog)
@@ -2428,7 +2457,9 @@ DAT  ' ---- Singleton Control ----
         ' (test_force_stop_reply_token). Not set aside by quietTestHooks().
         test_force_token_in_block               LONG    -1                       ' The byte handed in place of the token ($10..$FD; -1 = disarmed; one-shot)
         test_force_stop_reply_token             LONG    0                        ' TRUE: the next read stop's reply slot reads as a start token (one-shot; armed by the hook above)
-        test_cmd12_blocks_drained               LONG    0                        ' Read stops that met a start token in their reply slot and clocked the card's block out, since load
+        test_force_stop_bytes                   LONG    0[2]                     ' The two bytes the next read stop's reply wait is handed in place of the card's own (setTestForceStopReplyBytes())
+        test_force_stop_bytes_left              LONG    0                        ' How many of them are still to be handed: 2 armed, 1 after the first (one-shot; 0 = disarmed)
+        test_cmd12_blocks_drained               LONG    0                       ' Read stops that met a start token in their reply slot and clocked the card's block out, since load
         test_force_wcrc_after                   LONG    0                        ' Multi-block blocks still to be sent before the one whose CRC-16 goes out inverted: counts down per block, the block that takes it to 0 is corrupted (0 = disarmed)
         test_force_cmd13_r1                     LONG    -1                       ' Substitute the R1 of the post-transfer CMD13 -- sendCmd13Transaction() hand-rolls its wire transaction, so the ordinary R1 hook cannot reach it (-1 = disarmed)
         test_force_cmd13_status                 LONG    0                        ' The STATUS byte to substitute alongside it
@@ -2660,7 +2691,7 @@ DAT  ' ---- Singleton Control ----
         ' formatted at each call site so every consumer prints it identically.
         ' tools/check_doc_version.sh checks this string against the three constants
         ' and against the newest CHANGELOG.md heading.
-        str_driver_version                      BYTE    "1.8.0", 0
+        str_driver_version                      BYTE    "2.0.0", 0
 
 CON ' ---- Lifecycle ----
 
@@ -2693,7 +2724,7 @@ PUB compiledFeatures() : featureMask
 '' intervals that window measures.
 ''
 '' *** THE CONSUMER CANNOT COMPUTE THIS AND MUST NOT TRY. *** This driver resolves its own
-'' feature implications with plain #defines inside itself -- ALL implies eight, INSTRUMENT
+'' feature implications with plain #defines inside itself -- ALL implies nine, INSTRUMENT
 '' implies DEBUG, DEBUG implies HEALTH -- and a plain #define is FILE-LOCAL. A vehicle that
 '' exports INSTRUMENT and then asks `#ifdef SD_INCLUDE_DEBUG` is told "absent" while this
 '' file is compiling DEBUG in. The mask is built after the implication block, so it reports
@@ -2711,7 +2742,7 @@ PUB compiledFeatures() : featureMask
   featureMask := SD_COMPILED_FEATURES
 
 PUB driverVersionString() : p_version
-'' Report this driver's version as printable text, e.g. "1.8.0".
+'' Report this driver's version as printable text, e.g. "2.0.0".
 ''
 '' The companion to driverVersion() for the common case -- printing a banner.
 ''
@@ -2898,8 +2929,8 @@ PUB stop() : status | me, bAlive, data, sess
 '' that does not read $FF (the card still holds its line, and only removing power clears it);
 '' ends what the card may still be doing, when its state is not CST_READY (the end-the-card
 '' step of the theory guide); selects the card and waits out its busy, as every write's end does (to
-'' at most the busy ceiling, getBusyCeiling(), of its own wait class, whatever
-'' debugSetWriteTimeout() set), and raises CS with one byte clocked; sends CMD59(0) as above;
+'' at most the busy ceiling of its own wait class, 2000 ms unless setBusyCeiling() changed it),
+'' and raises CS with one byte clocked; sends CMD59(0) as above;
 '' sends CMD0 (GO_IDLE_STATE: the card enters the idle state on CMD0, Physical Layer 7.2.7; in
 '' SPI mode CMD0 does not leave SPI mode, 7.2.1) and accepts an R1 of exactly $01; clocks 16
 '' times with CS high and MOSI high; and clears the SCK, MOSI and MISO smart-pin modes. Then
@@ -3419,7 +3450,7 @@ PUB openFileRead(p_path) : handle | status
 ''
 '' A name that is not an 8.3 name (more than 8 characters before the dot, more than 3 after
 '' it, a second dot) is not on the card: it returns E_FILE_NOT_FOUND. It is never shortened to
-'' the entry it begins like, as releases before v1.8.0 did. The same holds for every call
+'' the entry it begins like, as releases before v2.0.0 did. The same holds for every call
 '' that takes a name to look up (openFileWrite(), changeDirectory(), deleteFile(),
 '' rename()'s old name, moveFile()). In every such path a "." component names the directory
 '' the path has reached ("./LOG.TXT" is LOG.TXT in the working directory), so "." itself
@@ -4379,7 +4410,7 @@ PUB deleteFile(name_ptr) : status
 ''
 '' *** A PROTECTED ENTRY RETURNS E_FILE_PROTECTED, NEVER E_FILE_NOT_FOUND. *** "No such
 '' file" and "refused" call for opposite responses, so code that treats E_FILE_NOT_FOUND
-'' as "nothing to do" must not see a refusal as that. (Releases before v1.8.0 returned
+'' as "nothing to do" must not see a refusal as that. (Releases before v2.0.0 returned
 '' E_FILE_NOT_FOUND here.) The volume label is the exception: the name search never finds it,
 '' so its name returns E_FILE_NOT_FOUND, as for every other call.
 ''
@@ -4712,7 +4743,7 @@ PUB setDate(year, month, day, hour, minute, second) : status | ctRef
 '' rate it was set to at the next driver call (before that call talks to the card) and as an idle
 '' flush starts, so no exchange that begins after the change runs the bus above that rate. At a
 '' lower clock the half-period's floor of 4 system clocks can leave the bus below it
-'' (getSPIFrequency() reads the rate in force once the worker has followed). A rate the mount
+'' (getSPIFrequency(), in an SD_INCLUDE_SPEED build, reads the rate in force once the worker has followed). A rate the mount
 '' chose by probing the card (the SCK ceiling probe of a card that sends no data CRC) is not
 '' probed again: the bus keeps that rate as its target and stays at or below it, at a
 '' half-period the probe did not try until the next mount(). An exchange with the
@@ -5654,7 +5685,7 @@ PUB cardWarnings() : warning_flags
 '' the first byte with bit 7 clear as the R1 and passes the others over. getLastReplyFault()
 '' [SD_INCLUDE_HEALTH] records the byte, the command and how often it occurs.
 ''
-'' *** CHANGED IN v1.8.0: this no longer reports CMD23 support. *** It used to return one
+'' *** CHANGED IN v2.0.0: this no longer reports CMD23 support. *** It used to return one
 '' bitmask of warnings AND capabilities, so CW_CMD23_SUPPORTED -- which is GOOD news --
 '' arrived through a method named "warnings" and an application displaying the result had
 '' no way to tell an advisory from a feature. Capabilities moved to cardCapabilities()
@@ -5677,7 +5708,6 @@ PUB lastStatusUnverified() : sites
 '' Such a transfer returns SUCCESS, because the card reported nothing wrong, but it was not
 '' verified; this says so.
 ''
-''   SU_READ_SECTOR    ($01) - the last single-sector read from the card
 ''   SU_READ_SECTORS   ($02) - the last multi-sector read
 ''   SU_WRITE_SECTOR   ($04) - the last single-sector write
 ''   SU_WRITE_SECTORS  ($08) - the last multi-sector write
@@ -5693,9 +5723,8 @@ PUB lastStatusUnverified() : sites
 '' except SU_READ_SECTORS after a multi-block read that delivered every sector but whose CMD12
 '' stop the card did not confirm (getLastCMD18FailPath() [SD_INCLUDE_HEALTH] 3,
 '' readSectorsRaw()), on either the CMD12 or the CMD23 path: that read sends no CMD13 on any card.
-'' On a card with CW_CMD13_UNRELIABLE the sector reads the mount makes itself (the
-'' boot-record reads and the SCK ceiling probe's reads) skip their check too, so straight after
-'' a mount SU_READ_SECTOR is already set there: it describes those reads, not a read of yours.
+'' A single-sector read sends no CMD13 on any card, so it has no bit here: a block whose start
+'' token arrived and whose CRC-16 passed is a complete read (Physical Layer 7.3.3.3).
 ''
 '' A pure accessor: it issues no command and leaves ERROR() as it was. It reports the driver as a
 '' whole, not the calling cog, so with several cogs using the driver read it straight after the
@@ -5778,9 +5807,10 @@ PUB volumeFlagsAtMount() : volFlags
     return E_NOT_MOUNTED
   volFlags := vol_flags_mount
 
+#ifdef SD_INCLUDE_ADVANCED
 PUB setCommandCRCChecking(enabled) : status | crc_arg
-'' Turn the CARD's own CRC checking on or off -- of the CRC-7 this driver sends with every
-'' command frame AND of the CRC-16 it sends after every block of WRITE data.
+'' [SD_INCLUDE_ADVANCED] Turn the CARD's own CRC checking on or off -- of the CRC-7 this driver
+'' sends with every command frame AND of the CRC-16 it sends after every block of WRITE data.
 ''
 '' *** THE NAME SAYS "COMMAND", BUT THE SWITCH COVERS WRITE DATA TOO, AND THAT IS THE HALF
 '' THAT MATTERS MOST. *** CMD59 (CRC_ON_OFF) is the only CRC switch the spec provides in
@@ -5824,7 +5854,7 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' init commands only.
 ''
 '' *** THIS IS NOT setCRCValidation(), AND THE TWO CONTROL OPPOSITE DIRECTIONS. *** That
-'' one is a characterization knob [SD_INCLUDE_INSTRUMENT]: it controls the HOST checking
+'' one is also an [SD_INCLUDE_ADVANCED] control: it controls the HOST checking
 '' the CRC-16 the CARD sends with READ DATA. This one controls the CARD checking the
 '' CRCs the HOST sends -- with every COMMAND and with WRITE DATA. Different direction,
 '' different checker. Neither implies the other and turning one off does not touch the
@@ -5923,7 +5953,7 @@ PUB commandCRCChecking() : bEnabled
 '' @returns bEnabled - TRUE if CMD59(1) is in force, FALSE otherwise
 
   bEnabled := cmd_crc_on ? TRUE : FALSE
-
+#endif
 
 PUB checkStackGuard() : bIntact | idx
 '' Report whether the worker stack's byte guard is intact: the STACK_GUARD_LONGS longs of
@@ -6241,10 +6271,9 @@ PUB cardSizeSectors() : sectorCount | status, data
       sectorCount := data                               ' Same rule as readHandle: completed commands only
     DEBUG[CH_API]("  [cardSizeSectors] ", udec(sectorCount), " sectors")
 
-PUB testCMD13() : r2_response | r1, status, cmd_status, data
-'' TEST ONLY: Send CMD13 and return raw R2 response.
+PUB readCardStatusRaw() : r2_response | r1, status, cmd_status, data
+'' Send CMD13 (SEND_STATUS) and return the raw R2 response: the card's R1 and its STATUS byte.
 '' Routes through worker cog which owns the SPI pins.
-'' NOTE: This is a diagnostic method - not for normal operation.
 ''
 '' The word is R1 << 8 | STATUS. With no worker running it returns $FFFF and sets ERROR() to
 '' E_NOT_MOUNTED. The worker reports SUCCESS in ERROR() for every R2 it receives, an error R2
@@ -6278,7 +6307,7 @@ PUB testCMD13() : r2_response | r1, status, cmd_status, data
     status := r2_response & $FF
 
     ' Log detailed results
-    DEBUG[CH_STATUS]("  [testCMD13] R1=", uhex_byte_(r1), " STATUS=", uhex_byte_(status), " -> R2=", uhex_word_(r2_response))
+    DEBUG[CH_STATUS]("  [readCardStatusRaw] R1=", uhex_byte_(r1), " STATUS=", uhex_byte_(status), " -> R2=", uhex_word_(r2_response))
     if r1 <> 0
       DEBUG[CH_STATUS]("    R1 errors:")
       if r1 & $40
@@ -6458,7 +6487,7 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 ''
 '' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
 '' for is in your buffer and validated; anything else is the negative error code, the same
-'' shape readHandle() uses. Before v1.8.0 this returned the validated count even on
+'' shape readHandle() uses. Before v2.0.0 this returned the validated count even on
 '' failure -- a caller comparing it to the requested count saw a full count and never
 '' learned the transfer had failed. It does not do that anymore.
 ''
@@ -6512,7 +6541,7 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
 '' for reached the card and was programmed (for a write ending on the card's last sector, see
 '' below: one report there means only that the card accepted every block); anything else is
-'' the negative error code, the same shape readHandle() uses. Before v1.8.0 this returned the
+'' the negative error code, the same shape readHandle() uses. Before v2.0.0 this returned the
 '' written count even on failure -- a caller comparing it to the requested count saw a full
 '' count and never learned the write had failed. It does not do that anymore.
 ''
@@ -6609,7 +6638,7 @@ PUB lastRawSectorCount() : sectorCount
 '' Get the sector count from the calling cog's LAST readSectorsRaw()/writeSectorsRaw() call.
 '' Each cog has its own count: another cog's raw call never changes it.
 ''
-'' Those two methods now return a STATUS, not a count (v1.8.0 breaking change), so this is
+'' Those two methods now return a STATUS, not a count (v2.0.0 breaking change), so this is
 '' how the validated/written count reaches you when the call failed. On SUCCESS it equals
 '' the count you asked for; on failure it is the sectors that validated (read) or that the
 '' card acknowledged and programmed with your bytes (write) before the transfer stopped, leaving
@@ -7199,6 +7228,7 @@ PUB setSPISpeed(freq) : actual_hz | status, data
 
 #endif
 
+#ifdef SD_INCLUDE_SPEED
 PUB getSPIFrequency() : hz
 '' Get current SPI clock frequency in Hz.
 ''
@@ -7209,7 +7239,9 @@ PUB getSPIFrequency() : hz
 '' @returns hz - Current SPI clock frequency in Hz, rounded up to a whole Hz
 
   hz := spi_freq
+#endif
 
+#ifdef SD_INCLUDE_REGISTERS
 PUB getCardMaxSpeed() : hz
 '' Get card's reported maximum speed from CSD TRAN_SPEED field.
 ''
@@ -7244,29 +7276,24 @@ PUB getReadTimeout() : ms
   ms := card_read_timeout_ms
 
 PUB getWriteTimeout() : ms
-'' Get the write timeout this driver actually applies, in milliseconds: the busy ceiling
-'' (BUSY_CEILING_MS, 2000, unless setBusyCeiling() changed it), the same for every card class.
+'' Get the card's write timeout from its CSD, in milliseconds (Physical Layer 4.6.2.2):
+'' SDHC 250 ms; SDXC 500 ms (the longest busy that section allows an SDXC card; a card with a
+'' capacity above 32 GB); SDSC 100 times the typical program time (the read access time times
+'' 2 to the power R2W_FACTOR) or 250 ms, whichever is lower. The read access time here is TAAC
+'' alone, in whole milliseconds and at least 1: NSAC, a count of clocks, is not counted.
 ''
-'' *** SIZING A WINDOW: THE SPEC VALUE IS 250 ms (500 ms ON AN SDXC CARD), BUT THE DRIVER DOES
-'' NOT USE IT. *** It uses four times the 500 ms an SDXC card may stay busy (Physical Layer
-'' 4.6.2.2), and bounded: a ceiling that is never raised above 60000 ms by setBusyCeiling().
-''
-'' Cost: none on healthy traffic, where a write's busy period is typically about 1 ms and
-'' at worst tens of ms. It bites only on failing writes, where the caller stalls up to the
-'' ceiling before the card is declared to need a power cycle.
-''
-'' In a build with SD_INCLUDE_INSTRUMENT, debugSetWriteTimeout()'s value is reported while one is set.
+'' *** THIS IS THE CARD'S FIGURE, NOT THE DRIVER'S WAIT. *** The driver's own wait for a write to
+'' finish runs to the busy ceiling, 2000 ms unless setBusyCeiling() changed it (SD_INCLUDE_ADVANCED),
+'' four times the 500 ms an SDXC card may stay busy and the same for every card class. Read the
+'' ceiling with getBusyCeiling(). Before any CSD has been read it returns 250; when a CSD could
+'' not be read it returns the same default.
 ''
 '' A pure accessor: it issues no command, leaves ERROR() as it was, and answers with the
-'' worker stopped.
+'' worker stopped. The value is kept from the last mount() or initCardOnly().
 ''
-'' @returns ms - Write timeout in milliseconds, as applied
+'' @returns ms - The card's write timeout in milliseconds
 
-#ifdef SD_INCLUDE_INSTRUMENT
-  ms := (card_write_timeout_ms > 0) ? card_write_timeout_ms : busy_ceiling_now
-#else
-  ms := busy_ceiling_now
-#endif
+  ms := card_write_timeout_ms
 
 PUB eraseBlockSectors() : sectors
 '' Get the CSD SECTOR_SIZE field plus one, as a number of 512-byte sectors. This is the
@@ -7293,7 +7320,9 @@ PUB eraseBlockSectors() : sectors
 ''                    parsed, which is the previous card's if this card's CSD could not be read.
 
   sectors := card_erase_block_sectors
+#endif
 
+#ifdef SD_INCLUDE_SPEED
 PUB isHighSpeedActive() : bActive
 '' Check whether the CARD is in CMD6 high-speed mode -- entered by a verified
 '' attemptHighSpeed(), left by a later setSPISpeed() or by unmount() (each sends the CMD6
@@ -7308,11 +7337,10 @@ PUB isHighSpeedActive() : bActive
 '' sysclks while high-speed mode was genuinely active. Use getSPIFrequency() for
 '' the clock; use this for the mode.
 ''
-'' Always FALSE in a build without [SD_INCLUDE_SPEED] -- there is no way in.
-''
 '' @returns bActive - TRUE if the card is in high-speed mode
 
   bActive := hs_mode_active
+#endif
 
 CON ' ---- Debug / Diagnostics [SD_INCLUDE_DEBUG] ----
 
@@ -7427,6 +7455,7 @@ PUB getWriteBusyExpired() : bExpired
 '' @returns bExpired - TRUE when the last write's busy wait ran out, FALSE otherwise
 
   bExpired := write_busy_expired <> 0
+#endif
 
 PUB cardState() : state, reason
 '' Get the driver's record of the card's state and why the card is in it.
@@ -7450,6 +7479,7 @@ PUB cardState() : state, reason
   state := card_state
   reason := card_state_reason
 
+#ifdef SD_INCLUDE_HEALTH
 PUB getRecoveryCounts() : proven, failed, retried
 '' Get how many recoveries the driver has made since start(), and how many operations it repeated.
 '' A pure accessor: it issues no command and leaves ERROR() as it was. clearWaitRecords() zeroes them.
@@ -7547,9 +7577,11 @@ PUB lastHandBackStatus() : status
 '' @returns status - SUCCESS, a negative code, or HAND_BACK_NOT_RUN
 
   status := hand_back_status
+#endif
 
+#ifdef SD_INCLUDE_ADVANCED
 PUB getBusyCeiling() : ms
-'' Get the ceiling of the write, stop, preselect and hand-back busy waits, in milliseconds
+'' [SD_INCLUDE_ADVANCED] Get the ceiling of the write, stop, preselect and hand-back busy waits, in milliseconds
 '' (BUSY_CEILING_MS unless setBusyCeiling() changed it). A pure accessor: it issues no command and
 '' leaves ERROR() as it was.
 ''
@@ -7558,7 +7590,7 @@ PUB getBusyCeiling() : ms
   ms := busy_ceiling_now
 
 PUB setBusyCeiling(ms) : status
-'' Set the ceiling of the write, stop, preselect and hand-back busy waits, in milliseconds. A busy
+'' [SD_INCLUDE_ADVANCED] Set the ceiling of the write, stop, preselect and hand-back busy waits, in milliseconds. A busy
 '' that reaches it with the line still held leaves the card in CST_NEEDS_POWER_CYCLE. The default
 '' is BUSY_CEILING_MS (2000, four times the 500 ms an SDXC card may stay busy); a lower ceiling
 '' could declare a compliant card dead, so the range is BUSY_CEILING_MIN_MS to BUSY_CEILING_MAX_MS.
@@ -7576,7 +7608,9 @@ PUB setBusyCeiling(ms) : status
   if ms < BUSY_CEILING_MIN_MS OR ms > BUSY_CEILING_MAX_MS
     return set_error(E_INVALID_PARAM)                   ' sets nothing
   status, _ := send_command(CMD_SET_BUSY_CEILING, ms, 0, 0)
+#endif
 
+#ifdef SD_INCLUDE_HEALTH
 PUB clearWaitRecords() : status
 '' Zero the wait records and the recovery counts (the arrays and counts getLongestWaitMs(),
 '' getLastWaitMs(), getOverSpecCount(), getRecoveryCounts() and getRecoveryDetail() report, and the
@@ -7635,6 +7669,30 @@ PUB getBusyLateStarts() : count
 '' @returns count - Busy waits since the last init whose line read released before it read held
 
   count := busy_late_starts
+
+PUB getStopReplyShifts() : count, lastShift
+'' Get how many CMD12 stops since the last init had a reply that began off the byte grid, and
+'' how far off the last one was. A card of this kind sends its R1 a few bits after a byte
+'' boundary: the byte that carries its first bits has bit 7 set, as the idle line does, and
+'' the R1 is the seven bits that follow the first 0 bit. The driver reads the stop's reply from
+'' that first 0 bit, so last_cmd12_r1 (getLastCMD12R1()) holds the realigned R1, and the raw
+'' bytes stay in the capture (getLastCMD12Capture()). A byte pair is taken as a shifted reply
+'' only when the shift is one to four bits and the byte after it is all ones from where the
+'' reply ends, the line having returned to idle; any other pair is read as before, the first
+'' byte passed over.
+''
+'' Realigning the reply changes what is read, not how the stop is judged: a stop is confirmed
+'' by the same rule as before, an R1 of exactly $00 or $04 and a status check after it. Only
+'' the CMD12 stop of a read is read this way.
+''
+'' initCard() clears it, so after a mount() it describes that card's session. A pure accessor:
+'' it issues no command.
+''
+'' @returns count - Stops since the last init whose reply was found off the byte grid
+'' @returns lastShift - The bit offset of the last such reply, 1 to 4 (0 when there has been none)
+
+  count := stop_reply_shifts
+  lastShift := stop_reply_last_shift
 #endif
 #ifdef SD_WRITE_TRACE
 
@@ -7702,7 +7760,7 @@ PUB getCmdPreselectByte() : value, op
 '' the reply, not this byte: it is read before the forge is looked at.
 ''
 '' It describes the LAST cmd() call only, and the next cmd() call replaces it. No CMD13 goes
-'' through cmd(): every CMD13 (testCMD13() and the status check after a write or a read) sends
+'' through cmd(): every CMD13 (readCardStatusRaw() and the status check after a write or a read) sends
 '' its own frame, so it leaves this byte as it was and op never reads 13. For a CMD13's own
 '' bytes use getLastCMD13PreCapture(). After a writeSector() the last cmd() is that write's
 '' CMD24 (its final attempt's, if it was re-sent); compare op with CMD24 before reading this
@@ -8173,7 +8231,8 @@ PUB getLastUnconfirmedStop(p_cap, p_pre) : count, r1, outcome, stops
 '' @returns count - Bytes captured through R1, as getLastCMD12Capture() counts them
 '' @returns r1 - The R1 the stop read
 '' @returns outcome - The stop's outcome: 0 ok, 1 no R1, 2 R1 error bits, 3 busy timeout
-'' @returns stops - Stops not confirmed since start() or clearWaitRecords()
+'' @returns stops - Stops not confirmed since start() or, in a build with SD_INCLUDE_HEALTH,
+''                 clearWaitRecords()
 
   bytemove(p_cap, @unconf_stop_capture, 16)
   bytemove(p_pre, @unconf_stop_pre, 7)
@@ -8510,7 +8569,7 @@ PUB debugGetEffectiveAlignDelay() : delay
 
 #endif
 #ifdef SD_INCLUDE_HEALTH
-PUB debugGetWriteRefusedCount() : count
+PUB getWriteRefusedCount() : count
 '' How many times storeSector()'s metadata-region floor refused a write.
 ''
 '' THIS MUST BE ZERO IN ANY PASSING RUN. The floor is a correct-by-construction
@@ -8518,20 +8577,20 @@ PUB debugGetWriteRefusedCount() : count
 '' volume's boot sector, which would have corrupted filesystem metadata -- LBA 0 being
 '' the MBR and the whole volume with it.
 ''
-'' Pair with debugGetWriteRefusedSector(). Together they separate two causes of damage at LBA 0:
+'' Pair with getWriteRefusedSector(). Together they separate two causes of damage at LBA 0:
 '' if this is non-zero the address was COMPUTED wrong; if it stays zero and LBA 0 is
 '' damaged again, the address was corrupted ON THE WIRE.
 ''
 '' @returns count - Number of refusals since load (0 = the floor never fired)
   count := diag_write_refused_count
 
-PUB debugGetWriteRefusedSector() : sector
+PUB getWriteRefusedSector() : sector
 '' The last sector storeSector()'s metadata-region floor refused, or -1 if it never fired.
 ''
-'' @returns sector - Refused sector number, or -1 when debugGetWriteRefusedCount() is 0
+'' @returns sector - Refused sector number, or -1 when getWriteRefusedCount() is 0
   sector := diag_write_refused_sector
 
-PUB debugGetStatusChecksSkipped() : count
+PUB getStatusChecksSkipped() : count
 '' DIAGNOSTIC ONLY: how many times post-write status verification was SKIPPED.
 ''
 '' checkCardStatus() sends CMD13, which Physical Layer 7.2.4 names as the only way
@@ -8552,10 +8611,10 @@ PUB debugGetStatusChecksSkipped() : count
 
   count := status_checks_skipped
 
-PUB debugGetLastBusyMs() : ms
+PUB getLastBusyMs() : ms
 '' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted.
 ''
-'' *** READ debugGetLastBusyTimedOut() BEFORE INTERPRETING THIS. *** If the period
+'' *** READ getLastBusyTimedOut() BEFORE INTERPRETING THIS. *** If the period
 '' ended at the ceiling this is the CEILING, not the card's busy time -- we stopped
 '' asking, so the card's real duration is unknown and strictly greater. Reporting
 '' it as a busy time would be the exact error this instrumentation exists to end.
@@ -8569,10 +8628,10 @@ PUB debugGetLastBusyMs() : ms
 
   ms := last_busy_ms
 
-PUB debugGetLastBusyPolls() : polls
+PUB getLastBusyPolls() : polls
 '' DIAGNOSTIC ONLY: MISO poll count across the most recent write busy period.
 ''
-'' Cross-checks debugGetLastBusyMs() against a second, independent quantity: at a
+'' Cross-checks getLastBusyMs() against a second, independent quantity: at a
 '' known SPI rate the polls imply a duration, so a disagreement between the two
 '' means one of them is measuring something else.
 ''
@@ -8580,11 +8639,11 @@ PUB debugGetLastBusyPolls() : polls
 
   polls := last_busy_polls
 
-PUB debugGetLastBusyTimedOut() : timedOut
+PUB getLastBusyTimedOut() : timedOut
 '' DIAGNOSTIC ONLY: did the most recent write busy period end at the ceiling?
 ''
-'' 1 = we stopped asking (debugGetLastBusyMs() is the ceiling, not the card).
-'' 0 = the card released MISO (debugGetLastBusyMs() is a real busy duration).
+'' 1 = we stopped asking (getLastBusyMs() is the ceiling, not the card).
+'' 0 = the card released MISO (getLastBusyMs() is a real busy duration).
 ''
 '' *** THIS IS 1/0, NOT TRUE/FALSE. *** Test it against 1 or for non-zero;
 '' `== TRUE` fails, because TRUE is -1. The name carries no `b` prefix for
@@ -8594,35 +8653,35 @@ PUB debugGetLastBusyTimedOut() : timedOut
 
   timedOut := last_busy_timed_out
 
-PUB debugGetLastBusyTicks() : ticks
+PUB getLastBusyTicks() : ticks
 '' DIAGNOSTIC ONLY: sysclks the most recent write busy period lasted.
 ''
-'' Same bracket as debugGetLastBusyMs(), read as one GETCT difference instead of a
+'' Same bracket as getLastBusyMs(), read as one GETCT difference instead of a
 '' count of whole milliseconds --
 '' sysclk resolution instead of a 1ms floor, for comparing programming times
 '' across cards at sysclk resolution.
 ''
-'' *** READ debugGetLastBusyTimedOut() BEFORE INTERPRETING THIS. *** Same
-'' caveat as debugGetLastBusyMs(): on timeout this is the CEILING, not the
+'' *** READ getLastBusyTimedOut() BEFORE INTERPRETING THIS. *** Same
+'' caveat as getLastBusyMs(): on timeout this is the CEILING, not the
 '' card's busy time.
 ''
 '' *** RETURNS -1 WHEN THE INTERVAL WAS TOO LONG FOR GETCT TO REPRESENT. ***
 '' The counter wraps every 2^32 sysclks and this is a signed LONG, so anything
-'' past ~6.7s at 320MHz cannot be reported honestly. debugSetWriteTimeout() invites
-'' exactly that case ("1 s, 5 s, 30 s"), so the reading declines rather than
-'' returning a wrapped value that would look plausible. In an INSTRUMENT build whose
+'' past ~6.7s at 320MHz cannot be reported honestly. setBusyCeiling() allows exactly that
+'' case (up to 60 s), so the reading declines rather than
+'' returning a wrapped value that would look plausible. In a build whose
 '' ceiling exceeds GETCT_SAFE_SYSCLKS / (clkfreq / 1000) milliseconds, a period that runs
-'' to the ceiling always reads -1. Use debugGetLastBusyMs()
+'' to the ceiling always reads -1. Use getLastBusyMs()
 '' there -- it is counted in milliseconds and is exact for any ceiling.
 ''
 '' @returns ticks - duration in sysclks (GETCT units), or -1 if not representable
 
   ticks := last_busy_ticks
 
-PUB debugGetLastBusyTicksMs() : ms
+PUB getLastBusyTicksMs() : ms
 '' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted,
-'' computed from debugGetLastBusyTicks() via clkfreq -- correct at any system
-'' clock, unlike debugGetLastBusyMs() which is a count of whole milliseconds (and
+'' computed from getLastBusyTicks() via clkfreq -- correct at any system
+'' clock, unlike getLastBusyMs() which is a count of whole milliseconds (and
 '' therefore floored to 1ms). Same underlying bracket, reported in the other
 '' unit, derived from the same sysclk count.
 ''
@@ -8648,17 +8707,41 @@ PUB debugGetEffectiveTxAlignDelay() : pad
 
 #endif                                                  ' SD_INCLUDE_DEBUG (read-only diagnostic getters)
 
-CON ' ---- Characterization instrument [SD_INCLUDE_INSTRUMENT] ----
+CON ' ---- Advanced controls [SD_INCLUDE_ADVANCED] ----
 
-#ifdef SD_INCLUDE_INSTRUMENT
+#ifdef SD_INCLUDE_ADVANCED
 
 PUB setCRCValidation(enabled)
-'' Enable/disable CRC validation for sector reads.
-'' When enabled, each sector read validates CRC and updates match/mismatch counts.
+'' Enable/disable the host's check of each read block's CRC-16.
+'' When enabled (the default), each sector read compares the block's CRC-16 with the one the
+'' card sent and, in a HEALTH build, updates the match and mismatch counts. When disabled, the
+'' block is taken as it arrives: a block corrupted on the wire is then not caught, so leave it
+'' on unless a card sends a wrong CRC-16 with good data.
+''
+'' *** THIS IS NOT setCommandCRCChecking(), AND THE TWO CONTROL OPPOSITE DIRECTIONS. *** This one
+'' is the CRC-16 the card sends with a block it READS; setCommandCRCChecking() is whether the
+'' card checks what we send it. Nothing in the driver changes the setting once it is set: it
+'' survives stop(), start(), mount() and initCardOnly().
 ''
 '' @param enabled - TRUE (non-zero) enables CRC checking, FALSE (0) disables
 
   crc_enabled := (enabled <> 0) ? 1 : 0
+
+PUB crcValidation() : bEnabled
+'' Whether the host checks each read block's CRC-16 (setCRCValidation()). TRUE until
+'' setCRCValidation(FALSE) is called.
+''
+'' A pure accessor: it issues no command and leaves ERROR() as it was.
+''
+'' @returns bEnabled - TRUE when read-data CRC validation is on
+
+  bEnabled := (crc_enabled <> 0)
+
+#endif
+
+CON ' ---- Characterization instrument [SD_INCLUDE_INSTRUMENT] ----
+
+#ifdef SD_INCLUDE_INSTRUMENT
 
 PUB setForceCmd13(enabled)
 '' Force CMD13 status checks even on cards flagged as unreliable.
@@ -8852,7 +8935,7 @@ PUB debugSetCmd13Reliable(reliable)
 '' programming errors, and nothing else can reach it except a card with a genuinely
 '' broken CMD13 implementation.
 ''
-'' Without this, a test of debugGetStatusChecksSkipped() can only assert "0 on a
+'' Without this, a test of getStatusChecksSkipped() can only assert "0 on a
 '' healthy card" -- WHICH A COUNTER WIRED TO NEVER INCREMENT WOULD ALSO PASS.
 ''
 '' Reset by the next mount()/initCardOnly(), which re-probes.
@@ -8860,24 +8943,6 @@ PUB debugSetCmd13Reliable(reliable)
 '' @param reliable - non-zero restores the probe verdict path; zero forces the skip
 
   cmd13_check_override := (reliable <> 0) ? 0 : -1
-
-PUB debugSetWriteTimeout(ms)
-'' DIAGNOSTIC ONLY: raise the write busy-wait ceiling, in milliseconds.
-''
-'' *** THIS IS A MEASUREMENT ENABLER. *** The driver stops waiting at its busy ceiling
-'' (getBusyCeiling(), 2000 ms by default), so a failing card's real busy time is invisible
-'' from inside the window; this knob replaces the ceiling of the WRITE busy wait alone, and
-'' may set it lower than the floor setBusyCeiling() holds, to reach the ceiling quickly.
-''
-'' Set the ceiling, run the write, then read debugGetLastBusyMs(). If the card releases at
-'' any duration, the wait was the driver's. If it never releases at 5 s, 30 s, the card is
-'' genuinely gone.
-''
-'' A value of 0 or less removes the override. Reset by the next mount() or initCardOnly().
-''
-'' @param ms - the write busy ceiling in milliseconds; 0 or less restores the busy ceiling
-
-  card_write_timeout_ms := ms #> 0
 
 PUB debugSetTxPadRuleEnabled(enabled)
 '' DIAGNOSTIC ONLY: enable/disable the hp-aware TX phase-cliff rule.
@@ -8947,9 +9012,9 @@ PUB debugRawCommand(op, arg) : r1 | status
 '' driver's own stop takes it); 16 bytes of the reply stream are captured, and a card that answers
 '' $00 is then waited out while it is busy with CS low (getLastCMD12R1(), getLastCMD12Capture() and,
 '' in a SD_INCLUDE_DEBUG build, getLastCMD12PreCapture() show what the driver kept of it; that busy
-'' wait is the driver's own and REWRITES the last-busy figures, debugGetLastBusyMs() and its
+'' wait is the driver's own and REWRITES the last-busy figures, getLastBusyMs() and its
 '' siblings, so a CMD12 answered $00 replaces the last write's); then CS
-'' high and the 8 recovery clocks. CMD13 is the status transaction testCMD13() sends (clocks with
+'' high and the 8 recovery clocks. CMD13 is the status transaction readCardStatusRaw() sends (clocks with
 '' CS high, the byte before the frame, the frame, the reply), and its reply is the R1 alone (the STATUS byte is
 '' getLastCMD13()'s low byte). That transaction is judged as the driver's own status checks are:
 '' a byte before the frame that is neither idle nor a busy, or a line showing a stream while the
@@ -9017,7 +9082,7 @@ PUB debugRawFrame(op, arg, crcByte) : r1 | status
 
 PUB debugSetCmd13BeforeResend(bOn)
 '' DIAGNOSTIC ONLY: TRUE makes a single-block write that is answered with the CRC-error token ($0B)
-'' ask the card for its status (CMD13, the transaction testCMD13() sends) after the busy wait and
+'' ask the card for its status (CMD13, the transaction readCardStatusRaw() sends) after the busy wait and
 '' with CS high, immediately before it sends the block again, and ONLY when that re-send will
 '' follow: the busy wait ended and attempts remain. A rejection that is not re-sent asks nothing.
 '' The answer is kept for debugGetResendCmd13(). The write's status and its decision to re-send
@@ -9067,7 +9132,7 @@ PUB debugGetResendCmd13() : r2, count
 '' asks before a re-send, and how many have been asked since the program started. Production
 '' applications must NOT call this.
 ''
-'' @returns r2 - the last answer, R1 << 8 | STATUS as testCMD13() gives it ($FFFF when none arrived, 0 before the first)
+'' @returns r2 - the last answer, R1 << 8 | STATUS as readCardStatusRaw() gives it ($FFFF when none arrived, 0 before the first)
 '' @returns count - the CMD13s asked
 
   r2 := resend_cmd13_r2
@@ -9457,6 +9522,25 @@ PUB setTestForceTokenInBlock(value)
     test_force_token_in_block := value
   else
     test_force_token_in_block := -1
+
+PUB setTestForceStopReplyBytes(first, second)
+'' TEST HOOK: the next read stop's wait for its R1 (a CMD12 sent by readSector(): readSectorRaw(),
+'' or by a multi-block read) is handed these two bytes as the first two bytes it clocks after the
+'' stuff byte, in place of the card's own. The card's bytes are clocked out and dropped, so the
+'' wire is as it is for a real stop; only what the driver reads is forged. A pair that is a reply
+'' off the byte grid is read as one (see getStopReplyShifts()): $84 $7F reads R1 $08 one bit off,
+'' $E1 $1F reads R1 $08 three bits off. Whether the stop is then judged confirmed is the stop's
+'' own rule, so a forged $08 ends the card as unconfirmed and the driver recovers it.
+'' The stuff byte's slot is read as $FF while it is armed, so a card that answers in that slot
+'' is read from the forged bytes too. One-shot: the next stop takes them and disarms it, whether
+'' or not it read both. clearTestErrors() disarms it.
+''
+'' @param first - The first byte of the reply wait
+'' @param second - The second byte of the reply wait
+
+  test_force_stop_bytes[0] := first & $FF
+  test_force_stop_bytes[1] := second & $FF
+  test_force_stop_bytes_left := 2
 
 PUB getTestNoAnswer() : bNoAnswer
 '' TEST HOOK: whether the last command left the card marked as having given no usable answer
@@ -9919,7 +10003,8 @@ PUB getTestFramesSent() : count, inNpc
 '' command byte of every frame (frameStart()), and how many of them went out while the card
 '' state was CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back. A test takes
 '' the difference across a call: it shows how many frames the call sent, and that a card in
-'' that state was sent none. clearWaitRecords() zeroes both.
+'' that state was sent none. start() zeroes both, and in a build with SD_INCLUDE_HEALTH so does
+'' clearWaitRecords().
 ''
 '' @returns count - frames sent
 '' @returns inNpc - frames sent with the card in CST_NEEDS_POWER_CYCLE, outside an init, a recovery and the hand-back
@@ -10168,9 +10253,9 @@ PUB clearTestErrors()
 ''
 '' IT CLEARS THE FAULT-INJECTION TIER ONLY. The other [SD_INCLUDE_INSTRUMENT] knobs --
 '' debugSetSampleMode, debugSetAlignDelayOffset, debugSetTxAlignDelay,
-'' debugSetTxWypinEarly, debugSetWriteTimeout,
+'' debugSetTxWypinEarly,
 '' debugSetTxPadRuleEnabled, debugSetOverspeedAllowed, debugSetAlignFloorRuleEnabled
-'' and setCRCValidation -- SURVIVE this call and must be restored by their own setters, and so
+'' and setCRCValidation (a SD_INCLUDE_ADVANCED method) -- SURVIVE this call and must be restored by their own setters, and so
 '' does setTestLineTiming(), which sets how the lines are framed and injects no fault.
 '' Several of them are reset by the next mount()/initCardOnly() instead.
 
@@ -10197,6 +10282,7 @@ PUB clearTestErrors()
   test_force_token_byte := -1
   test_force_token_in_block := -1
   test_force_stop_reply_token := 0
+  test_force_stop_bytes_left := 0
   test_force_register_crc_error := 0
   test_force_register_crc_cmd := -1
   test_force_register_crc_skip := 0
@@ -10253,7 +10339,7 @@ PUB clearTestErrors()
 
 PUB setTestBusyHold(ms)
 '' TEST HOOK: the next write busy wait reads busy for ms milliseconds, counted from its first
-'' poll, while its ceiling (getWriteTimeout()) is already running, and then polls the card as
+'' poll, while its ceiling (the busy ceiling, getBusyCeiling()) is already running, and then polls the card as
 '' usual. Nothing else is simulated: a ceiling that measures its wait in lower-long clock
 '' differences is not affected by the hold, whatever the counter's upper long does meanwhile.
 '' A test uses it to make that wait span a counter rollover. ms must stay under the ceiling.
@@ -10369,7 +10455,7 @@ PUB setTestForceR1Lead(cmdIndex, leadByte)
 '' TEST HOOK: the next command with this index finds `leadByte` in front of the first byte of
 '' its reply that was not $FF, as a card that sends a byte before its R1 does. The frame goes
 '' out and the card's own reply follows the forged byte. CMD13 reaches the status transaction
-'' (testCMD13() and every status check after a transfer).
+'' (readCardStatusRaw() and every status check after a transfer).
 ''
 '' A leadByte with bit 7 set is no R1: the driver passes it over and takes the card's own reply
 '' as the R1, and getLastReplyFault() reads RF_OFF_GRID with the command and the leading byte.
@@ -10395,7 +10481,7 @@ PUB setTestLineTiming(ltBits)
 ''   ($0B, $0D or an unknown response) through endTransaction() with no busy wait first (CS
 ''   raised with nothing clocked only together with LT_BARE_DESELECT). The card is taken as
 ''   idle: the CMD13 after a $0D and the re-send after a $0B go out without waiting, and the
-''   busy-wait records (debugGetLastBusyMs() and the health records) keep the previous call's
+''   busy-wait records (getLastBusyMs() and the health records) keep the previous call's
 ''   values.
 '' With LT_NO_TOKEN_GAP | LT_BARE_DESELECT, no transaction carries a gap byte before its first
 '' data token or a clocked byte after an endTransaction() end. No flag reaches writeSector()'s
@@ -12307,11 +12393,15 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
       CMD_GET_DATE:
         wk_data := stampNow()                                                   ' accepted in every mode: the time of this instant, as a stamp written now would carry it
 
+#ifdef SD_INCLUDE_ADVANCED
       CMD_SET_BUSY_CEILING:
         busy_ceiling_now := cmd_param0                                           ' accepted in every mode: setBusyCeiling() clamped it, and no card traffic is involved
+#endif
 
+#ifdef SD_INCLUDE_HEALTH
       CMD_CLEAR_WAIT_RECORDS:
         clearRecords()                                                          ' accepted in every mode: nothing here touches the card
+#endif
 
       CMD_UNMOUNT:
         wk_status := do_unmount()
@@ -14519,7 +14609,9 @@ PRI failRetry() : status
 ' @returns status - E_CARD_NEEDS_POWER_CYCLE
 
   raiseState(CST_NEEDS_POWER_CYCLE, CSRN_RETRY_FAILED)
+#ifdef SD_INCLUDE_HEALTH
   retries_failed++
+#endif
   status := E_CARD_NEEDS_POWER_CYCLE
 
 PRI commandStart()
@@ -14561,8 +14653,10 @@ PRI episodeExpired() : bDead
   bDead := FALSE
   if episodeTick() <= 0
     bDead := TRUE
+#ifdef SD_INCLUDE_HEALTH
     if card_state <> CST_NEEDS_POWER_CYCLE
       episode_deadline_hits++
+#endif
     raiseState(CST_NEEDS_POWER_CYCLE, CSRN_EPISODE_DEADLINE)
 
 PRI sampleLine() : sample
@@ -14666,10 +14760,14 @@ PRI cardGate(cmdCode) : status
     return
   if sampleLine() == $FF
     if recoverCard(TRUE) == SUCCESS
+#ifdef SD_INCLUDE_HEALTH
       gate_recoveries++
+#endif
       status := SUCCESS
+#ifdef SD_INCLUDE_HEALTH
   else
     gate_refusals++
+#endif
 
 PRI catchRetries(cmdCode) : bYes
 ' Whether the end of this command, once it has recovered a card it left unconfirmed, runs the
@@ -14740,7 +14838,9 @@ PRI catchAll(cmdCode, status) : outcome
   elseif catchRetries(cmdCode)
     catch_retried := TRUE
     catch_redo := TRUE
+#ifdef SD_INCLUDE_HEALTH
     retried_ops++
+#endif
 
 PRI frameStart(op) : echoed
 ' Send a command frame's command byte, the first byte of every frame the driver puts on the
@@ -14760,8 +14860,19 @@ PRI frameStart(op) : echoed
   echoed := sp_transfer_8($40 | op)
 
 PRI clearRecords()
-' Zero the wait records and the recovery counts. Worker cog, or start() before the worker runs.
+' Zero the wait records and the recovery counts, and the test builds' path and frame counts, each
+' in the builds that keep it. Worker cog, or start() before the worker runs.
 
+#ifdef SD_INCLUDE_DEBUG
+  unconf_stop_count := 0                                ' getLastUnconfirmedStop()'s count; its bytes stand until the next unconfirmed stop
+#endif
+#ifdef SD_INCLUDE_TEST_HOOKS
+  longfill(@test_path_count, 0, TPC_COUNT)
+  longfill(@test_path_reason, 0, TPC_COUNT)
+  test_frames_sent := 0
+  test_frames_in_npc := 0
+#endif
+#ifdef SD_INCLUDE_HEALTH
   longfill(@longest_wait_ms, 0, WC_COUNT)
   longfill(@last_wait_ms, 0, WC_COUNT)
   longfill(@over_mark, 0, WC_COUNT)
@@ -14773,9 +14884,6 @@ PRI clearRecords()
   gate_refusals := 0
   retries_failed := 0
   episode_deadline_hits := 0
-#ifdef SD_INCLUDE_DEBUG
-  unconf_stop_count := 0                                ' getLastUnconfirmedStop()'s count; its bytes stand until the next unconfirmed stop
-#endif
   proof_cmd13_skipped := 0
   proof_unverified := 0
   end_cmd13_skipped := 0
@@ -14785,11 +14893,6 @@ PRI clearRecords()
   last_recovery_step := 0
   last_recovery_result := 0
   last_recovery_hs := HS_RESTORE_NOT_RUN
-#ifdef SD_INCLUDE_TEST_HOOKS
-  longfill(@test_path_count, 0, TPC_COUNT)
-  longfill(@test_path_reason, 0, TPC_COUNT)
-  test_frames_sent := 0
-  test_frames_in_npc := 0
 #endif
 
 PRI setHandleError(handle, code)
@@ -22405,10 +22508,12 @@ PRI recoverCard(bGate) : status | rstep, reason, bFail, bEntryNpc, was_hs, saved
   test_path_count[TPC_RECOVER_CARD]++
   test_path_reason[TPC_RECOVER_CARD] := card_state_reason
 #endif
+#ifdef SD_INCLUDE_HEALTH
   last_recovery_reason := card_state_reason                                     ' what called for it, kept after the state is READY again
   last_recovery_step := RIF_NONE
   last_recovery_result := status
   last_recovery_hs := HS_RESTORE_NOT_RUN
+#endif
   if NOT bGate AND recovery_spent
     raiseState(CST_NEEDS_POWER_CYCLE, CSRN_RETRY_FAILED)
     return
@@ -22494,19 +22599,25 @@ PRI recoverCard(bGate) : status | rstep, reason, bFail, bEntryNpc, was_hs, saved
         hs_read_delay := saved_delay                                            ' the delay the mount chose; no new sweep
       else
         applyDefaultSpeedMode()                                                 ' a failed restore may still have switched the card: it is switched back, and R7 and R8 are its confirmation; no settleDefaultSpeed() and no init
+#ifdef SD_INCLUDE_HEALTH
         hs_lost_count++
+#endif
+#ifdef SD_INCLUDE_HEALTH
       last_recovery_hs := st
 #endif
+#endif
     ' R7
-    if (card_warning_flags & CW_CMD13_UNRELIABLE) OR NOT cmd13_reliable
-      proof_cmd13_skipped++
-    else
+    if NOT (card_warning_flags & CW_CMD13_UNRELIABLE) AND cmd13_reliable
       r1, st := sendCmd13Transaction()
       if reinitForced(RIF_PROOF_CMD13) OR r1 <> $00 OR st <> $00
         rstep := RIF_PROOF_CMD13
         bFail := TRUE
         reason := CSRN_PROOF_FAILED
         quit
+#ifdef SD_INCLUDE_HEALTH
+    else
+      proof_cmd13_skipped++
+#endif
     ' R8
     if episodeExpired()
       bFail := TRUE                                                             ' the budget is spent: the proof read is not started
@@ -22535,21 +22646,29 @@ PRI recoverCard(bGate) : status | rstep, reason, bFail, bEntryNpc, was_hs, saved
       bFail := TRUE
       reason := CSRN_PROOF_FAILED
       quit
+#ifdef SD_INCLUDE_HEALTH
     if NOT proof_crc_valid AND (NOT crc_enabled OR (card_warning_flags & CW_NO_DATA_CRC))
       proof_unverified++                                                        ' no reference and no CRC check ran: the read stands on its token and its 512 bytes alone
+#endif
 
   if bFail
     raiseState(CST_NEEDS_POWER_CYCLE, reason)
+#ifdef SD_INCLUDE_HEALTH
     recoveries_failed++
+#endif
   else
     card_state := CST_READY                                                     ' R9: the proof stands. One of the two writes that lower the state
     card_state_reason := CSRN_NONE
+#ifdef SD_INCLUDE_HEALTH
     recoveries_proven++
+#endif
     status := SUCCESS
   if NOT bGate
     recovery_spent := TRUE
+#ifdef SD_INCLUDE_HEALTH
   last_recovery_step := rstep
   last_recovery_result := status
+#endif
   end_depth--
   reinit_active := FALSE
 
@@ -22588,8 +22707,10 @@ PRI initCard() : bSuccess | bWasNpc
     card_state := CST_READY                                                     ' the full success: one of the two writes that lower the state
     card_state_reason := CSRN_NONE
     card_identified := TRUE
+#ifdef SD_INCLUDE_HEALTH
     if bWasNpc
       npc_inits++
+#endif
   reinit_active := FALSE
   if bSuccess
     DEBUG[CH_INIT]("    [initCard] === INIT SUCCESS ===")
@@ -22665,6 +22786,8 @@ PRI initCardReset() | card_holds_miso
   reply_fault_count := 0
   preselect_busy_waits := 0
   busy_late_starts := 0
+  stop_reply_shifts := 0
+  stop_reply_last_shift := 0
 #endif
   hcs := 0
   ocr_value := 0
@@ -23127,9 +23250,11 @@ PRI initCardStartup() : bSuccess | timeout, resp, card_version, acmd41_arg, got_
         quit
       waitms(ACMD41_POLL_DELAY_MS)
     waited := (GETCT() - timeout) +/ (clkfreq / 1000)                           '  whole milliseconds, under one counter wrap
+#ifdef SD_INCLUDE_HEALTH
     last_wait_ms[WC_INIT_READY] := waited                                       '  the wait's record, as waitBusyLine() keeps its own
     if waited > longest_wait_ms[WC_INIT_READY]
       longest_wait_ms[WC_INIT_READY] := waited
+#endif
 
   if bSuccess
     ' ============================================
@@ -23851,7 +23976,9 @@ PRI readSector(sector, buf_type) : status
   if card_state == CST_UNCONFIRMED
     if recoverCard(FALSE) <> SUCCESS
       return E_CARD_NEEDS_POWER_CYCLE
+#ifdef SD_INCLUDE_HEALTH
     retried_ops++
+#endif
     status := readSectorOnce(sector, buf_type)
     if card_state <> CST_READY
       status := failRetry()
@@ -24285,8 +24412,7 @@ PRI readSectorOnce(sector, buf_type) : status | _sck, _miso, stream_mode, clk_co
         ' below: a mid-loop `return E_TIMEOUT` would skip that point, so a read that
         ' retried once and then hit a streamer timeout would bank no retry at all. Every
         ' downstream test reads `status`, so the caller-visible outcome is the same as a
-        ' return: no CMD13 is sent, because the status check below is reached only inside
-        ' its own `if status == 0`, and the cache tag is not committed (status <> 0).
+        ' return: the cache tag is not committed (status <> 0).
         status := E_TIMEOUT
         quit
 
@@ -24385,22 +24511,15 @@ PRI readSectorOnce(sector, buf_type) : status | _sck, _miso, stream_mode, clk_co
     diag_crc_retries += (attempt <# MAX_READ_CRC_RETRIES) - 1
 #endif
 
-    ' CMD13: Verify card internal state after read
-    ' CRC validates wire integrity; CMD13 validates card-internal state (ECC, address, etc.)
-    ' A check the card's CMD13 made unavailable (CSTAT_NOT_CHECKED) is no fault: the sector
-    ' arrived and passed its own CRC, so the read stands, and the skip is recorded for
-    ' lastStatusUnverified().
-    '
-    ' *** TWO IFS, NOT ONE `AND`. *** Spin2's AND evaluates both of its sides, so
-    ' `status == 0 AND noteStatusCheck(...)` would send the CMD13 after a failed read too,
-    ' and record a status check for a read that never needed one. Only a read that has
-    ' succeeded so far is checked.
-    if status == 0
-      if noteStatusCheck(SU_READ_SECTOR, checkCardStatus(@"readSector")) < 0
-        status := E_IO_ERROR
+    ' NO CMD13 FOLLOWS A SINGLE-SECTOR READ. A read that fails sends a data error token in
+    ' place of the block, whose four low bits carry the same error bits as the R2 status
+    ' (Physical Layer 7.3.3.3), so a block whose start token arrived and whose CRC-16 passed
+    ' (or whose check the card's dummy CRC made unavailable) is a complete read. The status
+    ' check the specification asks for after a write (7.2.4) is for errors the card finds only
+    ' while programming, which a read has no counterpart of.
 
-    ' The ONLY tag commit. Every accept check (CRC or its sanctioned skip, then
-    ' CMD13) has passed; no failure exit can reach here, so no exit can leave a
+    ' The ONLY tag commit. Every accept check (the CRC, or its sanctioned skip) has
+    ' passed; no failure exit can reach here, so no exit can leave a
     ' valid tag on a buffer the card never filled.
     if status == 0
       LONG[p_cache] := sector
@@ -24431,7 +24550,9 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read
       last_cmd18_fail := 6
       last_cmd18_sread := 0
       return 0
+#ifdef SD_INCLUDE_HEALTH
     retried_ops++
+#endif
     sectors_read := readSectorsOnce(start_sector, count, p_buffer)
     if card_state <> CST_READY
       failRetry()
@@ -25197,7 +25318,9 @@ PRI writeSector(sector, buf_type) : status
     return E_CARD_NEEDS_POWER_CYCLE
   elseifnot retry_owed
     return
+#ifdef SD_INCLUDE_HEALTH
   retried_ops++
+#endif
   retry_owed := FALSE
   status := writeSectorOnce(sector, buf_type)
   if card_state <> CST_READY
@@ -25794,7 +25917,7 @@ PRI writeSectorOnce(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode
 
 #ifdef SD_INCLUDE_INSTRUMENT
           ' debugSetCmd13BeforeResend(): the card's status, asked only when the re-send below will
-          ' follow (the same test) and before it. The transaction testCMD13() sends; its answer is
+          ' follow (the same test) and before it. The transaction readCardStatusRaw() sends; its answer is
           ' recorded and nothing below reads it. How long it took is kept in resend_insert_ticks.
           if resp == DATA_CRC_ERROR AND busy_status == SUCCESS AND attempt < MAX_WRITE_CRC_RETRIES AND resend_cmd13_enabled
             resend_insert_ticks := GETCT()
@@ -25938,7 +26061,9 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written
     return                                              ' the attempt's own failure path stands: it already names the ceiling
   elseifnot retry_owed
     return
+#ifdef SD_INCLUDE_HEALTH
   retried_ops++
+#endif
   retry_owed := FALSE
   sectors_written := writeSectorsOnce(start_sector, count, p_buffer)
   if card_state <> CST_READY
@@ -26854,8 +26979,7 @@ PRI ceilingMs(waitClass) : ms
 ' the wait gives up with the line still held.
 '   WC_READ_TOKEN - the card's read timeout, and never less than READ_TOKEN_FLOOR_MS
 '   WC_INIT_READY - INIT_READY_MS
-'   WC_WRITE_BUSY - busy_ceiling_now, or in an INSTRUMENT build debugSetWriteTimeout()'s value
-'   every other   - busy_ceiling_now
+'   every other   - busy_ceiling_now (WC_WRITE_BUSY included)
 '
 ' @param waitClass - the WC_* class
 ' @returns ms - the ceiling
@@ -26865,12 +26989,6 @@ PRI ceilingMs(waitClass) : ms
       ms := card_read_timeout_ms #> READ_TOKEN_FLOOR_MS
     WC_INIT_READY:
       ms := INIT_READY_MS
-    WC_WRITE_BUSY:
-#ifdef SD_INCLUDE_INSTRUMENT
-      ms := (card_write_timeout_ms > 0) ? card_write_timeout_ms : busy_ceiling_now
-#else
-      ms := busy_ceiling_now
-#endif
     other:
       ms := busy_ceiling_now
 
@@ -26968,7 +27086,7 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
 ' write or stop wait that ends so also sets write_busy_expired, which writeSector() and
 ' writeSectors() read when they end. The hand-back's class (WC_HANDBACK) raises no state at its
 ' ceiling: the hand-back raises CSRN_HANDBACK_RESET itself when its last step is done. The class's mark (markMs()) is counted in over_mark when the wait
-' ran past it. longest_wait_ms and last_wait_ms of the class are written on every wait, whatever the build.
+' ran past it. longest_wait_ms and last_wait_ms of the class are written on every wait of a HEALTH build.
 '
 ' @param waitClass - the WC_* class: its ceiling, mark and records
 ' @returns status - SUCCESS; E_TIMEOUT when the line showed a stream or a receive expired;
@@ -26978,7 +27096,7 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
 ' @local waited - Whole milliseconds waited so far, counted from the lower long
 ' @local run - Consecutive $FF bytes so far
 ' @local ceil - the class's ceiling
-' @local mark_ms - the class's mark, read only for a wait longer than WAIT_MARK_MIN_MS
+' @local mark_ms - HEALTH only: the class's mark, read only for a wait longer than WAIT_MARK_MIN_MS
 ' @local polls - HEALTH only: bytes read
 ' @local started_ct - HEALTH only: GETCT() bracket onset -- see last_busy_ticks below
 ' @local wt_i - SD_WRITE_TRACE only: bytes read so far
@@ -27019,9 +27137,8 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
   '
   ' *** AND THAT PROVISO IS NOT FREE HERE, WHICH IS WHY THE READING BELOW
   ' SELF-INVALIDATES. *** At the shipped 2000ms ceiling it holds with room to
-  ' spare. But the ceiling is settable to 60 s (setBusyCeiling()), and debugSetWriteTimeout()'s own
-  ' doc comment tells an operator to raise it and retry at "5 s, 30 s" --
-  ' that is what the knob EXISTS for. At 320MHz the signed LONG this is stored
+  ' spare. But the ceiling is settable to 60 s (setBusyCeiling()), and an operator may raise it to
+  ' find a card's real busy time at "5 s, 30 s" -- that is what the knob EXISTS for. At 320MHz the signed LONG this is stored
   ' in turns negative past 2^31 sysclks (~6.7s) and the count wraps outright past
   ' 2^32 (~13.4s), where it would return a small POSITIVE number that looks
   ' entirely plausible. A wrong busy time is worse than none in exactly the
@@ -27104,11 +27221,15 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
         write_busy_expired := TRUE                                              ' a write reads this when it ends (see writeSector())
       if bBudget
         raiseState(CST_NEEDS_POWER_CYCLE, CSRN_EPISODE_DEADLINE)                ' the budget ended the wait before the class ceiling did
+#ifdef SD_INCLUDE_HEALTH
         episode_deadline_hits++
+#endif
       else
         if waitClass <> WC_HANDBACK
-          raiseState(CST_NEEDS_POWER_CYCLE, CSRN_BUSY_CEILING)
-        over_ceiling[waitClass]++                                               ' the hand-back's wait raises nothing here: the hand-back raises CSRN_HANDBACK_RESET itself once its last step is done
+          raiseState(CST_NEEDS_POWER_CYCLE, CSRN_BUSY_CEILING)                  ' the hand-back's wait raises nothing here: the hand-back raises CSRN_HANDBACK_RESET itself once its last step is done
+#ifdef SD_INCLUDE_HEALTH
+        over_ceiling[waitClass]++
+#endif
       DEBUG[CH_RECOVER]("  [waitBusyLine] TIMEOUT - card still busy")
       status := E_CARD_NEEDS_POWER_CYCLE
       quit
@@ -27122,16 +27243,16 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
   ' HOW LONG WAS THE CARD ACTUALLY BUSY.
   ' Note the asymmetry deliberately preserved -- on timeout this is the CEILING,
   ' not the card's busy time, because we stopped asking. Widening that ceiling
-  ' (debugSetWriteTimeout) is how to find out.
-  last_wait_ms[waitClass] := waited                                             ' the records are kept in every build
+  ' (setBusyCeiling()) is how to find out.
+#ifdef SD_INCLUDE_HEALTH
+  last_wait_ms[waitClass] := waited                                             ' the wait records are kept in a HEALTH build
   if waited > longest_wait_ms[waitClass]
     longest_wait_ms[waitClass] := waited
   if waited > WAIT_MARK_MIN_MS                                                  ' no class's mark is below it: a shorter wait is over none, and pays no markMs() call
     mark_ms := markMs(waitClass)
     if waited > mark_ms
       over_mark[waitClass]++
-#ifdef SD_INCLUDE_HEALTH
-  last_busy_ms    := waited
+  last_busy_ms   := waited
   last_busy_polls := polls
   if last_busy_ms > (GETCT_SAFE_SYSCLKS / (clkfreq / 1000))                     ' longer than GETCT can represent -- see the note above
     last_busy_ticks := -1                                                       '   say so, rather than report a wrapped value that looks plausible
@@ -27185,7 +27306,7 @@ PRI wtFinish(attempts, xfiLate) | idx, rec, last
     idx++
 #endif
 
-PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_long, pre_late, bOorPassed
+PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_long, pre_late, bOorPassed, pend, shift, lowMask
 ' Send CMD12 to stop a data read: a multi-block read, or any read given up after its command
 ' went out and before its block was taken (a single-block read, a register read, an init probe
 ' read; see endAbandonedRead() and readSector()). Called with CS low. Note: CMD12 has a "stuff byte" before the response - we
@@ -27231,10 +27352,30 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
 ' this stop is sent into a read stream, whose data bytes arrive while the frame goes out (the
 ' card may already be sending the next block). The reply is the first byte after the stuff
 ' byte with bit 7 clear: a byte with bit 7 set that is not $FE is passed over, as a card that
-' sends one before its R1 needs. After a read that ended on the card's last sector
+' sends one before its R1 needs, except when it begins a reply off the byte grid (below).
+' After a read that ended on the card's last sector
 ' (stop_pass_oor), one $08 -- the data error token that carries out-of-range for the block past
 ' the end, 7.3.3.2 -- is passed over too. The stop of a refused multi-block write block is a
 ' different stop, sent and read by stopWriteAfterError().
+'
+' A REPLY THAT BEGINS OFF THE BYTE GRID IS FOUND BY ITS FIRST 0 BIT. A card may send the stop's R1
+' a few bits after a byte boundary, the line idling high until then, so the reply spans two bytes:
+' the first has bit 7 set and its leading 1 bits are the idle line, the second ends in ones where
+' the line returned to idle. When a byte b1 with bit 7 set and one to four leading 1 bits ($80 to
+' $F7) arrives in the reply wait, the next byte b2 is read, and with k the number of leading 1
+' bits of b1 the pair is a shifted R1 exactly when the low (8 - k) bits of b2 are all 1 and b2 is
+' not $FF. The R1 is then (((b1 << 8) | b2) << k) >> 8, which has bit 7 clear, and it is judged
+' as an R1 on the grid is, the out-of-range token's pass-over included. A b2 of $FF is refused
+' because the reply it would make ends in k 1 bits, which no R1 a stop can be confirmed by does
+' ($00 and $04 end in 0): a lone byte with bit 7 set followed by the idle line is a residual
+' byte, not a reply. A shift of five or more is not read as one: it leaves three or fewer bits
+' of b2 to show the idle line, too few to tell a late reply from a start token one bit early
+' ($FC) followed by data. Any other pair is read as before: b1 is passed over and b2 is judged as
+' the next byte. A pair begun in the NCR window's last byte is read whole. The stuff byte's slot
+' does not begin a pair: a reply off the grid there is read from the next byte, as before. The
+' raw bytes stay in cmd12_capture[], and a HEALTH build counts the stops read this way
+' (getStopReplyShifts()). Realigning changes what is read, not how the stop is judged: a
+' realigned $08 is still not an R1 that confirms the stop (endCard()).
 '
 ' THE STOP IS NOT JUDGED HERE. It returns what it saw: last_cmd12_r1 holds the R1 and
 ' last_cmd12_busy how the stop ended. Whether the end is confirmed is endCard()'s one rule: an
@@ -27260,9 +27401,15 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
 ' @local pre_long - The MISO bytes received during the 32-bit argument (kept only by a DEBUG build)
 ' @local pre_late - The argument transfer expired
 ' @local bOorPassed - The out-of-range error token has been passed over
+' @local pend - A byte with bit 7 set that may begin a reply off the byte grid (0 when none is waiting for its second byte)
+' @local shift - How many bits off the grid the reply was found (0 when it was on the grid)
+' @local lowMask - The bits the second byte must hold as ones for the pair to be a reply
 
   if card_state == CST_NEEDS_POWER_CYCLE                ' gateClosed()'s own first test, taken here: a card in any other state pays no call
     if gateClosed()
+#ifdef SD_INCLUDE_TEST_HOOKS
+      test_force_stop_bytes_left := 0                   ' the forged reply is spent with the stop it was armed for, sent or not
+#endif
       return E_CARD_NEEDS_POWER_CYCLE                   ' the entry gate: no frame in CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back
 
   ' Send the CMD12 frame and its stuff byte. Both arms put the same seven bytes on the wire;
@@ -27291,6 +27438,11 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
   stuff := sp_transfer_8($FF)                           ' Stuff byte (required by spec)
 #endif
 
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if test_force_stop_bytes_left > 0
+    stuff := $FF                                        ' the hook: the reply is read from the forged bytes, so the stuff byte's slot holds none
+#endif
+
   ' Capture raw byte stream for framing analysis, then find R1
   bytefill(@cmd12_capture, $FF, 16)
   cmd12_capture_len := 0
@@ -27309,6 +27461,8 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
   timeout := GETCT()                                    ' the wait's start
   idx := 0
   bOorPassed := FALSE
+  pend := 0
+  shift := 0
   if status <> 0
     idx := 16                                           ' no frame to hear a reply to: nothing is waited for or captured
   elseif (bIdle AND stuff <> RX_EXPIRED AND (stuff & $80) == 0) OR stuff == $FE
@@ -27319,15 +27473,35 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
   else
     repeat
       resp := sp_transfer_8($FF)
+#ifdef SD_INCLUDE_TEST_HOOKS
+      if test_force_stop_bytes_left > 0                 ' the hook: this byte of the reply wait reads as a forged one, the card's own clocked out
+        resp := test_force_stop_bytes[2 - test_force_stop_bytes_left]
+        test_force_stop_bytes_left--
+#endif
       if idx < 16
         cmd12_capture[idx] := resp
         idx++
+      if pend <> 0
+        ' resp is the byte after one with bit 7 set: a reply off the byte grid when the line is back
+        ' to idle in the bits the reply left of resp (see the header)
+        shift := 0
+        lowMask := $80
+        repeat while pend & lowMask
+          shift++
+          lowMask >>= 1
+        lowMask := (lowMask << 1) - 1                   ' the low (8 - shift) bits
+        if resp <> RX_EXPIRED AND resp <> $FF AND (resp & lowMask) == lowMask
+          resp := ((((pend << 8) | resp) << shift) >> 8) & $FF    ' the reply realigned (bit 7 clear), judged below as a reply on the grid is
+        else
+          shift := 0                                    ' not a reply: the first byte is passed over and resp is judged below
+        pend := 0
       if resp == $FE OR (resp <> RX_EXPIRED AND (resp & $80) == 0)
         ' The R1 is the first byte with bit 7 clear, or a start token (the card's own block, see
         ' the header). One out-of-range error token is passed over after a read that ended on the
-        ' card's last sector.
+        ' card's last sector, on the grid or realigned.
         if resp == $08 AND stop_pass_oor AND NOT bOorPassed
           bOorPassed := TRUE
+          shift := 0                                    ' a realigned token passed over is not the stop's reply
 #ifdef SD_INCLUDE_TEST_HOOKS
           test_path_count[TPC_LAST_SECTOR_TOKEN]++
           test_path_reason[TPC_LAST_SECTOR_TOKEN] := card_state_reason
@@ -27336,7 +27510,9 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
           cmd12_capture_len := idx                      ' Bytes received through R1
           last_cmd12_r1 := resp
           quit
-      if (GETCT() - timeout) +>= clkfreq / 1000 * 100 OR (stop_ncr_only AND idx >= NCR_MAX_BYTES)   ' 100ms timeout, or the NCR window of an end's stop
+      elseif resp <> RX_EXPIRED AND resp < $F8
+        pend := resp                                    ' bit 7 set and one to four leading 1 bits: it may begin a reply off the byte grid
+      if (GETCT() - timeout) +>= clkfreq / 1000 * 100 OR (stop_ncr_only AND idx >= NCR_MAX_BYTES AND pend == 0)   ' 100ms timeout, or the NCR window of an end's stop (a pair begun in its last byte is read whole)
         cmd12_capture_len := idx
         DEBUG[CH_RECOVER]("  [sendStopTransmission] TIMEOUT waiting for R1")
         status := E_TIMEOUT
@@ -27388,6 +27564,12 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
         last_cmd12_busy := 0                            ' Success
 #ifdef SD_INCLUDE_TEST_HOOKS
   test_cmd12_stops_sent++                               ' the stop has gone out and been answered or timed out: counted for getTestCmd12StopCount()
+  test_force_stop_bytes_left := 0                       ' the hook is one-shot: a reply read before both bytes were handed leaves none for a later stop
+#endif
+#ifdef SD_INCLUDE_HEALTH
+  if shift > 0                                          ' counted here, once the stop is over, and not while its reply was being read
+    stop_reply_shifts++
+    stop_reply_last_shift := shift
 #endif
 
 PRI sendTokenGap() : bExpired
@@ -27944,9 +28126,13 @@ PRI endCard(phase) : status | ph, bOk, bCeil, bPhase, dRes, dByte, stopSt, c13, 
   if bOk AND NOT bCeil
     ' (b): the status check. Its STATUS byte never decides; its R1 does.
     c13 := checkCardStatus(@"endCard")
+#ifdef SD_INCLUDE_HEALTH
     if c13 == CSTAT_NOT_CHECKED
       end_cmd13_skipped++
     elseif c13 == E_TIMEOUT
+#else
+    if c13 == E_TIMEOUT                                 ' a skipped check (CSTAT_NOT_CHECKED) is neither of the cases below
+#endif
       bOk := FALSE                                      ' no reply, a stream or a short capture
     elseif c13 == E_IO_ERROR
       ' An R1 other than $00 is no confirmation, except the one reply a write that ended on the
@@ -28569,7 +28755,7 @@ PRI do_release_card() : status | resp, busy_status, bCeil, bRefused, st
 '   3. With CS low again (the end left it high, and a deselected card cannot show busy: Physical
 '      Layer 7.2.4), wait for the card's busy to end, the wait every write ends with:
 '      waitBusyLine() of WC_HANDBACK, which lasts at most busy_ceiling_now. The busy getters
-'      (debugGetLastBusy*) are saved before this wait and restored after it, so the hand-back
+'      (getLastBusy*) are saved before this wait and restored after it, so the hand-back
 '      leaves the last write's figures alone. CS is then raised and one byte clocked before any
 '      frame, so the first command byte is not clocked with CS low.
 '   4. CMD59(0) when the card's checking is on or its mode is not known, after the busy and never
@@ -28627,7 +28813,7 @@ PRI do_release_card() : status | resp, busy_status, bCeil, bRefused, st
       saved_busy_ticks := last_busy_ticks
 #endif
       pinl(cs)                                                                  '  selected again, since the end left CS high: only a selected card shows busy on DataOut
-      busy_status := waitBusyLine(WC_HANDBACK)                                  '  its own class: busy_ceiling_now, whatever debugSetWriteTimeout() set
+      busy_status := waitBusyLine(WC_HANDBACK)                                  '  its own class: busy_ceiling_now
       endTransaction()                                                          '  CS high and one byte clocked before any frame
 #ifdef SD_INCLUDE_HEALTH
       last_busy_ms := saved_busy_ms
@@ -29564,12 +29750,16 @@ PRI parseMfrId(p_cid) : mfr_id
   DEBUG[CH_IDENT]("  [parseMfrId] Manufacturer ID=", uhex_byte_(mfr_id))
 
 PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ms, time_val, time_unit, sector_size_field
-' Extract timeout values from CSD register - sets card_read_timeout_ms, and in an INSTRUMENT
-' build clears card_write_timeout_ms (the override of the write busy ceiling).
+' Extract timeout values from CSD register - sets card_read_timeout_ms, and in a REGISTERS
+' build card_write_timeout_ms.
 ' READ:  SDHC/SDXC fixed at 100 ms; SDSC derived from TAAC/NSAC, clamped to [100 ms, 5 s].
 '        The token wait itself runs to at least READ_TOKEN_FLOOR_MS (waitDataToken()).
-' WRITE: busy_ceiling_now for EVERY card class. The R2W_FACTOR-derived write path was
-'        retired, so a card class no longer changes the write ceiling.
+' WRITE: the card's figure from Physical Layer 4.6.2.2, reported by getWriteTimeout() and used
+'        by nothing in the driver: SDHC 250 ms; SDXC 500 ms, the longest busy that section
+'        allows it (an SDXC card has a C_SIZE above $00_FFFF, a capacity above 32 GB); SDSC
+'        100 times the typical program time (the read access time times 2 to the power
+'        R2W_FACTOR) or 250 ms, whichever is lower. The driver's own write wait runs to
+'        busy_ceiling_now for EVERY card class.
 ' Also sets card_erase_block_sectors from CSD SECTOR_SIZE (same field for both CSD v1.0 and v2.0).
 ' On SDHC/SDXC that field is fixed at 7Fh and is not related to erase, so the value is 128.
 '
@@ -29603,10 +29793,10 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ms, tim
     ' wasted cycles against the cog-independence principle, for no conformance gain.
     ' A healthy card's writes typically finish in about 1 ms and at worst tens of ms, so
     ' this costs healthy traffic nothing. IT BITES ONLY ON FAILING WRITES.
-#ifdef SD_INCLUDE_INSTRUMENT
-    card_write_timeout_ms := 0                                                    ' no override: debugSetWriteTimeout() sets one
+#ifdef SD_INCLUDE_REGISTERS
+    card_write_timeout_ms := ((BYTE[p_csd + 7] & $3F) <> 0) ? 500 : 250           ' C_SIZE bits [21:16] set: above 32 GB, an SDXC card (500 ms); otherwise SDHC (250 ms)
 #endif
-    DEBUG[CH_IDENT]("  [parseTimeouts] SDHC/SDXC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(busy_ceiling_now), "ms")
+    DEBUG[CH_IDENT]("  [parseTimeouts] SDHC/SDXC: read=", udec_(card_read_timeout_ms), "ms, ceiling=", udec_(busy_ceiling_now), "ms")
   else
     ' CSD Version 1.0 (SDSC): Calculate from TAAC, NSAC, R2W_FACTOR
     taac := BYTE[p_csd + 1]                                                       ' Data read access time-1 (TAAC)
@@ -29647,17 +29837,17 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ms, tim
     read_timeout_ms := (time_val * time_unit) / 100_000
     card_read_timeout_ms := read_timeout_ms #> 100 <# 5_000                       ' Min 100ms, max 5s
 
-    ' *** THE SDSC R2W_FACTOR-DERIVED WRITE TIMEOUT IS NOT USED. *** The spec's formula
-    ' (read timeout * 2^R2W_FACTOR, TAAC * 2^R2W up to ~24s on slow cards) can yield up to
-    ' 30 s, and a 30-second busy wait is not a conformance win -- it is a cog halted for
-    ' 9.6 billion cycles. The same fixed ceiling applies to every card class, so there is
-    ' one number to reason about instead of two, and r2w_factor is read for diagnostics only.
-#ifdef SD_INCLUDE_INSTRUMENT
-    card_write_timeout_ms := 0                                                    ' no override: debugSetWriteTimeout() sets one
+    ' *** THE SDSC R2W_FACTOR-DERIVED WRITE TIMEOUT IS REPORTED, NOT WAITED ON. *** The spec's
+    ' formula (100 times the typical program time, the lower of that and 250 ms, 4.6.2.2) is
+    ' the card's figure, and getWriteTimeout() gives it. The driver's own write wait does not
+    ' use it: one fixed ceiling applies to every card class, so there is one number to reason
+    ' about when a write does not finish.
+#ifdef SD_INCLUDE_REGISTERS
+    card_write_timeout_ms := ((read_timeout_ms #> 1) << (r2w_factor <# 5)) <# 250   ' at least 1 ms of access time; R2W_FACTOR 6 and 7 are reserved (Table 5-13) and read as 5
 #endif
 
     DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: TAAC=", uhex_byte_(taac), " NSAC=", udec_(nsac), " R2W=", udec_(r2w_factor))
-    DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(busy_ceiling_now), "ms")
+    DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: read=", udec_(card_read_timeout_ms), "ms, ceiling=", udec_(busy_ceiling_now), "ms")
 
 PRI identifyCard() : bOk | cid[4], csd[4], attempt
 ' Read card identity and configure adaptive timing.
@@ -29704,8 +29894,8 @@ PRI identifyCard() : bOk | cid[4], csd[4], attempt
     card_sector_count := 0                              ' size unknown: pastCardEnd() refuses nothing
     card_max_speed_hz := 25_000_000                     ' Default to 25 MHz
     card_read_timeout_ms := 100                         ' Safe defaults
-#ifdef SD_INCLUDE_INSTRUMENT
-    card_write_timeout_ms := 0                          ' no override
+#ifdef SD_INCLUDE_REGISTERS
+    card_write_timeout_ms := 250                        ' the SDHC figure, as the default
 #endif
     if attempt == 2
       bOk := FALSE
@@ -30218,8 +30408,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
 ' SECTOR_SIZE field plus one) via the CMD32/CMD33/CMD38 sequence.
 ' End address is computed as start_sector + (card_erase_block_sectors - 1). After CMD38 we wait for MISO to return to $FF
 ' (busy completion) for 250 ms per block of the span and at least the write busy ceiling -- the
-' ceiling's default, NOT the overridable card_write_timeout_ms, because this path is destructive
-' and must not honour a knob. A CMD13 follows the busy and judges the card's account of the erase.
+' ceiling's default, because this path is destructive and must not honour a knob. A CMD13 follows the busy and judges the card's account of the erase.
 '
 ' Consolidated debug: every failure path captures (failed_cmd, failed_r1,
 ' failed_msg_ptr) and emits one debug record at the end of the method, instead of

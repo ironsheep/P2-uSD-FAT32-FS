@@ -17,8 +17,8 @@ sd-card-driver/
 │   ├── CONDITIONAL-COMPILATION-GUIDE.md   Feature flags and what each adds
 │   ├── SD-CARD-PERFORMANCE.md             Card selection and performance rankings
 │   ├── SD-CARD-UTILITIES.md               Format, audit, fsck, characterize, benchmark
-│   ├── MIGRATION-GUIDE-v1.8.0.md          Upgrading to v1.8.0 (read this first)
-│   ├── MIGRATION-GUIDE-v1.7.0.md          Upgrading from v1.6.x (v1.7.0 was not released; read before the v1.8.0 guide)
+│   ├── MIGRATION-GUIDE-v2.0.0.md          Upgrading to v2.0.0 (read this first)
+│   ├── MIGRATION-GUIDE-v1.7.0.md          Upgrading from v1.6.x (v1.7.0 was not released; read before the v2.0.0 guide)
 │   ├── MIGRATION-GUIDE-v1.2.0.md          Upgrading from v1.0/v1.1
 │   ├── SPI-PHASE-MARGIN-API.md            Diagnostic timing knobs
 │   ├── DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md  What was wrong, and what fixed it (v1.7.0 was not released)
@@ -124,7 +124,7 @@ boolean, so compare against 0 rather than testing truthiness. See
 
 Every wait the driver makes on the card is bounded. A call that meets a fault that leaves the
 card not idle ends what the card may be doing, re-initialises and proves the card, and runs once
-more, all inside the call. A busy that outlasts the busy ceiling (2000 ms by default), or a card
+more, all inside the call. A busy that outlasts the busy ceiling (2000 ms by default, settable with `SD_INCLUDE_ADVANCED`), or a card
 the driver cannot recover, returns `E_CARD_NEEDS_POWER_CYCLE`: `unmount()`, remove power from
 the card (reseating alone does not help), `mount()`, then check the volume. `stop()` hands the
 card back idle and returns the outcome.
@@ -165,7 +165,7 @@ The default configuration uses base pin 56 (P2 Edge Module), giving pins P58-P61
 
 > **System clock:** Formal driver support is up to 320 MHz (Parallax's documented PLL maximum): the driver runs at any system clock that supports the 25 MHz SPI rate, up to 320 MHz. The project's internal testing goes up to 340 MHz, tested clean on two P2 boards; at 350 MHz one of the two boards' hub RAM returned wrong bits, so 350 MHz is not supported. At 320 MHz the SPI clock is 22.857 MHz (a half-period of 7 system clocks); at 250 or 300 MHz it is exactly 25 MHz. High speed runs at sysclk / 8 (40 MHz at 320 MHz), so the clock that gives an exact 25 MHz at default speed (300 MHz) is not the one that gives the fastest high speed (320 MHz); see [Choosing the system clock](DOCs/SD-CARD-PERFORMANCE.md#choosing-the-system-clock-default-speed-against-high-speed).
 
-> **Socket timing:** Two sockets wired to the same P2 can differ measurably in signal timing — on our bench, an external header-wired adapter adds a ~3 ns-class round-trip delay over the P2 Edge module's onboard socket. At the standard 25 MHz both carry wide margin, but a card that is itself timing-marginal may misbehave in one socket and work in the other. If you see socket-dependent card behavior, see the Socket Timing Differences section of the [Card Performance](DOCs/SD-CARD-PERFORMANCE.md) guide and the *Receive Alignment and Socket Timing* section of the [Theory of Operations](DOCs/SD-CARD-DRIVER-THEORY.md); the full characterization — how the two sockets were measured, the read and write phase maps, and the recipe for measuring your own board — is in [Case Study: What a Socket Costs](DOCs/Research/SD-SOCKET-TIMING-CASE-STUDY.md). Since v1.8.0 the read-path alignment sits at the centre of its measured passing band rather than the lower edge, which equalises read margin between sockets. The one socket-dependent failure we had under investigation turned out not to be a timing effect at all: it was a card left mid-transfer by the boot sequence on shared flash/microSD pins, and v1.8.0 fixes it at card initialisation. The full investigation is written up in [Case Study: The Card That Would Not Start](DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md).
+> **Socket timing:** Two sockets wired to the same P2 can differ measurably in signal timing — on our bench, an external header-wired adapter adds a ~3 ns-class round-trip delay over the P2 Edge module's onboard socket. At the standard 25 MHz both carry wide margin, but a card that is itself timing-marginal may misbehave in one socket and work in the other. If you see socket-dependent card behavior, see the Socket Timing Differences section of the [Card Performance](DOCs/SD-CARD-PERFORMANCE.md) guide and the *Receive Alignment and Socket Timing* section of the [Theory of Operations](DOCs/SD-CARD-DRIVER-THEORY.md); the full characterization — how the two sockets were measured, the read and write phase maps, and the recipe for measuring your own board — is in [Case Study: What a Socket Costs](DOCs/Research/SD-SOCKET-TIMING-CASE-STUDY.md). Since v2.0.0 the read-path alignment sits at the centre of its measured passing band rather than the lower edge, which equalises read margin between sockets. The one socket-dependent failure we had under investigation turned out not to be a timing effect at all: it was a card left mid-transfer by the boot sequence on shared flash/microSD pins, and v2.0.0 fixes it at card initialisation. The full investigation is written up in [Case Study: The Card That Would Not Start](DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md).
 
 ## Documentation
 
@@ -177,11 +177,11 @@ The default configuration uses base pin 56 (P2 Edge Module), giving pins P58-P61
 | [Conditional Compilation](DOCs/CONDITIONAL-COMPILATION-GUIDE.md) | Feature flags and what each one adds |
 | [Card Performance](DOCs/SD-CARD-PERFORMANCE.md) | Card selection, identification, and performance rankings |
 | [Utilities](DOCs/SD-CARD-UTILITIES.md) | Format, audit, fsck, characterize, benchmark |
-| [Migration to v1.8.0](DOCs/MIGRATION-GUIDE-v1.8.0.md) | Moving to v1.8.0 — read this first when upgrading. From v1.6.1, read the v1.7.0 guide below first |
-| [Migration to v1.7.0](DOCs/MIGRATION-GUIDE-v1.7.0.md) | Moving from v1.6.x (v1.7.0 was not released; v1.6.1 code reads this, then the v1.8.0 guide) |
+| [Migration to v2.0.0](DOCs/MIGRATION-GUIDE-v2.0.0.md) | Moving to v2.0.0 — read this first when upgrading. From v1.6.1, read the v1.7.0 guide below first |
+| [Migration to v1.7.0](DOCs/MIGRATION-GUIDE-v1.7.0.md) | Moving from v1.6.x (v1.7.0 was not released; v1.6.1 code reads this, then the v2.0.0 guide) |
 | [Migration to v1.2.0](DOCs/MIGRATION-GUIDE-v1.2.0.md) | Moving from v1.0/v1.1 error-code patterns |
 | [SPI Phase-Margin API](DOCs/SPI-PHASE-MARGIN-API.md) | Diagnostic timing knobs for unfamiliar boards and sockets |
-| [Driver Evolution v1.6.0–v1.7.0](DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md) | Technical account of the defects fixed across three releases (v1.7.0 was not released; its fixes ship in v1.8.0) |
+| [Driver Evolution v1.6.0–v1.7.0](DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md) | Technical account of the defects fixed across three releases (v1.7.0 was not released; its fixes ship in v2.0.0) |
 | [Case Study: The Card That Would Not Start](DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md) | Root-cause study of cards wedged by boot-time traffic on shared pins, and the one-command fix |
 | [Case Study: What a Socket Costs](DOCs/Research/SD-SOCKET-TIMING-CASE-STUDY.md) | Measuring two microSD sockets against each other: the read and write phase maps, and the defaults they set |
 

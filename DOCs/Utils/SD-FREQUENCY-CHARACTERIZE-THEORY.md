@@ -184,7 +184,7 @@ Each test does:
 
 A PASS is zero mismatches across all 4 KB. A FAIL is any mismatch. A non-`SUCCESS`
 status from `writeSectorsRaw` or `readSectorsRaw` (both return a status, not a
-count, since v1.8.0) also fails, and the first three byte mismatches are dumped
+count, since v2.0.0) also fails, and the first three byte mismatches are dumped
 for diagnostic context.
 
 ## Boundary Analysis

@@ -86,7 +86,7 @@ data-correctness failure wearing a null check.
 
 The measured observation is right, and the mechanism "`COGSTOP` releases a held lock" is wrong.
 
-**Observation, unchanged:** a held `api_lock` (the driver's single lock before v1.8.0) read FREE
+**Observation, unchanged:** a held `api_lock` (the driver's single lock before v2.0.0) read FREE
 immediately after the owner cog was stopped (measured 3/3 by the lock-orphan probe, retired with the
 single lock; it is in the repository history). The queue-primitives probe
 (`diagnostic-tests/SD_queue_primitives_probe`) measured it again as its COGSTOP control, and measured

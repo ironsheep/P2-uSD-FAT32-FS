@@ -1,0 +1,1065 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_stop_capture.spin2
+''   Purpose.... Record the CMD12 stops a card answers on the wire, with the driver's own view of
+''               each stop beside the recording, so a stop's reply can be measured bit by bit
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 9 DEC 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT MEASURES
+''
+''   Some cards answer the CMD12 that stops a multi-block read with an R1 of $08 (COM_CRC_ERROR),
+''   and the reply often begins one to three bits off the byte grid the host counts from the CS
+''   fall: $FF $84 $7F and $E1 $1F both read as $08 once realigned, and a start token has been seen
+''   arriving one bit early ($FC $23 during the stop's frame). The SanDisk Industrial 16 GB card
+''   (MID $03) does this. This program records such stops with the bus recorder, so the MISO bits
+''   of the block before the stop, the stop's frame on MOSI, the stuff byte and the reply can be
+''   placed on the clock grid counted from the CS fall (tools/cap_decode.py --stop-grid).
+''
+''   Each capture is one driver call. Beside its recording it prints what the driver saw of the
+''   stop: getLastCMD12R1() and getLastCMD12Result(), getStopReplyShifts(), the 16 bytes of
+''   getLastCMD12Capture() and the 7 of getLastCMD12PreCapture(), getLastUnconfirmedStop(),
+''   cardState(), the recovery counts and the arm, phase and repetition.
+''
+'' THE ARMS
+''
+''   One arm a build, chosen by -D, so each sealed binary is one run and the card can be
+''   power-cycled between runs:
+''
+''     arm  -D            the calls                                                    captures
+''     R1   CAPTURE_R1    readSectorsRaw() of 1, 2 and 8 blocks, CMD23 forced off        12
+''          (or none)     (setCmd23SupportOverride(-1)), so each read ends with CMD12;
+''                        4 repetitions of the three counts
+''     R2   CAPTURE_R2    a read whose burst is stalled (setTestForceStreamerStall()):     8
+''                        readSectorRaw() (CMD17), then readSectorsRaw() of 2 blocks;
+''                        4 repetitions of each
+''     R3   CAPTURE_R3    the multiblock suite's no-data-response case: a 4-block           4
+''                        writeSectorsRaw() whose second data response is forged
+''                        missing (setTestForceDrespTimeout(2)); 4 repetitions
+''     R4   CAPTURE_R4    R1's reads with command CRC checking as the init left it, then    18
+''                        off (setCommandCRCChecking(FALSE)), then on (TRUE); 2
+''                        repetitions of the three counts in each phase
+''     R5   CAPTURE_R5    R1's reads at the SPI clock the init left, then at half of it     18
+''                        (setSPISpeed()), then asked for the first again; 2 repetitions
+''                        of the three counts in each phase
+''
+''   A build arm and not one sequence of all five: the ring is dumped once per capture (about
+''   7 s each), so the five groups in one run would take some 10 minutes with no power cycle
+''   between them, and R3 is the only arm that writes. The hub would hold the sequence; the
+''   per-arm build keeps the read-only arms apart from the writing one and each run short.
+''
+''   CMD23 is forced off (setCmd23SupportOverride(-1)) in every arm, so every multi-block read
+''   ends with the CMD12 under study.
+''
+'' THE RECORDING AND ITS WATCHER
+''
+''   The bus recorder (isp_bus_monitor's instrument, BUS_INSTRUMENT, its capture cog on cog 7) is
+''   armed for each capture, triggered with the bus idle, and marked just before the call. A cog
+''   of this program (cog 3, the watcher) then watches the CS pin: it waits for the first CS rise
+''   that ends a CS-low stretch of LONG_LOW_US or more (the data transaction; a CMD13 or a CMD55 is
+''   far shorter) and freezes the recording FREEZE_AFTER_US after that rise. The freeze lands
+''   after the stop and its reply, and after the CS-high byte and re-selection the end of a
+''   failed stop makes, but before a recovery's slow re-initialisation would overwrite them. When
+''   no such stretch comes before the call returns, this cog freezes the recording as the call
+''   returns. The watcher samples CS from a Spin2 loop, so a CS-high pulse as short as one byte
+''   (0.35 us at the default clock) can pass between two of its reads; the stretch is then
+''   measured to the next rise, and the freeze comes that much later.
+''
+''   The ring is RING_BYTES deep: one byte per two system clocks while a segment is open, 160
+''   bytes a microsecond at 320 MHz, 1_228 us in all. At the freeze it holds about 1_028 us of the
+''   bus before the CS rise when the transaction was one segment. A stalled burst (R2) is followed
+''   by 0.4 s with SCK still: the recorder closes the segment 500 us after its last edge and writes
+''   an 80_000-byte idle tail, so the burst segment keeps the bytes the ring has left after the
+''   tail and the stop's segment (SSC RING prints the budget). The stop of a write (R3) comes
+''   after the drain of the block and the card's busy; a busy longer than the ring pushes the
+''   start of the transaction out.
+''
+'' THE CARD'S STATE AFTER EACH CAPTURE
+''
+''   After each capture the program reads cardState() and runs probeCardIdle() (one CMD13, a
+''   status of $00 and a $FF after it), after the freeze, so neither is recorded. The rule: a card
+''   that reads CST_NEEDS_POWER_CYCLE after the call or after the probe, or whose probe returns
+''   E_CARD_NEEDS_POWER_CYCLE, stops the arm (SSC ARM STOPPED); any other state is recorded
+''   (SSC READY verdict=NOT-READY) and the arm goes on. The run's verdict line counts both.
+''
+'' WHAT IT WRITES TO THE CARD
+''
+''   R1, R2, R4 and R5 write nothing: they read READ_LBA to READ_LBA + 7. R3 writes four sectors,
+''   where the multiblock suite's no-data-response test writes them: the suite's scratch region
+''   (utils.scratchRegionRead() for its 379 sectors, its clusters free in FAT1 and FAT2), offsets
+''   34 to 37, with the fences at 33 and 38 read before and after and never written. R3 refuses a
+''   card the card table never writes (PSN $0000_0E2F among them) before anything is written.
+''
+'' THE PRINTED LINES (cog 1)
+''
+''   SSC ARM     arm= captures= lba=
+''   SSC CARD    the card's identity from its CID; SSC CID the bytes
+''   SSC SITE    the sectors read or written
+''   SSC RING    the ring's budget
+''   SSC PHASE   R4 and R5: what each phase set
+''   per capture, before its REC lines:
+''   SSC CALL    seq= arm= phase= rep= blocks= lba= status= t_us= hz= hp= hs= crc=
+''   SSC STOP    seq= stops=+<n> r1= result= shifts=<before>..<after> last_shift= cmd13= state=
+''               reason= errs=
+''   SSC RECOVERY seq= proven=+ failed=+ retried=+ last reason/step/status/hs= fail_path= read=
+''   SSC DATA    seq= ff_bytes= (reads only: the read's $FF bytes, which the bit measure would
+''               take for an idle line) and its first bytes
+''   SSC CAP     seq= n= and the 16 bytes of getLastCMD12Capture(), two lines
+''   SSC PRE     seq= and the 7 bytes of getLastCMD12PreCapture()
+''   SSC UNCONF  seq= stops=<since start> new=<this call's> n= r1= outcome=; its CAP and PRE
+''               bytes on two more lines when the call added one
+''   SSC WATCH   seq= result=<froze|caller|expired|refused> low_us= rise_to_call_end_us=
+''               freeze= owner_freeze= finish=
+''   then REC CAPTURE (label words id=SSC-<arm> arm=SSC grp=<arm> phase= rep= blocks= hp= speed=
+''   crc= win=STOP dt_us=FREEZE_AFTER_US), REC READING, REC HEALTH, REC META and REC RING
+''   SSC READY   seq= state= reason= probe= detail= state_after_probe= verdict=
+''   SSC WRITE   R3: seq= readback= equal=<sectors>/4 fences=ok|CHANGED
+''   SSC: arm= captures=<made>/<planned> recorded= not_ready= stopped=yes|no
+''
+'' RUN (from tools/) AND DECODE
+''
+''   ./run_test.sh ../diagnostic-tests/SD_stop_capture.spin2 -t 210 -D CAPTURE_R1
+''   ./run_test.sh ../diagnostic-tests/SD_stop_capture.spin2 -t 170 -D CAPTURE_R2
+''   ./run_test.sh ../diagnostic-tests/SD_stop_capture.spin2 -t 130 -D CAPTURE_R3
+''   ./run_test.sh ../diagnostic-tests/SD_stop_capture.spin2 -t 270 -D CAPTURE_R4
+''   ./run_test.sh ../diagnostic-tests/SD_stop_capture.spin2 -t 270 -D CAPTURE_R5
+''
+''   python3 -I rec_extract.py logs/SD_stop_capture_<stamp>.log -o <dir>
+''   python3 -I cap_decode.py <dir>/<stem>.rec.<NNNN>.cap --stop-grid
+''
+''   rec_extract.py splits the transcript at each REC CAPTURE label and writes one .cap per
+''   segment, named by the label's seq, id, rep and win, with the label's hp in its header.
+''   cap_decode.py --stop-grid places each MISO start token and the stop's reply on the 8-clock
+''   grid counted from the CS fall, decodes the stop's frame on MOSI at whatever bit it starts,
+''   counts the clocks from the last block's CRC to the frame, and says where MISO data stops after
+''   the frame's end bit.
+''
+'' Settings: DEBUG_COGS=%11, DEBUG_PIN_RX=54 (P63 is the recorder's SCK lane), BUS_INSTRUMENT,
+'' and the driver flags the multiblock and error injection suites build with (SD_INCLUDE_ALL,
+'' SD_INCLUDE_TEST_HOOKS, SD_INCLUDE_STACK_CHECK), which it sets itself; 320 MHz only. The
+'' recorder samples through the internal NEIGHBOUR_56 lanes; a build with MON_LANDED_PADS is
+'' refused.
+''
+'' =================================================================================================
+
+CON
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+     ' Per-cog debug-INTERRUPT enable: the observer (cog 0) and this program (cog 1). The driver's
+     ' worker, the watcher (cog 3) and the recorder (cog 7) never print.
+     DEBUG_COGS      = %0000_0011
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+     DEBUG_PIN_RX    = 54                       ' off P63, the recorder's SCK lane; P54 must be free on the board
+
+     SD_CS           = mon.SD_CS                ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI         = mon.SD_MOSI
+     SD_MISO         = mon.SD_MISO
+     SD_SCK          = mon.SD_SCK
+
+     SUITE_STACK_LONGS = 1024
+     REC_FINISH_MS   = 1_000                    ' finish(): the longest wait for cog 7 to report done
+     TEXT_MAX        = 191                      ' the characters labelBuf holds before its zero
+
+     ' The recording ring, in bytes: a multiple of 64. 1_228 us of bus at 320 MHz; each capture's
+     ' dump takes about 7 s.
+     RING_BYTES      = 3_072 * 64
+
+     ' The watcher (cog 3)
+     COG_WATCH       = utils.COG_HELPER_BASE    ' the watcher's fixed id in the cog map
+     WATCH_STACK_LONGS = 128
+     LONG_LOW_US     = 60                       ' a CS-low stretch this long or longer is a data transaction
+     FREEZE_AFTER_US = 200                      ' the freeze, after the CS rise that ends it
+     WATCH_LIMIT_MS  = 3_000                    ' the watcher gives up after this, longer than a stalled burst's 0.4 s
+     STAND_DOWN_MS   = 50                       ' the longest wait for the watcher to answer a cancel
+     W_IDLE          = 0
+     W_FROZE         = 1                        ' the watcher froze the recording
+     W_CANCELLED     = 2                        ' the call returned first
+     W_EXPIRED       = 3                        ' WATCH_LIMIT_MS passed with no long stretch
+     W_REFUSED       = 4                        ' the instrument refused the watcher's freeze
+
+     SECTOR          = 512
+     MAX_BLOCKS      = 8
+     READ_LBA        = 32_768                   ' the reads' first sector: R1, R2, R4 and R5 read READ_LBA .. READ_LBA + 7
+
+     ' R3: where the multiblock suite's no-data-response test writes, as offsets from its scratch region
+     MB_SCRATCH_SECTORS = 379                   ' the multiblock suite's SCRATCH_SECTORS: its region is chosen for this count
+     MB_OFF_MID      = 34                       ' its no-data-response range, 34 .. 37, fenced by 33 and 38
+     MB_RANGE_COUNT  = 4
+     DRESP_LOST_BLOCK = 2                       ' the block whose data response is forged missing
+
+     ' Arm kinds
+     KIND_READ       = 0                        ' R1
+     KIND_STALL      = 1                        ' R2
+     KIND_WRITE      = 2                        ' R3
+     KIND_CRC        = 3                        ' R4
+     KIND_SPEED      = 4                        ' R5
+
+' One arm a build: at most one CAPTURE_ symbol, R1 when there is none.
+#ifdef CAPTURE_R1
+#define SSC_ARM_CHOSEN
+#endif
+#ifdef CAPTURE_R2
+#ifdef SSC_ARM_CHOSEN
+#error "SD_stop_capture runs one arm a build: give one of CAPTURE_R1, CAPTURE_R2, CAPTURE_R3, CAPTURE_R4 and CAPTURE_R5"
+#endif
+#define SSC_ARM_CHOSEN
+#endif
+#ifdef CAPTURE_R3
+#ifdef SSC_ARM_CHOSEN
+#error "SD_stop_capture runs one arm a build: give one of CAPTURE_R1, CAPTURE_R2, CAPTURE_R3, CAPTURE_R4 and CAPTURE_R5"
+#endif
+#define SSC_ARM_CHOSEN
+#endif
+#ifdef CAPTURE_R4
+#ifdef SSC_ARM_CHOSEN
+#error "SD_stop_capture runs one arm a build: give one of CAPTURE_R1, CAPTURE_R2, CAPTURE_R3, CAPTURE_R4 and CAPTURE_R5"
+#endif
+#define SSC_ARM_CHOSEN
+#endif
+#ifdef CAPTURE_R5
+#ifdef SSC_ARM_CHOSEN
+#error "SD_stop_capture runs one arm a build: give one of CAPTURE_R1, CAPTURE_R2, CAPTURE_R3, CAPTURE_R4 and CAPTURE_R5"
+#endif
+#define SSC_ARM_CHOSEN
+#endif
+
+' The recorder watches the Edge socket at 320 MHz, through its internal neighbour lanes.
+#ifdef MON_LANDED_PADS
+#error "SD_stop_capture records through the NEIGHBOUR_56 internal capture: build it without MON_LANDED_PADS"
+#endif
+#ifdef SD_PINS_EXTERNAL
+#error "SD_stop_capture cannot build with SD_PINS_EXTERNAL: the bus recorder watches the Edge socket's pins"
+#endif
+#ifdef SD_TEST_CLK_200
+#define SSC_TEST_CLK
+#elseifdef SD_TEST_CLK_201
+#define SSC_TEST_CLK
+#elseifdef SD_TEST_CLK_250
+#define SSC_TEST_CLK
+#elseifdef SD_TEST_CLK_251
+#define SSC_TEST_CLK
+#elseifdef SD_TEST_CLK_300
+#define SSC_TEST_CLK
+#elseifdef SD_TEST_CLK_301
+#define SSC_TEST_CLK
+#elseifdef SD_TEST_CLK_340
+#define SSC_TEST_CLK
+#endif
+#ifdef SSC_TEST_CLK
+#error "SD_stop_capture runs at 320 MHz only: the ring's budget and the stop timings under study are the ones at 320 MHz"
+#endif
+
+' The multiblock and error injection suites' driver flags, and the recorder.
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+
+CON { the arm }
+
+  ' ARM_KIND     KIND_* of the arm
+  ' ARM_PHASES   phases in order: R2's two calls, R4's three CRC settings, R5's three clocks
+  ' ARM_REPS     repetitions in each phase
+  ' ARM_SIZES    block counts in each repetition (sizeList)
+  ' ARM_WRITES   1: the arm writes (R3)
+#ifdef CAPTURE_R2
+  ARM_KIND       = KIND_STALL
+  ARM_PHASES     = 2
+  ARM_REPS       = 4
+  ARM_SIZES      = 1
+  ARM_WRITES     = 0
+#elseifdef CAPTURE_R3
+  ARM_KIND       = KIND_WRITE
+  ARM_PHASES     = 1
+  ARM_REPS       = 4
+  ARM_SIZES      = 1
+  ARM_WRITES     = 1
+#elseifdef CAPTURE_R4
+  ARM_KIND       = KIND_CRC
+  ARM_PHASES     = 3
+  ARM_REPS       = 2
+  ARM_SIZES      = 3
+  ARM_WRITES     = 0
+#elseifdef CAPTURE_R5
+  ARM_KIND       = KIND_SPEED
+  ARM_PHASES     = 3
+  ARM_REPS       = 2
+  ARM_SIZES      = 3
+  ARM_WRITES     = 0
+#else
+  ARM_KIND       = KIND_READ
+  ARM_PHASES     = 1
+  ARM_REPS       = 4
+  ARM_SIZES      = 3
+  ARM_WRITES     = 0
+#endif
+
+  ARM_CAPTURES   = ARM_PHASES * ARM_REPS * ARM_SIZES
+  OBSERVE_MS     = ARM_CAPTURES * 10_000 + 30_000   ' the observer's budget: 10 s a capture (the dump is about 7 s) and 30 s for the setup; the run's -t is 60 s more
+
+  ' What go() declares: SETUP (4 checks); RUN (every capture recorded, the guard zones, and in R3
+  ' every write read back with its fences unchanged); the closing unmount() and stop() (2)
+  RUN_CHECKS          = 2 + ARM_WRITES
+  EXPECT_TESTS        = 3
+  EXPECT_FIXED_CHECKS = 4 + RUN_CHECKS + 2
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' R3's write gate, and the card's name
+    mon   : "isp_bus_monitor" | MON_DEPTH = RING_BYTES  ' the ring instrument (cog 7)
+
+DAT { the arm's words }
+
+#ifdef CAPTURE_R2
+txtArmName      BYTE    "R2", 0
+sizeList        LONG    1
+#elseifdef CAPTURE_R3
+txtArmName      BYTE    "R3", 0
+sizeList        LONG    MB_RANGE_COUNT
+#elseifdef CAPTURE_R4
+txtArmName      BYTE    "R4", 0
+sizeList        LONG    1, 2, 8
+#elseifdef CAPTURE_R5
+txtArmName      BYTE    "R5", 0
+sizeList        LONG    1, 2, 8
+#else
+txtArmName      BYTE    "R1", 0
+sizeList        LONG    1, 2, 8
+#endif
+
+DAT { the run }
+
+                ALIGNL
+suite_stack     LONG    0[SUITE_STACK_LONGS]
+suite_guard     LONG    0                       ' MUST stay immediately after suite_stack
+suite_done      LONG    0
+cardDependent   LONG    0                       ' no test depends on the card: an empty list
+watch_stack     LONG    0[WATCH_STACK_LONGS + 1]    ' the watcher's stack and its guard long, laid out by utils.prepWorkerStacks()
+
+' The buffers, each followed by its guard zone (16 bytes, so every buffer stays on a long)
+rdBuf           BYTE    0[MAX_BLOCKS * SECTOR]  ' the reads; the MBR and boot sector at setup
+rdBuf_guard     BYTE    0[utils.GUARD_SIZE]
+wrBuf           BYTE    0[MB_RANGE_COUNT * SECTOR]  ' R3: the range as each repetition writes it
+wrBuf_guard     BYTE    0[utils.GUARD_SIZE]
+vrBuf           BYTE    0[MB_RANGE_COUNT * SECTOR]  ' R3: the range read back
+vrBuf_guard     BYTE    0[utils.GUARD_SIZE]
+fenceBuf        BYTE    0[3 * SECTOR]           ' R3: the two fences as setup read them, then one read back
+fenceBuf_guard  BYTE    0[utils.GUARD_SIZE]
+cidBuf          BYTE    0[16]
+cidBuf_guard    BYTE    0[utils.GUARD_SIZE]
+capBuf          BYTE    0[16]                   ' getLastCMD12Capture()
+preBuf          BYTE    0[8]                    ' getLastCMD12PreCapture(): 7 bytes
+ucapBuf         BYTE    0[16]                   ' getLastUnconfirmedStop()'s capture
+upreBuf         BYTE    0[8]                    ' and its 7 frame bytes
+labelBuf        BYTE    0[TEXT_MAX + 1]         ' the label's words that are this program's
+oidText         BYTE    0[4]
+pnmText         BYTE    0[8]
+
+                ALIGNL
+tBuf            LONG    0                       ' the buffer tAdd() and tDec() write into
+tPos            LONG    0
+
+' The card and the site
+initStatus      LONG    0
+cardSectors     LONG    0
+rangeLba        LONG    -1                      ' R3: the first sector written; -1 before one is chosen
+fenceOk         LONG    1                       ' R3: the fences read as setup found them after every repetition
+writeOk         LONG    1                       ' R3: every repetition's range read back as written
+hzInit          LONG    0                       ' R5: the clock the init left
+clkUs           LONG    0                       ' system clocks a microsecond
+
+' The run
+seqNo           LONG    0                       ' the capture's number in this transcript
+nMade           LONG    0
+nRecorded       LONG    0
+nNotReady       LONG    0
+bArmStopped     LONG    0
+
+' The watcher's mailbox: this cog writes the request, the watcher the rest
+watchCog        LONG    -1
+watchRegistered LONG    0
+watchStopStarted LONG   0
+wReq            LONG    0                       ' 1: a request is posted; the watcher clears it when it is done
+wCancel         LONG    0                       ' 1: the call returned
+wArmed          LONG    0                       ' 1: the watcher is watching this request
+wResult         LONG    0                       ' W_*
+wFreezeSt       LONG    0                       ' the watcher's freeze() status
+wLowClks        LONG    0                       ' the request: the shortest CS-low stretch that counts
+wAfterClks      LONG    0                       ' and the delay from its rise to the freeze
+wLimitClks      LONG    0                       ' and how long to watch
+wLowUs          LONG    0                       ' the stretch seen, in microseconds
+wRiseCT         LONG    0                       ' GETCT at its rise
+
+' Words
+txtWId          BYTE    "id=SSC-", 0
+txtWArm         BYTE    " arm=SSC grp=", 0
+txtWPhase       BYTE    " phase=", 0
+txtWRep         BYTE    " rep=", 0
+txtWBlocks      BYTE    " blocks=", 0
+txtWHp          BYTE    " hp=", 0
+txtWSpeed       BYTE    " speed=", 0
+txtWCrc         BYTE    " crc=", 0
+txtWWin         BYTE    " win=STOP dt_us=", 0
+txtDefault      BYTE    "default", 0
+txtHigh         BYTE    "high", 0
+txtOn           BYTE    "on", 0
+txtOff          BYTE    "off", 0
+txtTitleSetup   BYTE    "SETUP: the card initialised, its CID read, the sectors chosen, the watcher started", 0
+txtTitleRun     BYTE    "RUN: every capture made was recorded and printed, the buffers' guard zones intact", 0
+txtWhySetup     BYTE    "a SETUP check failed, so nothing is called", 0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the program on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware. A run the observer stopped before
+'' its end leaves the watcher running and a recording owned by the stopped cog: cog 0 stops the
+'' watcher, takes the recording over and gives it back.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependent)
+    utils.declareScores(0, 0)                   ' every score is a sub-check record
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, OBSERVE_MS, @sd.workerStackState)
+        if suite_done == 0
+            stopWatcher()
+            noteRefusal(@"adopt()", mon.adopt())
+            noteRefusal(@"stop()", mon.stop())
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
+' Runs on the launched cog. The done flag is set here so an early return still reaches the observer.
+
+    runTests()
+    stopWatcher()
+    noteRefusal(@"stop()-at-the-close", mon.stop())
+    bWorkerRuns := utils.workerRunning() <> 0
+    status := sd.unmount()                      ' ends the RAW session
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := utils.workerRunning() <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests()
+' The setup initialises the card, reads its CID and chooses the sectors, then starts the watcher;
+' the captures follow only when every setup check passed.
+
+    clkUs := clkfreq / 1_000_000
+    utils.noteValues3(@"SSC ARM arm=%s captures=%u lba=%u (R3: the multiblock suite's scratch range instead)", @txtArmName, ARM_CAPTURES, READ_LBA)
+    noteRefusal(@"setOutput()", mon.setOutput(@utils.note))
+    noteRefusal(@"setAnchors()", mon.setAnchors(@suite_stack, 0, 0))
+    if setup()
+        runRun()
+    else
+        utils.skipTest(@txtTitleRun, @txtWhySetup, TRUE)
+        utils.noteValues3(@"SSC: arm=%s setup=FAILED init=%d captures=0/%u recorded=0 not_ready=0 stopped=no", @txtArmName, initStatus, ARM_CAPTURES)
+
+' ---- setup ------------------------------------------------------------------------------------
+
+PRI setup() : bOk | st, pTok, bSite
+' Initialise the card in RAW mode, read its CID and print its identity, choose the sectors (R3:
+' refuse a card the write gate refuses, and choose the multiblock suite's range), and start the
+' watcher. Four checks, made on every path so the count stays fixed.
+'
+' @returns bOk - TRUE when every check passed
+
+    utils.startTest(@txtTitleSetup)
+    utils.setCheckCountPerTest(4)
+    utils.initGuard(@rdBuf_guard)
+    utils.initGuard(@wrBuf_guard)
+    utils.initGuard(@vrBuf_guard)
+    utils.initGuard(@fenceBuf_guard)
+    utils.initGuard(@cidBuf_guard)
+    utils.markCogsBeforeWorker()
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    utils.evaluateSubValue(initStatus, @"initCardOnly()", sd.SUCCESS)
+    bOk := initStatus == sd.SUCCESS
+
+    bytefill(@cidBuf, 0, 16)                    ' a CID never read is all zero, which the gate refuses
+    st := sd.E_NOT_MOUNTED
+    if bOk
+        st := sd.readCIDRaw(@cidBuf)
+    pTok := cards.refusalToken(@cidBuf)
+    noteIdentity(st, pTok)
+    if ARM_WRITES
+        utils.evaluateSubBool(st == sd.SUCCESS AND pTok == 0, @"the CID was read and names a card that may be written (the write gate)", TRUE)
+        bOk := bOk AND st == sd.SUCCESS AND pTok == 0
+    else
+        utils.evaluateSubValue(st, @"the CID was read (readCIDRaw())", sd.SUCCESS)
+        bOk := bOk AND st == sd.SUCCESS
+
+    bSite := FALSE
+    if bOk
+        sd.setCmd23SupportOverride(-1)          ' every multi-block read ends with CMD12
+        cardSectors := sd.cardSizeSectors()
+        if ARM_WRITES
+            bSite := chooseRange()
+        else
+            bSite := READ_LBA + MAX_BLOCKS <= cardSectors
+            utils.noteValues3(@"SSC SITE reads LBA %u..%u of %u sectors", READ_LBA, READ_LBA + MAX_BLOCKS - 1, cardSectors)
+    utils.evaluateSubBool(bSite, @"the sectors were chosen inside the card (R3: in the multiblock suite's scratch region, on free clusters)", TRUE)
+    bOk := bOk AND bSite
+
+    if bOk
+        startWatcher()
+    utils.evaluateSubBool(watchCog >= 0, @"the watcher runs on its cog", TRUE)
+    bOk := bOk AND watchCog >= 0
+    utils.showSubTestResults()
+
+PRI noteIdentity(st, pTok) | psn, prv, mdt
+' The card's identity from its CID, the card table's name for it and the write gate's word.
+'
+' @param st - readCIDRaw()'s status
+' @param pTok - cards.refusalToken()'s word, or 0 when the card may be written
+
+    utils.noteValues8(@"SSC CID bytes 0-7: %b %b %b %b %b %b %b %b", BYTE[@cidBuf][0], BYTE[@cidBuf][1], BYTE[@cidBuf][2], BYTE[@cidBuf][3], BYTE[@cidBuf][4], BYTE[@cidBuf][5], BYTE[@cidBuf][6], BYTE[@cidBuf][7])
+    utils.noteValues8(@"SSC CID bytes 8-15: %b %b %b %b %b %b %b %b", BYTE[@cidBuf][8], BYTE[@cidBuf][9], BYTE[@cidBuf][10], BYTE[@cidBuf][11], BYTE[@cidBuf][12], BYTE[@cidBuf][13], BYTE[@cidBuf][14], BYTE[@cidBuf][15])
+    cidText(@oidText, 1, 2)
+    cidText(@pnmText, 3, 5)
+    psn := (BYTE[@cidBuf][9] << 24) | (BYTE[@cidBuf][10] << 16) | (BYTE[@cidBuf][11] << 8) | BYTE[@cidBuf][12]
+    prv := BYTE[@cidBuf][8]
+    mdt := ((BYTE[@cidBuf][13] & $0F) << 4) | (BYTE[@cidBuf][14] >> 4)
+    utils.noteValues10(@"SSC CARD read=%d mid=%b oid=%s pnm=%s prv=%u.%u psn=%x mdt=%u/%u table=%s", st, BYTE[@cidBuf][0], @oidText, @pnmText, prv >> 4, prv & $0F, psn, 2000 + mdt, BYTE[@cidBuf][14] & $0F, cards.cardName(cards.findCard(@cidBuf)))
+    utils.noteValue(@"SSC CARD write gate: %s", pTok ? pTok : @"permitted")
+
+PRI cidText(pOut, first, count) | idx, ch
+' CID bytes first .. first + count - 1 as text, a byte that is not printable as "_".
+
+    repeat idx from 0 to count - 1
+        ch := BYTE[@cidBuf][first + idx]
+        if ch < $20 OR ch > $7E
+            ch := "_"
+        BYTE[pOut][idx] := ch
+    BYTE[pOut][count] := 0
+
+PRI chooseRange() : bOk | st, mbrSt, bootSt, bootLba, base, fatLba, twinLba, twinSt
+' R3's range as the multiblock suite chooses its scratch region: sector 0, the boot sector partition
+' entry 1 names, utils.scratchRegionRead() for MB_SCRATCH_SECTORS sectors, and the region's
+' clusters free in FAT1 and its FAT2 twin (scratchClustersFreeRead()). The range is the region's
+' MB_OFF_MID .. MB_OFF_MID + 3; the fences either side are read and kept. Reads only.
+'
+' @returns bOk - TRUE when the range was chosen and its fences read
+
+    bOk := FALSE
+    mbrSt := sd.readSectorRaw(0, @rdBuf)
+    bootLba := utils.scratchBootSector(@rdBuf)
+    bootSt := sd.E_NOT_MOUNTED
+    if mbrSt == sd.SUCCESS
+        bootSt := sd.readSectorRaw(bootLba, @rdBuf + SECTOR)
+    base := utils.scratchRegionRead(@rdBuf, mbrSt, @rdBuf + SECTOR, bootLba, bootSt, cardSectors, MB_SCRATCH_SECTORS)
+    if base < 0
+        utils.noteValues3(@"SSC SITE no scratch region: %d (MBR read %d, boot sector read %d)", base, mbrSt, bootSt)
+        return
+    fatLba := utils.scratchFatSector()
+    twinLba := utils.scratchFatTwinSector()
+    st := sd.readSectorRaw(fatLba, @rdBuf)
+    twinSt := sd.SUCCESS
+    if twinLba > 0
+        twinSt := sd.readSectorRaw(twinLba, @rdBuf + SECTOR)
+    st := utils.scratchClustersFreeRead(@rdBuf, fatLba, st, @rdBuf + SECTOR, twinLba, twinSt)
+    if st <> 0
+        utils.noteValue(@"SSC SITE the scratch region's clusters do not read free: %d", st)
+        return
+    rangeLba := base + MB_OFF_MID
+    st := sd.readSectorRaw(rangeLba - 1, @fenceBuf)
+    twinSt := sd.readSectorRaw(rangeLba + MB_RANGE_COUNT, @fenceBuf + SECTOR)
+    utils.noteValues7(@"SSC SITE writes LBA %u..%u (the multiblock suite's region from %u, offsets %u..%u); fences read %d and %d", rangeLba, rangeLba + MB_RANGE_COUNT - 1, base, MB_OFF_MID, MB_OFF_MID + MB_RANGE_COUNT - 1, st, twinSt)
+    bOk := st == sd.SUCCESS AND twinSt == sd.SUCCESS
+
+' ---- the run ----------------------------------------------------------------------------------
+
+PRI runRun() | ok
+' The budget, then every capture of the arm, then the verdict. RUN_CHECKS checks, made on every path.
+
+    utils.startTest(@txtTitleRun)
+    utils.setCheckCountPerTest(RUN_CHECKS)
+    noteBudget()
+    runCaptures()
+    utils.evaluateSubBool(nMade > 0 AND nRecorded == nMade, @"every capture made was recorded, frozen, finished and dumped", TRUE)
+    if ARM_WRITES
+        utils.evaluateSubBool(writeOk AND fenceOk, @"every write read back as written and both fences read as setup found them", TRUE)
+    ok := utils.checkGuard(@rdBuf_guard, @"rdBuf guard")
+    ok := utils.checkGuard(@wrBuf_guard, @"wrBuf guard") AND ok
+    ok := utils.checkGuard(@vrBuf_guard, @"vrBuf guard") AND ok
+    ok := utils.checkGuard(@fenceBuf_guard, @"fenceBuf guard") AND ok
+    ok := utils.checkGuard(@cidBuf_guard, @"cidBuf guard") AND ok
+    utils.evaluateSubBool(ok, @"every buffer's guard zone is intact", TRUE)
+    utils.noteValues6(@"SSC: arm=%s captures=%u/%u recorded=%u not_ready=%u stopped=%s", @txtArmName, nMade, ARM_CAPTURES, nRecorded, nNotReady, bArmStopped ? @"yes" : @"no")
+    utils.showSubTestResults()
+
+PRI runCaptures() | phaseIdx, repNo, sizeIdx
+' Every phase, every repetition, every block count, in that order, until the arm is stopped by its
+' rule (a card that needs a power cycle).
+
+    repeat phaseIdx from 0 to ARM_PHASES - 1
+        if bArmStopped
+            quit
+        enterPhase(phaseIdx)
+        repeat repNo from 1 to ARM_REPS
+            if bArmStopped
+                quit
+            repeat sizeIdx from 0 to ARM_SIZES - 1
+                if bArmStopped
+                    quit
+                capture(phaseIdx, repNo, blocksFor(phaseIdx, sizeIdx))
+
+PRI blocksFor(phaseIdx, sizeIdx) : blocks
+' The block count of a call: R2's first phase reads one block with readSectorRaw(), its second two
+' with readSectorsRaw(); every other arm takes sizeList.
+
+    blocks := LONG[@sizeList][sizeIdx]
+    if ARM_KIND == KIND_STALL
+        blocks := phaseIdx + 1
+
+PRI enterPhase(phaseIdx) | st, state, reason
+' What a phase sets before its captures: R4 the card's command CRC checking, R5 the SPI clock. A
+' card left needing a power cycle stops the arm.
+
+    st := 0
+    if ARM_KIND == KIND_CRC
+        if phaseIdx == 1
+            st := sd.setCommandCRCChecking(FALSE)
+        elseif phaseIdx == 2
+            st := sd.setCommandCRCChecking(TRUE)
+        utils.noteValues4(@"SSC PHASE arm=%s phase=%s set=%d crc=%u", @txtArmName, phaseText(phaseIdx), st, sd.commandCRCChecking() & 1)
+    elseif ARM_KIND == KIND_SPEED
+        if phaseIdx == 0
+            hzInit := sd.getSPIFrequency()
+            st := hzInit
+        elseif phaseIdx == 1
+            st := sd.setSPISpeed(hzInit / 2)
+        else
+            st := sd.setSPISpeed(hzInit)
+        utils.noteValues6(@"SSC PHASE arm=%s phase=%s returned_hz=%u hz=%u hp=%u hs=%u", @txtArmName, phaseText(phaseIdx), st, sd.getSPIFrequency(), hpOf(sd.getSPIFrequency()), sd.isHighSpeedActive() & 1)
+    state, reason := sd.cardState()
+    if state == sd.CST_NEEDS_POWER_CYCLE
+        bArmStopped := TRUE
+        utils.noteValues3(@"SSC ARM STOPPED at phase %s: the card reads state %u reason %u before any capture of the phase", phaseText(phaseIdx), state, reason)
+
+PRI phaseText(phaseIdx) : pText
+' The phase's name.
+
+    case ARM_KIND
+        KIND_STALL:
+            pText := (phaseIdx == 0) ? @"stall-cmd17" : @"stall-cmd18"
+        KIND_WRITE:
+            pText := @"dresp-lost"
+        KIND_CRC:
+            case phaseIdx
+                0: pText := @"crc-init"
+                1: pText := @"crc-off"
+                other: pText := @"crc-on"
+        KIND_SPEED:
+            case phaseIdx
+                0: pText := @"hz-init"
+                1: pText := @"hz-half"
+                other: pText := @"hz-back"
+        other:
+            pText := @"cmd12"
+
+PRI capture(phaseIdx, repNo, blocks) | st, tS, tE, recSt, trigSt, markSt, bArmed, frzSt, finSt, bDone, hz, hp, hs, crc, lba, stopsB, provB, failB, retrB, shiftsB, unconfB, pResult
+' One capture: the driver's readings before, the ring armed and triggered with the bus idle, the
+' watcher posted, the call, the freeze and finish; then the driver's view of the stop, the ring
+' printed and dumped, and the card's state.
+'
+' @param phaseIdx - the phase
+' @param repNo - the repetition, from 1
+' @param blocks - the call's block count
+
+    seqNo++
+    nMade++
+    hz := sd.getSPIFrequency()
+    hp := hpOf(hz)
+    hs := sd.isHighSpeedActive() & 1
+    crc := sd.commandCRCChecking() & 1
+    lba := (ARM_KIND == KIND_WRITE) ? rangeLba : READ_LBA
+    stopsB := sd.getTestCmd12StopCount()
+    provB, failB, retrB := sd.getRecoveryCounts()
+    shiftsB, _ := sd.getStopReplyShifts()
+    _, _, _, unconfB := sd.getLastUnconfirmedStop(@ucapBuf, @upreBuf)
+    if ARM_KIND == KIND_WRITE
+        utils.fillBufferWithNonce(@wrBuf, MB_RANGE_COUNT * SECTOR, repNo * MB_RANGE_COUNT * SECTOR)
+    bytefill(@rdBuf, $A5, MAX_BLOCKS * SECTOR)
+
+    recSt := mon.arm(mon.TRIG_CALLER, 0)
+    trigSt := 1
+    markSt := 1
+    if recSt == 0
+        waitct(getct() + mon.REC_QUIET_CLKS * 2)   ' the bus idle before the trigger: the recording starts clean
+        trigSt := mon.trigger()
+        waitct(getct() + mon.REC_QUIET_CLKS * 2)
+        if trigSt == 0
+            markSt := mon.mark()
+    bArmed := recSt == 0 AND trigSt == 0 AND markSt == 0
+    if bArmed
+        postWatch()
+    sd.clearTestErrors()
+    tS := getct()
+    st := makeCall(phaseIdx, blocks, lba)
+    tE := getct()
+    standDown()
+    frzSt := 1
+    finSt := 1
+    if bArmed
+        frzSt := mon.freeze()
+        finSt := mon.finish(REC_FINISH_MS)
+    bDone := bArmed AND finSt == 0
+    sd.setTestForceStreamerStallCount(0)        ' a stall the call did not spend is disarmed
+    noteStop(phaseIdx, repNo, blocks, lba, st, (tE - tS) +/ clkUs, hz, hp, hs, crc, stopsB, provB, failB, retrB, shiftsB, unconfB)
+    pResult := watchText(bArmed)
+    utils.noteValues8(@"SSC WATCH seq=%u result=%s low_us=%u rise_to_call_end_us=%d freeze=%d owner_freeze=%d finish=%d arm=%d", seqNo, pResult, wLowUs, (wResult == W_FROZE) ? (tE - wRiseCT) / clkUs : -1, wFreezeSt, frzSt, finSt, recSt)
+    noteRefusal(@"trigger()", (recSt == 0) ? trigSt : 0)
+    noteRefusal(@"mark()", (recSt == 0 AND trigSt == 0) ? markSt : 0)
+
+    makeLabelWords(phaseIdx, repNo, blocks, hp, hs, crc)
+    if bDone
+        tAddWin()
+        noteRefusal(@"printAll()", mon.printAll(seqNo, @labelBuf))
+        if mon.tableChanged() == 0 AND mon.stackIntact()
+            nRecorded++
+    else
+        noteRefusal(@"printNoCapture()", mon.printNoCapture(seqNo, (recSt <> 0) ? recSt : ((trigSt <> 0) ? trigSt : ((markSt <> 0) ? markSt : finSt)), @labelBuf))
+    noteRefusal(@"stop()", mon.stop())
+    checkReady()
+    if ARM_KIND == KIND_WRITE
+        checkWrite()
+
+PRI makeCall(phaseIdx, blocks, lba) : st
+' The call under study, with its hook armed just before it.
+'
+' @returns st - the call's status
+
+    case ARM_KIND
+        KIND_STALL:
+            sd.setTestForceStreamerStall()
+            if phaseIdx == 0
+                st := sd.readSectorRaw(lba, @rdBuf)
+            else
+                st := sd.readSectorsRaw(lba, blocks, @rdBuf)
+        KIND_WRITE:
+            sd.setTestForceDrespTimeout(DRESP_LOST_BLOCK)
+            st := sd.writeSectorsRaw(lba, blocks, @wrBuf)
+        other:
+            st := sd.readSectorsRaw(lba, blocks, @rdBuf)
+
+PRI noteStop(phaseIdx, repNo, blocks, lba, st, us, hz, hp, hs, crc, stopsB, provB, failB, retrB, shiftsB, unconfB) | shiftsA, lastShift, state, reason, prov, fail, retr, rReason, rStep, rStatus, rHs, nCap, nUc, ucR1, ucOut, unconfA
+' The driver's view of the call's stop, printed before the capture's label: the call, the stop's R1
+' and outcome, the realigned-reply count, the card's state, the recoveries, the stop's raw bytes
+' and the last unconfirmed stop's.
+
+    shiftsA, lastShift := sd.getStopReplyShifts()
+    state, reason := sd.cardState()
+    prov, fail, retr := sd.getRecoveryCounts()
+    rReason, rStep, rStatus, rHs := sd.getLastRecovery()
+    nCap := sd.getLastCMD12Capture(@capBuf)
+    sd.getLastCMD12PreCapture(@preBuf)
+    nUc, ucR1, ucOut, unconfA := sd.getLastUnconfirmedStop(@ucapBuf, @upreBuf)
+    utils.noteValues12(@"SSC CALL seq=%u arm=%s phase=%s rep=%u blocks=%u lba=%u status=%d t_us=%u hz=%u hp=%u hs=%u crc=%u", seqNo, @txtArmName, phaseText(phaseIdx), repNo, blocks, lba, st, us, hz, hp, hs, crc)
+    utils.noteValues11(@"SSC STOP seq=%u stops=+%u r1=%b result=%u shifts=%u..%u last_shift=%u cmd13=%w state=%u reason=%u errs=%u", seqNo, sd.getTestCmd12StopCount() - stopsB, sd.getLastCMD12R1(), sd.getLastCMD12Result(), shiftsB, shiftsA, lastShift, sd.getLastCMD13(), state, reason, sd.getTestErrorCount())
+    utils.noteValues10(@"SSC RECOVERY seq=%u proven=+%u failed=+%u retried=+%u last_reason=%d step=%d status=%d hs=%d fail_path=%d read=%u", seqNo, prov - provB, fail - failB, retr - retrB, rReason, rStep, rStatus, rHs, sd.getLastCMD18FailPath(), sd.getLastCMD18SectorsRead())
+    if ARM_KIND <> KIND_WRITE
+        utils.noteValues7(@"SSC DATA seq=%u ff_bytes=%u of %u (a run of $FF in the data reads as an idle line in the bit measure); bytes 0-3: %b %b %b %b", seqNo, countFF(@rdBuf, blocks * SECTOR), blocks * SECTOR, BYTE[@rdBuf][0], BYTE[@rdBuf][1], BYTE[@rdBuf][2], BYTE[@rdBuf][3])
+    noteBytes(@"SSC CAP", nCap, @capBuf)
+    utils.noteValues8(@"SSC PRE seq=%u frame+stuff: %b %b %b %b %b %b %b", seqNo, BYTE[@preBuf][0], BYTE[@preBuf][1], BYTE[@preBuf][2], BYTE[@preBuf][3], BYTE[@preBuf][4], BYTE[@preBuf][5], BYTE[@preBuf][6])
+    utils.noteValues6(@"SSC UNCONF seq=%u stops=%u new=%u n=%u r1=%b outcome=%u", seqNo, unconfA, unconfA - unconfB, nUc, ucR1, ucOut)
+    if unconfA <> unconfB
+        noteBytes(@"SSC UNCONF-CAP", nUc, @ucapBuf)
+        utils.noteValues8(@"SSC UNCONF-PRE seq=%u frame+stuff: %b %b %b %b %b %b %b", seqNo, BYTE[@upreBuf][0], BYTE[@upreBuf][1], BYTE[@upreBuf][2], BYTE[@upreBuf][3], BYTE[@upreBuf][4], BYTE[@upreBuf][5], BYTE[@upreBuf][6])
+
+PRI countFF(pBuf, length) : nFF | idx
+' How many of length bytes are $FF.
+
+    nFF := 0
+    repeat idx from 0 to length - 1
+        if BYTE[pBuf][idx] == $FF
+            nFF++
+
+PRI noteBytes(pTag, count, pBytes)
+' Sixteen captured bytes on two lines, with the count the driver gave.
+
+    utils.noteValues11(@"%s seq=%u n=%u 0-7: %b %b %b %b %b %b %b %b", pTag, seqNo, count, BYTE[pBytes][0], BYTE[pBytes][1], BYTE[pBytes][2], BYTE[pBytes][3], BYTE[pBytes][4], BYTE[pBytes][5], BYTE[pBytes][6], BYTE[pBytes][7])
+    utils.noteValues10(@"%s seq=%u 8-15: %b %b %b %b %b %b %b %b", pTag, seqNo, BYTE[pBytes][8], BYTE[pBytes][9], BYTE[pBytes][10], BYTE[pBytes][11], BYTE[pBytes][12], BYTE[pBytes][13], BYTE[pBytes][14], BYTE[pBytes][15])
+
+PRI checkReady() | state, reason, pst, pdet, state2, reason2, pVerdict
+' The card's state after the capture, by the driver's record and by probeCardIdle() on the wire.
+' A card needing a power cycle stops the arm; any other state that is not READY is counted.
+
+    state, reason := sd.cardState()
+    pst, pdet := sd.probeCardIdle()
+    state2, reason2 := sd.cardState()
+    pVerdict := @"READY"
+    if state == sd.CST_NEEDS_POWER_CYCLE OR state2 == sd.CST_NEEDS_POWER_CYCLE OR pst == sd.E_CARD_NEEDS_POWER_CYCLE
+        pVerdict := @"NEEDS-POWER-CYCLE"
+        bArmStopped := TRUE
+        nNotReady++
+    elseif state <> sd.CST_READY OR state2 <> sd.CST_READY OR pst <> sd.SUCCESS
+        pVerdict := @"NOT-READY"
+        nNotReady++
+    utils.noteValues8(@"SSC READY seq=%u state=%u reason=%u probe=%d detail=%x state_after_probe=%u reason_after_probe=%u verdict=%s", seqNo, state, reason, pst, pdet, state2, reason2, pVerdict)
+    if bArmStopped
+        utils.noteValues2(@"SSC ARM STOPPED after seq=%u: the card needs a power cycle, so the arm's remaining %u captures are not made", seqNo, ARM_CAPTURES - nMade)
+
+PRI checkWrite() | st, idx, nEq, fst1, fst2, bFences
+' R3: the range read back against what the repetition wrote, and the fences against setup's reads.
+
+    bytefill(@vrBuf, $A5, MB_RANGE_COUNT * SECTOR)
+    st := sd.readSectorsRaw(rangeLba, MB_RANGE_COUNT, @vrBuf)
+    nEq := 0
+    repeat idx from 0 to MB_RANGE_COUNT - 1
+        if utils.bytesEqual(@vrBuf + idx * SECTOR, @wrBuf + idx * SECTOR, SECTOR)
+            nEq++
+    fst1 := sd.readSectorRaw(rangeLba - 1, @fenceBuf + 2 * SECTOR)
+    bFences := fst1 == sd.SUCCESS AND utils.bytesEqual(@fenceBuf + 2 * SECTOR, @fenceBuf, SECTOR)
+    fst2 := sd.readSectorRaw(rangeLba + MB_RANGE_COUNT, @fenceBuf + 2 * SECTOR)
+    bFences := bFences AND fst2 == sd.SUCCESS AND utils.bytesEqual(@fenceBuf + 2 * SECTOR, @fenceBuf + SECTOR, SECTOR)
+    if st <> sd.SUCCESS OR nEq <> MB_RANGE_COUNT
+        writeOk := FALSE
+    ifnot bFences
+        fenceOk := FALSE
+    utils.noteValues6(@"SSC WRITE seq=%u readback=%d equal=%u/%u fences=%s (fence reads %d)", seqNo, st, nEq, MB_RANGE_COUNT, bFences ? @"ok" : @"CHANGED", fst1 <# fst2)
+
+PRI noteBudget() | bpu, ringUs, tailBytes
+' The ring's budget, printed once before the captures.
+
+    bpu := clkfreq / 2_000_000                  ' one ring byte per two system clocks
+    ringUs := RING_BYTES / bpu
+    tailBytes := mon.REC_QUIET_CLKS / 2
+    utils.noteValues5(@"SSC RING depth=%u bytes = %u us of bus at %u bytes/us; a closed segment's idle tail %u bytes (%u us)", RING_BYTES, ringUs, bpu, tailBytes, tailBytes / bpu)
+    utils.noteValues4(@"SSC RING frozen %u us after the first CS rise that ends a CS-low stretch of %u us or more: about %u us of bus before that rise held when the transaction is one segment, %u us when a closed segment's tail lies between", FREEZE_AFTER_US, LONG_LOW_US, ringUs - FREEZE_AFTER_US, (RING_BYTES - tailBytes - mon.REC_MARGIN) / bpu - FREEZE_AFTER_US)
+
+' ---- the watcher (cog 3) ----------------------------------------------------------------------
+
+PRI startWatcher()
+' Register the watcher's stack with the framework and start the watcher on its cog. The
+' registration, the guard and the launch all run on this cog, so the framework pairs the launch
+' with its stack.
+
+    utils.prepWorkerStacks(@watch_stack, 1, WATCH_STACK_LONGS)
+    watchRegistered := TRUE
+    if utils.cogFreeForLaunch(COG_WATCH, @"watcher")
+        watchCog := utils.launchedOn(COG_WATCH, cogspin(COG_WATCH, watcher(), utils.workerStack(@watch_stack, 0, WATCH_STACK_LONGS)))
+
+PRI stopWatcher()
+' Stop the watcher, then report its stack's depth and guard, which the totals require of a
+' registered stack. It runs once: a second call returns at once, so the stack is reported once.
+
+    if watchStopStarted
+        return
+    watchStopStarted := TRUE
+    if watchCog >= 0
+        cogstop(watchCog)
+        watchCog := -1
+    if watchRegistered
+        utils.reportWorkerStacks(@watch_stack, 1, WATCH_STACK_LONGS)
+
+PRI postWatch() | t0
+' Post a request to the watcher and wait until it is watching, so the call's first CS fall is seen.
+
+    wCancel := 0
+    wResult := W_IDLE
+    wFreezeSt := 0
+    wLowUs := 0
+    wRiseCT := 0
+    wLowClks := LONG_LOW_US * clkUs
+    wAfterClks := FREEZE_AFTER_US * clkUs
+    wLimitClks := WATCH_LIMIT_MS * 1_000 * clkUs
+    wArmed := 0
+    wReq := 1
+    t0 := getms()
+    repeat while wArmed == 0 AND wReq <> 0 AND getms() - t0 < STAND_DOWN_MS
+
+PRI standDown() | t0
+' Tell the watcher the call has returned and wait for it to finish its request. It has frozen the
+' recording if the transaction's CS rise came first.
+
+    wCancel := 1
+    t0 := getms()
+    repeat while wReq <> 0 AND getms() - t0 < STAND_DOWN_MS
+
+PRI watchText(bArmed) : pText
+' The watcher's outcome as a word.
+
+    if NOT bArmed
+        pText := @"unarmed"
+    else
+        case wResult
+            W_FROZE:     pText := @"froze"
+            W_CANCELLED: pText := @"caller"
+            W_EXPIRED:   pText := @"expired"
+            W_REFUSED:   pText := @"refused"
+            other:       pText := @"no-answer"
+
+PRI watcher()
+' Runs on cog 3 for the whole run and prints nothing. It waits for a request, watches it through
+' watchOnce(), and clears wReq.
+
+    repeat
+        repeat while wReq == 0
+        watchOnce()
+        wReq := 0
+
+PRI watchOnce() | startCT, lowCT, riseCT, bDone
+' One request: wait for a CS-low stretch of wLowClks or more, then freeze the recording wAfterClks
+' after the CS rise that ends it. A shorter stretch is passed over. The call returning first
+' (wCancel) or wLimitClks passing ends the request without a freeze.
+
+    startCT := getct()
+    wArmed := 1
+    bDone := FALSE
+    repeat until bDone
+        if wCancel
+            wResult := W_CANCELLED
+            quit
+        if getct() - startCT > wLimitClks
+            wResult := W_EXPIRED
+            quit
+        if pinread(SD_CS) == 0
+            lowCT := getct()
+            repeat while pinread(SD_CS) == 0 AND wCancel == 0
+            riseCT := getct()
+            if wCancel == 0 AND riseCT - lowCT >= wLowClks
+                waitct(riseCT + wAfterClks)
+                wFreezeSt := mon.freeze()
+                wRiseCT := riseCT
+                wLowUs := (riseCT - lowCT) / clkUs
+                wResult := (wFreezeSt == 0) ? W_FROZE : W_REFUSED
+                bDone := TRUE
+    wArmed := 0
+
+' ---- small helpers ----------------------------------------------------------------------------
+
+PRI noteRefusal(pCall, st)
+' One line for an instrument call that refused, through this program's own notes. Nothing is
+' printed for 0, and nothing is scored.
+
+    if st
+        utils.noteValues4(@"REC MONITOR seq=%u call=%s refused=%d: %s", seqNo, pCall, st, mon.errorText(st))
+
+PRI hpOf(hz) : hp
+' The SPI half-period from the driver's frequency, rounded to the nearest whole clock: the driver
+' rounds the frequency up, so plain division would truncate 6.99 to 6 at 320 MHz.
+
+    hp := 0
+    if hz > 0
+        hp := (clkfreq + hz) / (hz * 2)
+
+PRI makeLabelWords(phaseIdx, repNo, blocks, hp, hs, crc)
+' "id=SSC-<arm> arm=SSC grp=<arm> phase=<phase> rep=<n> blocks=<n> hp=<hp> speed=<default|high>
+' crc=<on|off>" into labelBuf: the label's words that are this program's, ahead of the window's.
+
+    tBuf := @labelBuf
+    tPos := 0
+    tAdd(@txtWId)
+    tAdd(@txtArmName)
+    tAdd(@txtWArm)
+    tAdd(@txtArmName)
+    tAdd(@txtWPhase)
+    tAdd(phaseText(phaseIdx))
+    tAdd(@txtWRep)
+    tDec(repNo)
+    tAdd(@txtWBlocks)
+    tDec(blocks)
+    tAdd(@txtWHp)
+    tDec(hp)
+    tAdd(@txtWSpeed)
+    tAdd(hs ? @txtHigh : @txtDefault)
+    tAdd(@txtWCrc)
+    tAdd(crc ? @txtOn : @txtOff)
+
+PRI tAddWin()
+' " win=STOP dt_us=<FREEZE_AFTER_US>" onto labelBuf, for a capture that was recorded.
+
+    tAdd(@txtWWin)
+    tDec(FREEZE_AFTER_US)
+
+PRI tAdd(pStr) | ch
+' Append a zero-terminated text to the buffer tBuf names, at tPos, keeping it terminated and within
+' TEXT_MAX characters.
+
+    repeat
+        ch := BYTE[pStr]
+        if ch == 0 OR tPos >= TEXT_MAX
+            quit
+        BYTE[tBuf][tPos] := ch
+        tPos++
+        pStr++
+    BYTE[tBuf][tPos] := 0
+
+PRI tDec(value) | nDigits, idx, digits[3]
+' Append an unsigned decimal, with no grouping, as tAdd() appends a text.
+
+    nDigits := 0
+    repeat
+        BYTE[@digits][nDigits] := "0" + (value +// 10)
+        nDigits++
+        value := value +/ 10
+        if value == 0
+            quit
+    repeat idx from nDigits - 1 to 0
+        if tPos >= TEXT_MAX
+            quit
+        BYTE[tBuf][tPos] := BYTE[@digits][idx]
+        tPos++
+    BYTE[tBuf][tPos] := 0
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

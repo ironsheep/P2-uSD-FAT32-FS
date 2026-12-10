@@ -60,8 +60,8 @@ PATCH="$(con_field DRIVER_VERSION_PATCH)"
 STR_VERSION="$(grep -oE '^[[:space:]]*str_driver_version[[:space:]]+BYTE[[:space:]]+"[0-9]+\.[0-9]+\.[0-9]+"' \
     "$DRIVER" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
 
-# The newest version heading in the changelog: "## [1.8.0] - unreleased" or
-# "## [1.8.0] - 2026-08-19". An [Unreleased] placeholder heading carries no
+# The newest version heading in the changelog: "## [2.0.0] - unreleased" or
+# "## [2.0.0] - 2026-08-19". An [Unreleased] placeholder heading carries no
 # number and is skipped, so a draft section above the newest real release does
 # not break the check.
 CHANGELOG_VERSION="$(grep -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' "$CHANGELOG" 2>/dev/null \
