@@ -6,6 +6,28 @@ that change a bench step (Q5-Q9); then those that only close entries (Q10-Q12). 
 `MORNING-LIST-2026-12-07.md` §3, written out in full. Twelve packets. Line numbers are `PUNCH-LIST.md` unless
 stated, read 2026-12-07 at the working tree.
 
+## Re-checked 2026-12-10 against the tree (after the bus rework `340e8a29` and the punch sweep)
+
+Read-only survey, its citations spot-checked. Line numbers below in this file predate both; each packet is re-read
+from its punch entry by name before it is asked. **No packet was answered outright by the rework.**
+
+| Q | state on 12-10 | what moved |
+|---|---|---|
+| Q1 | open, rewrite | a refused or silent CMD59(0) is now stop()'s returned status (driver `:2913-2918`), so keeping one send is no longer silent; the "stale comments" point is mostly gone. Option 2 is still a code change |
+| Q2 | open, rewrite | crossing 192 showed card 8 lands every write one late; option (a), a read-back of the next write, would read the previous write. Options now: a guard of a different design; document as a card defect; a re-init after a CRC refusal (not shown on a card) |
+| Q3 | open, rewrite | `E_CARD_WEDGED` is now an alias of `E_CARD_NEEDS_POWER_CYCLE`, from the card state; the unwitnessed-wedge limit is unchanged and written (`ERROR-HANDLING-GUIDE.md:541`) |
+| Q4 | open, rewrite | place 1's busy after a rejected block now raises the card state (driver `:25900-25902`); "record the busy state" is effectively built |
+| Q5 | open as written | no pad map since crossing 167 |
+| Q6 | open as written | the clock axis is still unruled |
+| Q7 | open, small rewrite | `5997ba26` changed the switch back; the August figures are stale |
+| Q8 | open, rewrite | format is already on every matrix roster line; the six suites have not run on the rework (crossing 197's FULL3 runs them) |
+| Q9 | open, rewrite | the stall did not recur at crossings 194, 195 or 196: close-on-non-recurrence now has evidence |
+| Q10 | open as written | D11 unruled |
+| Q11 | open, rewrite | leans on Q3, Q4, Q7; row names moved |
+| Q12 | (3) answered | Stephen 12-10 retired the sample-mode knob (punch post-2.0 set, item 3); (1) and (2) stand |
+
+Asked first, because an answer could change driver code before the freeze: Q1, then Q2.
+
 ## A. Already ruled: NOT asked again
 
 | Item | Date, words | Where |

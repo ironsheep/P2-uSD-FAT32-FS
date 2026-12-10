@@ -62,7 +62,7 @@ ROSTER = [
 CALIBRATION = [
     {'label': 'worker, mount test #51 (CMD_MOUNT)',
      'build': 'src/regression-tests/SD_RT_mount_tests.spin2',
-     'chain': ['fs_worker', 'do_mount', 'initCard', 'identifyCard', 'fetchCSD',
+     'chain': ['fs_worker', 'do_mount', 'initCard', 'initCardIdentify', 'identifyCard', 'fetchCSD',
                'fetchDataRegister', 'fetchDataRegisterOnce', 'sp_transfer_32'],
      'measured': None, 'previous_measured': 134, 'band': 2},
     # The 134 above was the board's figure when fetchDataRegisterOnce() reached sp_transfer_32()
@@ -74,7 +74,7 @@ CALIBRATION = [
     {'label': 'worker high-water (raw write on a mounted volume)',
      'build': 'src/regression-tests/SD_RT_mount_tests.spin2',
      'chain': ['fs_worker', 'storeSector', 'markVolumeDirty', 'writeVolumeFlags', 'writeSector',
-               'cmd', 'cmdWithCRC', 'sp_transfer_8'],
+               'writeSectorOnce', 'cmd', 'cmdWithCRC', 'sp_transfer_8'],
      'measured': None, 'previous_measured': 144, 'band': 2},
 ]
 SUITE_MEASURED = [
@@ -1748,10 +1748,26 @@ def required_for(peak):
     return round_up(peak + HEADROOM_LONGS, ROUND_TO_LONGS)
 
 
+WORKER_STACK_CALL = re.compile(r'workerStack\s*\(\s*@\s*([A-Za-z_]\w*)[^,]*,[^,]*,\s*([A-Za-z_]\w*|\d[\d_]*)\s*\)',
+                               re.I)
+
+
+def stack_argument_text(root):
+    """The COGSPIN stack argument as the launch sees it. A call to a method of the launching object
+    (cogspin(c, f(), myStack(c))) is read through: the text of that method's body stands for it."""
+    text = root.stack_text
+    m = re.match(r'\s*([A-Za-z_]\w*)\s*\(', text)
+    if m and '@' not in text:
+        method = root.obj.methods.get(m.group(1).lower())
+        if method is not None:
+            return ' '.join(code for _, code in method.body)
+    return text
+
+
 def resolve_stack_symbol(root, program):
     """Find the declared stack and its size from the COGSPIN stack argument text."""
     obj = root.obj
-    text = root.stack_text
+    text = stack_argument_text(root)
     m = re.search(r'@\s*([A-Za-z_]\w*)', text)
     if not m:
         root.budget_note = 'stack argument not resolved: ' + text
@@ -1781,6 +1797,18 @@ def resolve_stack_symbol(root, program):
                 root.budget_note = 'per-cog slice of %s' % entry['name']
             except (ConstUnknown, ParseError):
                 pass
+    # the framework's utils.workerStack(@array, idx, nLongs) hands one worker nLongs of the array;
+    # where the argument names more than one such call (a method choosing between arrays), the least
+    slices = []
+    for call in WORKER_STACK_CALL.finditer(text):
+        try:
+            slices.append(eval_const(Parser(tokenize(call.group(2)), obj).assign(), obj))
+        except (ConstUnknown, ParseError):
+            slices = []
+            break
+    if slices:
+        budget = min(slices)
+        root.budget_note = 'per-worker slice of %s (workerStack)' % entry['name']
     root.budget = budget
     root.obj_of_stack = obj
     # guards: consecutive declarations after the stack whose names say guard or end mark

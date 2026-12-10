@@ -248,7 +248,6 @@ C2_SITES.update({
     ("readsectoronce", 8): _site(("READ_STREAM",), "block", "the burst did not finish"),
     ("readsectoronce", 9): _site(("READ_STREAM",), "block", "a CRC byte expired"),
     ("readsectoronce", 10): _site(None, "block", "the block and its CRC were fully taken and disagreed: the transaction was ended and clocked, the card is idle"),
-    ("readsectoronce", 11): _site(None, "block", _REQ_CMD13),
     ("readsectorsonce", 1): _site(None, "block", "refused before CMD18 (past the card's end): nothing was sent"),
     ("readsectorsonce", 2): _site(("@endAbandonedRead(",), "block", _NO_R1_READ),
     ("readsectorsonce", 3): _site(("@endAbandonedRead(",), "block", "CMD18 refused: endAbandonedRead() is endCard(PH_READ_STREAM) or PH_READ_IDLE by its argument"),

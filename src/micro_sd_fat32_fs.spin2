@@ -2459,6 +2459,8 @@ DAT  ' ---- Singleton Control ----
         test_force_stop_reply_token             LONG    0                        ' TRUE: the next read stop's reply slot reads as a start token (one-shot; armed by the hook above)
         test_force_stop_bytes                   LONG    0[2]                     ' The two bytes the next read stop's reply wait is handed in place of the card's own (setTestForceStopReplyBytes())
         test_force_stop_bytes_left              LONG    0                        ' How many of them are still to be handed: 2 armed, 1 after the first (one-shot; 0 = disarmed)
+        test_force_stop_lead                    LONG    0                        ' How many $FF bytes the reply wait is handed before the two (counts down as they are handed; read only while the pair is armed)
+        test_force_stop_stuff                   LONG    $FF                      ' The byte the stuff byte's slot reads as while the pair is armed ($FF: the line idle, as the hook has always read it)
         test_cmd12_blocks_drained               LONG    0                       ' Read stops that met a start token in their reply slot and clocked the card's block out, since load
         test_force_wcrc_after                   LONG    0                        ' Multi-block blocks still to be sent before the one whose CRC-16 goes out inverted: counts down per block, the block that takes it to 0 is corrupted (0 = disarmed)
         test_force_cmd13_r1                     LONG    -1                       ' Substitute the R1 of the post-transfer CMD13 -- sendCmd13Transaction() hand-rolls its wire transaction, so the ordinary R1 hook cannot reach it (-1 = disarmed)
@@ -9523,23 +9525,32 @@ PUB setTestForceTokenInBlock(value)
   else
     test_force_token_in_block := -1
 
-PUB setTestForceStopReplyBytes(first, second)
+PUB setTestForceStopReplyBytes(lead, stuff, first, second)
 '' TEST HOOK: the next read stop's wait for its R1 (a CMD12 sent by readSector(): readSectorRaw(),
-'' or by a multi-block read) is handed these two bytes as the first two bytes it clocks after the
-'' stuff byte, in place of the card's own. The card's bytes are clocked out and dropped, so the
-'' wire is as it is for a real stop; only what the driver reads is forged. A pair that is a reply
-'' off the byte grid is read as one (see getStopReplyShifts()): $84 $7F reads R1 $08 one bit off,
-'' $E1 $1F reads R1 $08 three bits off. Whether the stop is then judged confirmed is the stop's
-'' own rule, so a forged $08 ends the card as unconfirmed and the driver recovers it.
-'' The stuff byte's slot is read as $FF while it is armed, so a card that answers in that slot
-'' is read from the forged bytes too. One-shot: the next stop takes them and disarms it, whether
-'' or not it read both. clearTestErrors() disarms it.
+'' or by a multi-block read) is handed these bytes in place of the card's own: lead bytes of $FF
+'' first, then the two bytes, the first byte it clocks after the stuff byte being the first of the
+'' lead (or the pair's first, when the lead is 0). The card's bytes are clocked out and dropped, so
+'' the wire is as it is for a real stop; only what the driver reads is forged. A pair that is a
+'' reply off the byte grid is read as one (see getStopReplyShifts()): $84 $7F reads R1 $08 one bit
+'' off, $E1 $1F reads R1 $08 three bits off. Whether the stop is then judged confirmed is the
+'' stop's own rule, so a forged $08 ends the card as unconfirmed and the driver recovers it.
+'' The lead puts the pair where an end's stop meets it late: with a lead of 7 the pair's first byte
+'' is the eighth the wait reads, the last of the NCR window (NCR_MAX_BYTES), and its second byte
+'' the first past it. The stuff byte's slot reads as stuff while the hook is armed ($FF for a
+'' line idle there, so a card that answers in that slot is read from the forged bytes too; a byte
+'' with bit 7 set, to show that the slot begins no pair). One-shot: the next stop takes them
+'' and disarms it, whether or not it read them all, and a stop refused at the entry gate spends
+'' it. clearTestErrors() disarms it.
 ''
-'' @param first - The first byte of the reply wait
-'' @param second - The second byte of the reply wait
+'' @param lead - How many $FF bytes the reply wait reads before the pair, 0 to 14 (any other value is limited to that range)
+'' @param stuff - What the stuff byte's slot reads as
+'' @param first - The first byte of the pair
+'' @param second - The second byte of the pair
 
   test_force_stop_bytes[0] := first & $FF
   test_force_stop_bytes[1] := second & $FF
+  test_force_stop_lead := lead #> 0 <# 14
+  test_force_stop_stuff := stuff & $FF
   test_force_stop_bytes_left := 2
 
 PUB getTestNoAnswer() : bNoAnswer
@@ -10283,6 +10294,8 @@ PUB clearTestErrors()
   test_force_token_in_block := -1
   test_force_stop_reply_token := 0
   test_force_stop_bytes_left := 0
+  test_force_stop_lead := 0
+  test_force_stop_stuff := $FF
   test_force_register_crc_error := 0
   test_force_register_crc_cmd := -1
   test_force_register_crc_skip := 0
@@ -27409,6 +27422,8 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
     if gateClosed()
 #ifdef SD_INCLUDE_TEST_HOOKS
       test_force_stop_bytes_left := 0                   ' the forged reply is spent with the stop it was armed for, sent or not
+      test_force_stop_lead := 0
+      test_force_stop_stuff := $FF
 #endif
       return E_CARD_NEEDS_POWER_CYCLE                   ' the entry gate: no frame in CST_NEEDS_POWER_CYCLE outside an init, a recovery and the hand-back
 
@@ -27440,7 +27455,7 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
 
 #ifdef SD_INCLUDE_TEST_HOOKS
   if test_force_stop_bytes_left > 0
-    stuff := $FF                                        ' the hook: the reply is read from the forged bytes, so the stuff byte's slot holds none
+    stuff := test_force_stop_stuff                      ' the hook: the reply is read from the forged bytes, so the stuff byte's slot holds the forged one ($FF: none)
 #endif
 
   ' Capture raw byte stream for framing analysis, then find R1
@@ -27475,8 +27490,12 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
       resp := sp_transfer_8($FF)
 #ifdef SD_INCLUDE_TEST_HOOKS
       if test_force_stop_bytes_left > 0                 ' the hook: this byte of the reply wait reads as a forged one, the card's own clocked out
-        resp := test_force_stop_bytes[2 - test_force_stop_bytes_left]
-        test_force_stop_bytes_left--
+        if test_force_stop_lead > 0
+          resp := $FF                                   '  a byte of the lead: the line idle before the pair
+          test_force_stop_lead--
+        else
+          resp := test_force_stop_bytes[2 - test_force_stop_bytes_left]
+          test_force_stop_bytes_left--
 #endif
       if idx < 16
         cmd12_capture[idx] := resp
@@ -27565,6 +27584,8 @@ PRI sendStopTransmission(bIdle) : status | resp, idx, timeout, stuff, left, pre_
 #ifdef SD_INCLUDE_TEST_HOOKS
   test_cmd12_stops_sent++                               ' the stop has gone out and been answered or timed out: counted for getTestCmd12StopCount()
   test_force_stop_bytes_left := 0                       ' the hook is one-shot: a reply read before both bytes were handed leaves none for a later stop
+  test_force_stop_lead := 0
+  test_force_stop_stuff := $FF
 #endif
 #ifdef SD_INCLUDE_HEALTH
   if shift > 0                                          ' counted here, once the stop is over, and not while its reply was being read

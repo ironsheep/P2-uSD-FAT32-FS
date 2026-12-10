@@ -91,18 +91,22 @@
 # of the file. Method signatures come from PUB/PRI lines; call sites from the bodies: name(),
 # obj.name(), obj[i].name(). A call through a variable is a method pointer and is listed UNRESOLVED.
 # Stack roots are found by reading every COGSPIN in the compiled tree, each with its declared stack.
+# A stack handed out by the framework's utils.workerStack(@array, idx, nLongs) is sized nLongs, one
+# worker's slice, not the array; a stack argument that calls a method of the launching object is read
+# through that method's body.
 # The roster below is the nine tier-0 and mount-silo builds, the file-write silo and the directory
 # silo, listed by hand in the .py: RUN_SUITES-order lifecycle, raw_sector, multiblock,
 # crc_validation, register, speed, mount, test_hooks, format, then file_write and directory.
 #
 # CALIBRATION is the self-test: the mount suite measured the worker at 134 (test #51, CMD_MOUNT:
 # do_mount > initCard > identifyCard > fetchCSD > fetchDataRegister > fetchDataRegisterOnce >
-# sp_transfer > sp_transfer_32); the two tested suite cogs measured 134 (mount) and 114 (format).
+# sp_transfer > sp_transfer_32, a shape the code no longer has: init now reaches identifyCard() through
+# initCardIdentify(), and the transfer is direct); the two tested suite cogs measured 134 (mount) and 114 (format).
 # The worker path must be reproduced within +-2; for the suites the static worst case must be at
 # or above the measured depth. Nothing is trusted before that.
 #
 # A second worker point, the raw write on a mounted volume (storeSector > markVolumeDirty >
-# writeVolumeFlags > writeSector > cmd > cmdWithCRC > sp_transfer_8), is computed and
+# writeVolumeFlags > writeSector > writeSectorOnce > cmd > cmdWithCRC > sp_transfer_8), is computed and
 # printed but held to no band: the board measured 144 for this path when the mark sat inside
 # writeSector(), a shape the code no longer has, and no board figure exists for the present shape.
 # The chain must still resolve. Its row says AWAITING RE-MEASUREMENT until a figure replaces it.
