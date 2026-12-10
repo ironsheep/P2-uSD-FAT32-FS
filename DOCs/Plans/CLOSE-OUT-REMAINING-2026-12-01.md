@@ -7,7 +7,8 @@
 > added `INIT-CMD12-WAITS-ONE-SECOND-FOR-AN-R1-IT-IGNORES`, `FORMATTER-WEDGED-MESSAGE-SAYS-POWER-CYCLE-UNCONDITIONALLY`,
 > `CAPACITY-CHECK-DROPS-ITS-SAVED-SECTORS-AFTER-A-FAILED-PUT-BACK` and `RUN-TEST-BROKEN-PIPE-ON-A-LONG-MARKER-LIST`
 > (all fixed at the desk the night of 12-01, unproven on hardware), and the five unexplained wire items (the study's
-> §2 four, plus the init CMD12 entry's unexplained note), listed on `MORNING-LIST-2026-12-02.md`. The §7 rulings are still owed.
+> §2 four, plus the init CMD12 entry's unexplained note), listed on `MORNING-LIST-2026-12-02.md`. **§7 is superseded** (2026-12-10): its rulings were made on 12-02, carried
+into `RULING-PACKETS-2026-12-07.md`, and what is still his is the one release-time list there («#295»).
 
 Every line names its punch entry (`DOCs/Plans/PUNCH-LIST.md`) and whether it is user-affecting (**UA yes** / UA no).
 Checker after the close-out audit pass (2026-12-01): 255 items · open 165 · fixed 34 · done 29 · parked 27 · 53 open

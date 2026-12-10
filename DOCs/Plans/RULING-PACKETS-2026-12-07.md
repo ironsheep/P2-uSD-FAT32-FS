@@ -44,7 +44,13 @@ all the speeds."* So the clock axis is a one-time, one-card SCK audit, not full 
 set is the container's proposal of the same evening (from `applySPISpeed()`: hp = ceil(clk / 2f), never below 4;
 pre-edge sampling at hp <= 5): default rate 25.000 MHz at hp 4, 5 and 6 (sysclk 200, 250, 300), 22.857 MHz at hp 7
 (320, every run already); high speed is hp 4 at every clock, so 40.0 MHz (320, already run) and 42.5 MHz (340, the
-fastest SCK the driver makes). Awaiting his word on the points.
+fastest SCK the driver makes). **Agreed by Stephen the same evening** (*"agreed with this"*); written into the
+matrix (note after S7-22).
+
+**Release-time list (12-10, after Stephen's "now why all the questions?"):** Q7's acceptance part, Q8 (with the `(x)`
+sweep hang), Q10, Q11 and «#313» kind 3 are asked once, together, at the release gate; nothing before it. Q7's
+measurement and Q12 (1)(2) are the container's. The other punch entries that waited on a ruling were triaged the same
+night; each now names what closes it.
 
 ## A. Already ruled: NOT asked again
 
