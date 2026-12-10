@@ -1267,7 +1267,7 @@ CON ' the card state, the wait classes and the recovery vocabulary
   BUSY_CEILING_MAX_MS      = 60_000                                           ' The highest
   EPISODE_FIXED_MS         = 12_000                                           ' The part of a command's recovery budget that is one recovery's own waits: CMD8's lost replies, the ACMD41 loop, the proof's token and the reply windows, rounded up. The budget is this plus twice the busy ceiling
   HELD_STREAM              = 2                                                ' waitIfHeld()'s status for a byte that is neither released nor a busy: positive, so no `< 0` test takes it for an error
-  BUSY_DONE_RUN            = 2                                               ' Consecutive $FF bytes that end a busy wait: a busy that starts one byte late is not taken for done
+  BUSY_DONE_RUN            = 2                                               ' Consecutive $FF bytes that end a busy wait whose line has not yet read held: a busy that starts one byte late is not taken for done. Once the line has read held, one $FF ends the wait
   WAIT_MARK_MIN_MS         = 100                                             ' The smallest mark markMs() gives any class (WC_READ_TOKEN's): a wait no longer is over no mark
   READ_TOKEN_FLOOR_MS      = 400                                              ' The shortest a read's start-token wait is allowed to be: four times the 100 ms Physical Layer 4.6.2.1 allows
   INIT_READY_MS            = 4_000                                            ' The ACMD41 loop's ceiling: four times the 1 s Physical Layer 4.2.3 allows
@@ -1667,6 +1667,7 @@ DAT  ' ---- Singleton Control ----
         reply_fault_value                       LONG    0                        ' The byte that was noted
         reply_fault_count                       LONG    0                        ' Things noted since the last init
         preselect_busy_waits                    LONG    0                        ' Commands that found the line busy in the byte before them and waited for it (since the last init)
+        busy_late_starts                        LONG    0                        ' Busy waits whose line read released before it read held (since the last init): getBusyLateStarts()
 #endif
 #ifdef SD_INCLUDE_DEBUG
         cmd13_pre_capture                     BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
@@ -7621,6 +7622,19 @@ PUB getLastReplyFault() : cause, op, value, faults, preselectWaits
   value := reply_fault_value
   faults := reply_fault_count
   preselectWaits := preselect_busy_waits
+
+PUB getBusyLateStarts() : count
+'' Get how many busy waits since the last init found the line released and then held: a card
+'' whose busy began after the first byte the wait clocked. Such a wait does not end on that
+'' first $FF, because before the line has read held it ends only on BUSY_DONE_RUN $FF bytes in a
+'' row, so the busy is waited out. A count above zero says the card starts its busy late.
+''
+'' initCard() clears it, so after a mount() it describes that card's session. A pure accessor:
+'' it issues no command.
+''
+'' @returns count - Busy waits since the last init whose line read released before it read held
+
+  count := busy_late_starts
 #endif
 #ifdef SD_WRITE_TRACE
 
@@ -10275,8 +10289,9 @@ PUB setTestHoldLine(ms)
 PUB setTestBusyLateStart()
 '' TEST HOOK: the first byte of the next busy wait reads $FF and the bytes after it read $00 for
 '' 2 ms, a card whose busy begins one byte after the byte the wait clocked first. A wait that took
-'' that first $FF as the end of the busy would return with the card still busy; the driver ends
-'' a wait only on BUSY_DONE_RUN $FF bytes in a row. One-shot; clearTestErrors() disarms it.
+'' that first $FF as the end of the busy would return with the card still busy; until the line
+'' has read held, the driver ends a wait only on BUSY_DONE_RUN $FF bytes in a row. In a HEALTH
+'' build the wait counts in getBusyLateStarts(). One-shot; clearTestErrors() disarms it.
 
   test_busy_late_start := 1
 
@@ -22649,6 +22664,7 @@ PRI initCardReset() | card_holds_miso
   reply_fault_value := 0
   reply_fault_count := 0
   preselect_busy_waits := 0
+  busy_late_starts := 0
 #endif
   hcs := 0
   ocr_value := 0
@@ -26925,21 +26941,26 @@ PRI waitIfHeld(waitClass) : status | resp
     return waitBusyLine(waitClass)
   return HELD_STREAM
 
-PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms, polls, started_ct, wt_i, left, bBudget
-' Wait for the card to finish what holds its line low: clock bytes with CS LOW until
-' BUSY_DONE_RUN of them in a row read $FF. CRITICAL: CS stays low and the clocking goes on
-' through the whole busy period.
+PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms, polls, started_ct, wt_i, left, bBudget, bBusySeen
+' Wait for the card to finish what holds its line low: clock bytes with CS LOW until the line
+' reads released. CRITICAL: CS stays low and the clocking goes on through the whole busy period.
 '
 ' What each byte means:
-'   $FF                    - counts toward the run that ends the wait
+'   $FF                    - released. Once a byte of this wait has read held, the first $FF
+'                            ends it. Until then it takes BUSY_DONE_RUN $FF bytes in a row.
 '   $00, or a release shape - a busy: its value is the line held low, whole or part of the byte, and the
 '                            run starts again. ($01 .. $7F of the form 0..01..1 is the line
 '                            released partway through the byte.)
 '   RX_EXPIRED, or any other byte - not a busy: the line showed data, or the receive did not
 '                            finish. The wait ends at once, sending nothing more; the card
 '                            state is raised to CST_UNCONFIRMED (CSRN_PHASE_UNKNOWN) and E_TIMEOUT returns.
-' A busy that starts one byte after the first byte clocked is not taken for the end: it is
-' why the run is BUSY_DONE_RUN and not one.
+' WHY THE RUN APPLIES ONLY BEFORE A BUSY BYTE. A card starts programming a byte after its data
+' response, and a write's wait begins on that byte, which can read $FF with the busy still to
+' come. A run of BUSY_DONE_RUN keeps that byte from being taken for the end. A multi-block
+' write sends its next start token straight after the wait, with no byte that would catch a
+' busy that began late. Once the line has read held the busy has begun, its first $FF is its
+' end, and the run would only cost one more byte. In a HEALTH build, busy_late_starts counts
+' the waits whose line read released before it read held.
 '
 ' The wait is counted in whole milliseconds from the lower long, and it ends at ceilingMs() of
 ' the class: nothing more is sent, the card state is raised to CST_NEEDS_POWER_CYCLE
@@ -26963,6 +26984,7 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
 ' @local wt_i - SD_WRITE_TRACE only: bytes read so far
 ' @local left - The recovery budget left, in milliseconds, when the wait runs inside an end or a recovery
 ' @local bBudget - The budget, and not the class's ceiling, is this wait's limit
+' @local bBusySeen - A byte of this wait has read held: the next $FF ends it
 
   ' Lower-long deadline, counted in whole milliseconds: a GETCT() difference is exact in any
   ' cog layout, where GETMS() reads the upper long, which erratum E3 can leave whole wraps
@@ -26981,8 +27003,9 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
       ceil := left #> 0
       bBudget := TRUE
   run := 0
+  bBusySeen := FALSE
 #ifdef SD_INCLUDE_HEALTH
-  polls := 0                                                                  ' poll count and the GETCT bracket below feed only the HEALTH record
+  polls := 0                                                                 ' poll count and the GETCT bracket below feed only the HEALTH record
   last_busy_timed_out := 0
 #endif
   ' sysclk-resolution bracket around the SAME poll loop
@@ -27059,15 +27082,20 @@ PRI waitBusyLine(waitClass) : status | timeout, resp, waited, run, ceil, mark_ms
       waited #>= ceil                                                           ' ... and the ceiling is already reached, so the real ceiling branch below runs
 #endif
     if resp == $FF
-      run++                                                                     ' released: the wait ends when the run is long enough
-      if run >= BUSY_DONE_RUN
+      run++                                                                     ' released: once the line has read held, this byte ends the wait; before that, only a run of BUSY_DONE_RUN does
+      if run >= BUSY_DONE_RUN OR bBusySeen
         quit
     elseif resp == RX_EXPIRED OR (resp & (resp + 1)) <> 0
       raiseState(CST_UNCONFIRMED, CSRN_PHASE_UNKNOWN)                           ' a stream byte or a receive that did not finish: the line is not held, and nothing more is sent
       status := E_TIMEOUT
       quit
     else
-      run := 0                                                                  ' $00 or a release shape: the line is held
+#ifdef SD_INCLUDE_HEALTH
+      if run > 0 AND NOT bBusySeen
+        busy_late_starts++                                                      ' the line read released and then held: a busy that began after the wait's first byte
+#endif
+      bBusySeen := TRUE                                                         ' $00 or a release shape: the line is held, so the busy has begun
+      run := 0
     if waited >= ceil
 #ifdef SD_INCLUDE_HEALTH
       last_busy_timed_out := 1
