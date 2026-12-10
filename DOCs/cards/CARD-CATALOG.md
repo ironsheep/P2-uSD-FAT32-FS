@@ -2,6 +2,11 @@
 
 This catalog documents SD cards tested with the P2 SD card driver. Cards are characterized using the `SD_card_characterize.spin2` diagnostic tool. Each card has a dedicated page in [DOCs/cards/](cards/) with full register dumps, field decodes, and test results.
 
+![The test cards in their four numbered holders, positions 1 to 40](card-catalog.jpg)
+
+*The cards we test, in four holders numbered 1–10, 11–20, 21–30 and 31–40. In each holder, positions 1–5 run down the
+left column, and 6–10 run up the right column, whose cards sit upside down (position 6 is at the bottom right). The numbers are the `#` column of the tables in [Registers of all 35 cards](#registers-of-all-35-cards-identity-pass-driver-v180-2026-11-29).*
+
 ---
 
 ## Register Field Reference
