@@ -588,7 +588,7 @@ how many operations were repeated; a recovery that worked is otherwise invisible
 
 The reason is one of the `CSRN_*` codes (the stop that was not confirmed, a data phase left in
 an unknown place, a busy ceiling, a failed re-initialisation, a failed proof, a failed retry, an
-R1 of `$01` mid-session, the hand-back's abandoned write, a spent budget); it is `CSRN_NONE`
+R1 of `$01` mid-session, a hand-back that met a busy at its ceiling, a spent budget); it is `CSRN_NONE`
 while the state is `CST_READY`. The state is only raised by a fault and lowered by a proven
 recovery or a fully successful initialisation.
 
@@ -651,10 +651,11 @@ the status check after it fails, the call returns `E_CRC_ERROR` (the failure pat
 as `cmd25FailStatus()` reads it) and `lastRawSectorCount()` stops before that block. Only a
 resumed `CMD25` that fails returns its own code (`E_TIMEOUT`, or `E_WRITE_REJECTED` when the
 card refuses it), with the count including the block that landed. A block answered `$0D` (a write error, the card's own
-fault) is never sent again: the write returns `E_WRITE_REJECTED`. When no R1 comes after the CMD12,
-or its R1 is not `$00` or `$04`, the end is not confirmed and the card state is raised; when the
-busy does not end by the ceiling the card is left in `CST_NEEDS_POWER_CYCLE`; no status check
-follows either. A multi-block write whose every block was accepted ends with the `$FD` stop
+fault) is never sent again: the write returns `E_WRITE_REJECTED`. The CMD12 is sent once. When no
+R1 comes after it, or its R1 is not `$00` or `$04`, no second stop follows: the driver waits out
+the busy and a status check (CMD13) decides whether the end is confirmed, and the card state is
+raised when it is not; when the busy does not end by the ceiling the card is left in
+`CST_NEEDS_POWER_CYCLE`, and no status check follows. A multi-block write whose every block was accepted ends with the `$FD` stop
 token, and so does one that ends on a block the card answered with anything but `$0B` or `$0D`.
 
 **The card state and the busy ceiling.** A card that goes busy in the middle of a write and
@@ -729,7 +730,7 @@ needs `SD_INCLUDE_HEALTH`.
 **`stop()` returns the hand-back's outcome.** `stop()` returns the final unmount's failure if
 there was one, and otherwise the hand-back's status: `SUCCESS` when the card was left idle,
 `E_CARD_NEEDS_POWER_CYCLE` when it was not (the card still held its line, or a busy reached its
-ceiling and the CMD0 that followed abandoned a write). A caller that discards the return does not
+ceiling: the card, still programming, is sent no CMD0 and is left to its power cycle). A caller that discards the return does not
 learn that the card needs power removed; the demo programs and the utilities check it.
 - **What does not start it.** A busy timeout during an erase, or any command that is not a write
   and not one of the waits above, is not this state.

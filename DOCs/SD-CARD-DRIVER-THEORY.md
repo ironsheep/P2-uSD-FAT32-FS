@@ -905,8 +905,6 @@ Invariance is not merely argued — it was **measured**: sweeping the streamer's
 
 **A transaction ends with CS raised and one `$FF` clocked.** The card releases DataOut in step with SCLK, so the byte lets it let go before the next command begins; the same source says the dummy byte tends to resolve compatibility problems on some cards. Every end of a card transaction takes this one byte: a read or write's success, the refusal and give-up exits, the register reads, the erase, the CMD13 status transaction and the tail of a command that releases CS itself, CMD0 included. Four things are deliberately different: the deselect between CMD55 and its ACMD (`cmd()` leaves CS low for a command that follows), the stop frames sent with CS low inside a stream, the two clock bytes with CS high that open the CMD13 transaction, and the recovery paths (the CS-high clock helper, the card release, init's power-up and recovery clocks), each of which clocks what it needs. Every command also opens with one byte clocked with CS high and one with CS low (the preselect byte) before its frame. A single-block write that gets no data response, whose busy wait runs out, or whose burst expires is ended as a multi-block write's failure is, by the end-the-card step (*The card state and recovery*, below).
 
-`setTestLineTiming()` (`SD_INCLUDE_TEST_HOOKS`) drops the gap byte, the end byte or the busy wait after a refused block, so one card can be run with and without each; its default, 0, is the framing described here.
-
 **What it costs.** One byte is 8 SPI clocks, about 0.35 µs at 22.9 MHz. A single-block write gains three (its gap, its end and the end of its `CMD13` status check), a single-block read and each other command one; on the wire that is under 1% of the roughly 4,150 clocks of a sector transfer, and each byte is also one short call. A multi-block write gains one gap byte per `CMD25`, not per block.
 
 ### Receive Alignment and Socket Timing
@@ -959,21 +957,22 @@ After card initialization completes (CMD0/CMD8/ACMD41/CMD58), the driver reads t
 **A read given up after its command went out is stopped before the card is deselected.** A
 card that took a read command and has not finished sending its block is still in the read's
 data state: deselected there, it answers later commands as illegal, or goes on sending under
-the next one. So every exit that gives a data read up with the block not taken sends CMD12
-with chip select still low, waits out its busy, and only then deselects (a stop that cannot be
-confirmed leaves the card state `CST_UNCONFIRMED`, and the driver recovers the card and repeats
-the call once): a single-block read whose start token never came, whose
-token byte was neither idle nor a start token, whose R1 carried a fatal bit, or whose burst
-the streamer did not finish; a multi-block read whose command R1 was not clean; a register
-read (CSD, CID, SCR, SD Status, the CMD6 block) that got an error R1, no R1 or no start
-token; and the init's own probe reads that got no start token. The stop changes neither the
-status the call returns nor its retry behaviour; a stop whose busy reaches the busy ceiling
-leaves the card in `CST_NEEDS_POWER_CYCLE`. Three exits send none, because there is no read to stop or
-no way to send one: a single-block or multi-block read command the card never answered (the
-command's own timeout has already deselected the card), a single-block read command (CMD17)
-the card refused on its CRC-7 (it did not execute it, and the read is sent again), and a
-single-block or register read that met a line held low (`$00` where a token was due), which
-is not a byte the card sent.
+the next one. So every exit that gives a data read up with the block possibly still coming
+sends CMD12 with chip select still low, waits out its busy, and only then deselects (a stop
+that cannot be confirmed leaves the card state `CST_UNCONFIRMED`, and the driver recovers the
+card and repeats the call once): a single-block read whose start token never came, whose
+token byte was neither idle, a start token nor a data error token, or whose burst the
+streamer did not finish; a multi-block read whose R1 was lost; a register read (CSD, CID,
+SCR, SD Status, the CMD6 block) that got no R1 or no start token, and an SD Status read whose
+status byte was not zero; and the init's own probe reads that got no start token. The stop
+changes neither the status the call returns nor its retry behaviour; a stop whose busy reaches
+the busy ceiling leaves the card in `CST_NEEDS_POWER_CYCLE`. Several exits send none, because
+there is no read to stop or no way to send one: a read command the card never answered (the
+command's own timeout has already deselected the card), a read command the card refused (an R1
+with an error bit: the card did not execute it, so no data block follows, and the transaction
+is simply ended), a read that met a data error token (the card "will not transmit any data",
+Physical Layer 7.2.3), and a single-block or register read that met a line held low (`$00`
+where a token was due), which is not a byte the card sent.
 
 **Write timeouts** (the busy ceiling, `getBusyCeiling()`): Used by `writeSector()` and the busy waits when waiting for the card to finish programming flash. Write timeouts are longer than read timeouts because flash programming is inherently slower than reading.
 
@@ -1140,7 +1139,7 @@ waits are counted (`getLastReplyFault()`'s `preselectWaits`). CMD0, the reset, a
 that stops a read stream or opens init are not looked at, because they are sent precisely when
 the line may carry anything.
 
-The bit-7 rule and the CS-deassert recovery above are complementary: the first finds R1
+The bit-7 rule and the stop of a read stream (above) are complementary: the first finds R1
 on an idle or settling bus, the second terminates an active stream so the bus becomes
 idle.
 
@@ -1181,7 +1180,8 @@ terminates one that failed.
 | path | situation | what the driver sends |
 |---|---|---|
 | 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`), with one exception after a write that ends on the card's last sector (below) |
-| 1 | no data response arrived, or a block's streamer burst expired | no ordinary stop: the end-the-card step finishes the block with a deliberately wrong CRC (the card refuses it instead of programming what the next command's bytes would make of it), then CMD12 and its busy, then CMD13; the call fails (`E_TIMEOUT`; an expired burst is recorded as `getLastCMD25FailPath()` 10), and the driver sends the range again once the card is confirmed idle |
+| 1 | a block's streamer burst, its `$FC` token or a CRC byte expired | no ordinary stop: the end-the-card step finishes the block with a deliberately wrong CRC (the card refuses it instead of programming what the next command's bytes would make of it), waits its busy, then `$FD` Stop Tran and its busy (or CMD12 and its busy when the card refused that block with `$0B` or `$0D`), then CMD13; the call fails (`E_TIMEOUT`; an expired burst is recorded as `getLastCMD25FailPath()` 10), and the driver sends the range again once the card is confirmed idle |
+| 5 | no data response arrived after a whole block, or the busy wait showed a stream | the block and its CRC went out whole, so no filler follows them: the end-the-card step waits the busy, then the status check (CMD13) confirms; the call fails and the driver sends the range again once the card is confirmed idle |
 | 2 | a block rejected by its data-response token: `$0D` (write error); a `$0B` (CRC) whose busy ended is path 4 (next row) | wait for the card to release busy, then CMD12, its R1 and its busy (below), CMD13 |
 | 4 | a block refused with `$0B` (CRC) whose busy ended: the loop stops and resumes the transfer itself, so the stop after the loop sends nothing | CMD12, its R1 and its busy, CMD13, then the refused block through the single-block write and a new `CMD25` for the rest. The call returns `SUCCESS` when the block lands; otherwise the refusal stays recorded as path 4 and the call returns `E_CRC_ERROR` (a failed resumed `CMD25` returns its own code) |
 | 2 | a block answered with a token that is none of the three defined | wait for the card to release busy, then `$FD` Stop Tran, its busy, CMD13 -- the stop that always worked for these |
@@ -1232,9 +1232,10 @@ So CMD12 stops both, where `$FD` stops only the first. The driver takes CMD12 as
 command it is (§7.3.2.1): the first byte with bit 7 clear in the 16 bytes after the frame
 (`CMD12_R1_POLLS`) is its R1, and the busy after it is waited out with CS still low. The bytes
 are kept (`getLastCMD12Capture()`, and `getLastCMD12Result()` says whether an R1 came and
-whether the busy ended). When no R1 comes, or the busy does not end, the card is deselected
-and clocked with CS high, no CMD13 follows, and the write returns the refused block's error
-(for a `$0B` that means the block is not written again).
+whether the busy ended). The stop is sent once. When no R1 comes, or the busy does not end,
+no second stop follows: the end-the-card step waits the busy and its status check (CMD13)
+confirms the end, a busy that reaches the ceiling is sent only the closing byte, and the write
+returns the refused block's error (for a `$0B` that means the block is not written again).
 
 **Path 2 waits for busy before the CMD12.** The next block begins only after the current
 block's busy period, and the card holds DataOut low while it programs. A stop sent into
@@ -1514,7 +1515,8 @@ calls no sector read or write. The worker, which still owns the pins:
    hand-back's status is `E_CARD_NEEDS_POWER_CYCLE`. (`$FF` carries no command start bit and no
    data, so a card in any state ignores it; this is no traffic to the card);
 2. ends what the card may still be doing, when its state is not `CST_READY` (the end-the-card
-   step, *The card state and recovery*, below);
+   step, *The card state and recovery*, below: it waits the busy and lets a status check
+   confirm, and sends no `$FD` and no CMD12);
 3. selects the card and waits for any busy to end, with the wait every write ends with
    (§7.2.4: a deselected card cannot show busy), to at most the busy ceiling in its own wait
    class, then raises CS and clocks one byte before any frame. The busy getters are saved and
@@ -1523,10 +1525,11 @@ calls no sector read or write. The worker, which still owns the pins:
    before it (a frame sent into a held line is not a command), and not at all when the busy
    reached its ceiling;
 5. sends `CMD0` through `cmd()`, the primitive init uses, which raises CS after the frame. It
-   is sent even if the busy wait reached its ceiling: it is the only reset there is, and
-   §7.2.4 says CMD0 "will terminate any pending or active programming operation" and "may
-   destroy the data formats on the card", so a write still programming past the ceiling is
-   abandoned, and that is reported (below). §7.2.7: the card enters the idle state on CMD0; in
+   is **not sent when a busy wait reached its ceiling**: §7.2.4 says CMD0 "will terminate any
+   pending or active programming operation" and "may destroy the data formats on the card",
+   and leaves it to the host to prevent that, so a card still programming past the ceiling is
+   sent nothing more, is left to its power cycle, and that is reported (below). On a card that
+   is not stuck busy, §7.2.7: the card enters the idle state on CMD0; in
    SPI mode it does not leave SPI mode (§7.2.1). An `R1` of exactly `$01` clears
    `hs_mode_active`, since an idle card is in default speed. `cmd_crc_on` stays as the
    `CMD59(0)` before it left it: §7.2.2 says checking follows CMD59, whether CMD0 clears it is
@@ -1556,14 +1559,15 @@ card is left in whatever state the last command put it in, and the next init's C
 are what meet it.
 
 A line sample that does not read `$FF` skips steps 2 to 6 (step 7 still runs); otherwise steps
-3 to 7 run whatever step 2 came to. A card that does not answer (pulled, or still held busy) costs the busy ceiling
+3 to 7 run whatever step 2 came to, except that a busy that reached its ceiling skips steps 4
+and 5. A card that does not answer (pulled, or still held busy) costs the busy ceiling
 plus the 1 s `R1` timeout. **The outcome is returned.** The first failing step's code, or
 `SUCCESS`, is the hand-back's status: `lastHandBackStatus()` reads it after the worker is gone
 (`HAND_BACK_NOT_RUN` before a session's first stop), and `stop()` returns the final unmount's
 failure if there was one and otherwise this status, so a card that was not left idle is
-`E_CARD_NEEDS_POWER_CYCLE` from `stop()`. A busy that reaches its ceiling before CMD0 raises the
-card state to `CST_NEEDS_POWER_CYCLE` with the reason `CSRN_HANDBACK_RESET`: the write it was
-programming was abandoned. The hand-back never lowers the card state: a card handed back idle
+`E_CARD_NEEDS_POWER_CYCLE` from `stop()`. A busy that reaches its ceiling raises the
+card state to `CST_NEEDS_POWER_CYCLE` with the reason `CSRN_HANDBACK_RESET`: the card is still
+programming, is sent no `CMD0`, and is left to its power cycle. The hand-back never lowers the card state: a card handed back idle
 from `CST_NEEDS_POWER_CYCLE` still reads that state through `cardState()`, and the next
 `mount()`'s full initialisation is what lowers it. `start()` keeps the state across the stop. All of it runs on the
 worker as one queued command, `CMD_STOP`, so it starts only once the commands other cogs queued
@@ -1612,7 +1616,7 @@ The reasons (`CSRN_*`): a stop that was not confirmed, a data phase left in an u
 (an expired burst, no data response, a CMD13 or preselect or busy wait that showed a stream), a
 busy wait that reached its ceiling, a step of a re-initialisation that failed, a proof that
 failed, a retry that failed, an R1 of `$01` mid-session (the card was reset under the driver),
-the hand-back's abandoned write, and a spent recovery budget.
+a hand-back that met a busy at its ceiling, and a spent recovery budget.
 
 ### The wait classes and the ceiling
 
@@ -1654,15 +1658,22 @@ used at every failure site that may leave the card not idle, at the hand-back an
 step of a recovery. The phase says what the card may be in: no data phase, a read that was
 accepted and the card sends nothing, a read whose block the card may be sending (a stream), a
 single-block write, a multi-block write that is open, one whose last block was refused, only a
-write's programming, or unknown. For an unknown phase **a stream is assumed first**: the
-stop is sent in the stream form, which skips the stuff byte's slot, because in the idle form a
-streaming card's data byte with bit 7 clear would be taken as the stop's R1.
+write's programming, or unknown. An unknown phase is one where the place cannot be told and no
+read can be in progress (a lost R1 of a write command, a write whose data response never came
+after a whole block): the busy is waited as for a write's programming, nothing is sent, and the
+status check confirms; a write ended there is owed one more attempt, because whether its block
+landed is not known. A read whose block the card may be sending is stopped with one CMD12 sent
+straight into the stream, with no chip-select pulse before it, so the stop skips the stuff
+byte's slot (in the idle form a streaming card's data byte with bit 7 clear would be taken as
+the stop's R1). A stop that drew no R1 is not repeated: the status check judges it.
 
 A block that a write may have partly clocked is finished with a **deliberately wrong CRC**
 (`(!crc & $3F3F) | $8080`, never a token and never the true CRC), so a card waiting for its CRC
 refuses the block rather than programming whatever the next command's bytes would make of it.
-Every phase that may leave a multi-block write open sends a CMD12; no end is confirmed by the
-`$FD` stop token alone, because a card may ignore it after a refused block.
+A multi-block write is ended with the `$FD` stop token and its busy (Physical Layer 7.2.4), and
+no CMD12 follows it; a block the card refused (`$0B` or `$0D`) is stopped with CMD12 after its
+busy, because the token does not stop that write (*Stopping a multi-block write*, above). The
+status check confirms every end.
 
 **One rule judges every phase.** The end is confirmed when both hold:
 - the stop's R1, where the phase sends one, is exactly `$00`, or exactly `$04` (illegal
@@ -2274,8 +2285,7 @@ genuine one: same error code, same cache invalidation, same diagnostic counters.
 | `setTestMaxClusters(max)` | Set artificial cluster limit (disk-full testing) |
 | `setTestMaxDirEntries(max)` | Set artificial directory size limit in entries (directory-limit testing) |
 | `getTestErrorCount() : count` | Count of injected test errors triggered |
-| `setTestLineTiming(ltBits)` | Drop framing steps from the driver's transactions: `LT_NO_TOKEN_GAP` (no gap byte before a write's start token), `LT_BARE_DESELECT` (a transaction's end clocks nothing after CS rises), `LT_NO_BUSY_AFTER_REFUSAL` (`writeSector()` ends a refused block's transaction with no busy wait). 0 is the default; sticky; not cleared by `clearTestErrors()` |
-| `clearTestErrors()` | Reset all injection state, leaving no residue (the line-timing flags are a timing setting, not injected state, and stay) |
+| `clearTestErrors()` | Reset all injection state, leaving no residue |
 
 **Destructive card operations.** Same flag, and for the same reason. These two do not
 make an operation fail -- they succeed, and the card's contents go with them. They were

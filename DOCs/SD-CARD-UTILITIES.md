@@ -213,7 +213,7 @@ Where a register or a read is missing, a line takes another form: the size reads
 **Read-only, with three caveats.** Every call the program makes reads: registers, SD Status and two sectors. Inside `initCardOnly()` the driver does more, and a card in a bad state is touched by it.
 1. The command-CRC probe sends CMD59 and one deliberately wrong command.
 2. Init sends CMD12 first, then its CMD0s.
-3. `stop()` sends CMD0 to a card that answered init, which ends any programming the card was still doing, so a card left mid-write can have the write abandoned.
+3. `stop()` sends CMD0 to a card that answered init, after waiting out the card's busy. CMD0 ends any programming, so a card still programming when that wait reaches the busy ceiling is sent nothing more and is left to its power cycle.
 
 **Use Cases:**
 - Generate card catalog entries

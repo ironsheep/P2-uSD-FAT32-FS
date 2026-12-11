@@ -600,9 +600,9 @@ PRI handBackAfterCeiling() | state, reason, framesBefore, npcBefore, framesAfter
 ' wait made to run out at once (setTestForceBusyTimeout(1) on a two-sector read of the CMD12 path).
 ' The hand-back's line sample reads $FF (the card is healthy), so it goes on: the frame senders pass
 ' its frames under the hand-back (frames are sent, none of them counted as sent into the closed
-' state), the end-the-card step sends a CMD12, no recovery is counted (the hand-back starts none),
-' stop() returns SUCCESS, and the state is still CST_NEEDS_POWER_CYCLE afterwards: the hand-back
-' never lowers it. Without the end, no CMD12 goes out; without the pass, no frame goes out.
+' state), the end-the-card step waits the busy and sends a CMD13, no recovery is counted (the
+' hand-back starts none), stop() returns SUCCESS, and the state is still CST_NEEDS_POWER_CYCLE
+' afterwards: the hand-back never lowers it. No CMD12 goes out; without the pass, no frame goes out.
 '
 ' @local state - cardState() before the stop
 ' @local reason - its reason
@@ -622,7 +622,7 @@ PRI handBackAfterCeiling() | state, reason, framesBefore, npcBefore, framesAfter
 ' @local recStatus - its status
 ' @local recHs - its high-speed restore's code
 
-    utils.startTest(@"stop() of a card in CST_NEEDS_POWER_CYCLE whose line reads $FF ends it with a CMD12, sends its frames under the hand-back, starts no recovery, returns SUCCESS and leaves the state raised")
+    utils.startTest(@"stop() of a card in CST_NEEDS_POWER_CYCLE whose line reads $FF ends it with a busy wait and a status check, sends its frames under the hand-back, starts no recovery, returns SUCCESS and leaves the state raised")
     utils.setCheckCountPerTest(7)
     sd.clearTestErrors()
     sd.setCmd23SupportOverride(-1)
@@ -652,7 +652,7 @@ PRI handBackAfterCeiling() | state, reason, framesBefore, npcBefore, framesAfter
     utils.evaluateSubValue(hbStatus, @"lastHandBackStatus() reads the same", status)
     utils.evaluateSubBool(framesAfter > framesBefore, @"the hand-back's frames were sent (the frame senders pass them under the hand-back)", true)
     utils.evaluateSubValue(npcAfter - npcBefore, @"and none of them counted as sent into CST_NEEDS_POWER_CYCLE", 0)
-    utils.evaluateSubBool(sd.getTestCmd12StopCount() > stopsBefore, @"the end-the-card step sent a CMD12", true)
+    utils.evaluateSubValue(sd.getTestCmd12StopCount() - stopsBefore, @"the end-the-card step sent no CMD12: its busy was waited and its status checked", 0)
     utils.evaluateSubBool(stateAfter == sd.CST_NEEDS_POWER_CYCLE AND provenAfter == provenBefore, @"the state is still CST_NEEDS_POWER_CYCLE, and no recovery was counted", true)
     utils.showSubTestResults()
 
@@ -677,10 +677,10 @@ PRI noteLastUnconfirmedStop(pTag) | count, r1, outcome, stops, cap[4], pre[2]
 PRI handBackBusyCeiling() | framesBefore, npcBefore, framesAfter, npcAfter, status, hbStatus, state, reason, cmd0R1
 ' One test: the hand-back's own busy wait reaching its ceiling, forced at once with
 ' setTestForceBusyTimeout(1) on a card in CST_READY (the first busy wait of a stop with no volume
-' is the hand-back's). CMD0 is sent anyway and the card answers idle (its R1 is recorded), no CMD59
-' goes out after the ceiling (the CMD0 is the one frame), the abandoned write is reported: stop()
-' and lastHandBackStatus() read E_CARD_NEEDS_POWER_CYCLE, and the card state reads
-' CST_NEEDS_POWER_CYCLE with CSRN_HANDBACK_RESET. A hand-back that sent nothing after the ceiling,
+' is the hand-back's). Nothing is sent after the ceiling: no CMD59 and no CMD0, because CMD0 would
+' terminate a write the card may still be programming (SD spec 7.2.4), so no CMD0 R1 is recorded.
+' stop() and lastHandBackStatus() read E_CARD_NEEDS_POWER_CYCLE, and the card state reads
+' CST_NEEDS_POWER_CYCLE with CSRN_HANDBACK_RESET. A hand-back that sent a frame after the ceiling,
 ' or that raised the state with the wait's own reason, fails here.
 '
 ' @local framesBefore - frames sent before the stop
@@ -691,9 +691,9 @@ PRI handBackBusyCeiling() | framesBefore, npcBefore, framesAfter, npcAfter, stat
 ' @local hbStatus - lastHandBackStatus()
 ' @local state - cardState() after the stop
 ' @local reason - its reason
-' @local cmd0R1 - the R1 the hand-back's CMD0 drew
+' @local cmd0R1 - the R1 the hand-back's CMD0 drew, -1 when none was sent
 
-    utils.startTest(@"stop() whose hand-back busy wait reaches its ceiling still sends CMD0, sends no CMD59 after the ceiling, returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET")
+    utils.startTest(@"stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET")
     utils.setCheckCountPerTest(5)
     sd.clearTestErrors()
     framesBefore, npcBefore := sd.getTestFramesSent()
@@ -706,11 +706,11 @@ PRI handBackBusyCeiling() | framesBefore, npcBefore, framesAfter, npcAfter, stat
     cmd0R1 := sd.getTestHandBackCmd0R1()
     sd.clearTestErrors()
     utils.noteValues4(@"  [hand-back ceiling] stop() %d, state %d reason %d, CMD0 R1 %d", status, state, reason, cmd0R1)
-    utils.evaluateSubValue(status, @"stop() returns E_CARD_NEEDS_POWER_CYCLE: the write the card was programming was abandoned", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubValue(status, @"stop() returns E_CARD_NEEDS_POWER_CYCLE: the card may still be programming", sd.E_CARD_NEEDS_POWER_CYCLE)
     utils.evaluateSubValue(hbStatus, @"lastHandBackStatus() reads the same", sd.E_CARD_NEEDS_POWER_CYCLE)
     utils.evaluateSubValue(state * 100 + reason, @"cardState() reads CST_NEEDS_POWER_CYCLE with CSRN_HANDBACK_RESET (state * 100 + reason)", sd.CST_NEEDS_POWER_CYCLE * 100 + sd.CSRN_HANDBACK_RESET)
-    utils.evaluateSubValue(framesAfter - framesBefore, @"one frame was sent after the ceiling, the CMD0, and no CMD59", 1)
-    utils.evaluateSubValue(cmd0R1, @"the CMD0 was sent anyway and the card answered idle", sd.R1_IN_IDLE)
+    utils.evaluateSubValue(framesAfter - framesBefore, @"no frame was sent after the ceiling: no CMD59, no CMD0", 0)
+    utils.evaluateSubValue(cmd0R1, @"no CMD0 was sent, so none drew an R1", -1)
     utils.showSubTestResults()
 
 PRI handBackAfterCatchAll() | provenBefore, provenAfter, countBefore, countAfter, lastReason, status, hbStatus, state

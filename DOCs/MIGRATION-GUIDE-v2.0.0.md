@@ -581,7 +581,8 @@ until the card had been put idle (`CMD0`, deselect, 16 clocks) at dismount.
 **Now:** `stop()` has the worker hand the card back: it takes one line sample when the card
 needs a power cycle (and sends nothing more to a card that still holds its line), ends what the
 card may still be doing when its state is not ready, waits out the card's busy, sends `CMD59(0)`
-when CRC checking is on, then sends `CMD0` (the card enters the idle state), raises chip select,
+when CRC checking is on, then sends `CMD0` (the card enters the idle state) unless a busy reached
+its ceiling, raises chip select,
 clocks 16 times with chip select and MOSI high, and clears the smart-pin modes of SCK, MOSI and
 MISO. Then the worker floats its pins and stops, and a stopped
 cog stops driving its pins, so after `stop()` all four SPI pins, chip select included, are
@@ -596,8 +597,9 @@ pin anyway; what the next program or the boot ROM meets is the card, and it is n
   card that does not answer `CMD0` costs the busy ceiling (2000 ms by default) plus the 1 s
   command timeout. The `CMD59(0)` and the hand-back run on the worker as part of its `stop()`
   command, bounded by those card timeouts.
-- If the card is still busy programming at the busy ceiling, `CMD0` is sent anyway and the
-  write is abandoned: the SD specification says `CMD0` ends any active programming. That is
+- If the card is still busy programming at the busy ceiling, it is sent nothing more, no
+  `CMD59(0)` and no `CMD0`: the SD specification says `CMD0` ends any active programming and
+  leaves it to the host to prevent that. The card is left to its power cycle, and that is
   reported: `stop()` returns `E_CARD_NEEDS_POWER_CYCLE` and `cardState()` reads
   `CST_NEEDS_POWER_CYCLE` with the reason `CSRN_HANDBACK_RESET`. A normal `stop()` never meets
   this, since every write waits out its busy.
@@ -1114,8 +1116,8 @@ only debug output. `E_CARD_BUSY` (-6) was returned by a write whose busy outlast
   `clearWaitRecords()` zeroes them and the recovery counts.
 - **`stop()` returns the hand-back's outcome:** the final unmount's failure if there was one,
   and otherwise `SUCCESS` when the card was left idle or `E_CARD_NEEDS_POWER_CYCLE` when it was
-  not (the card still held its line, or a busy reached its ceiling and the `CMD0` abandoned a
-  write). `lastHandBackStatus()` reads it after the worker is gone. A program that discards
+  not (the card still held its line, or a busy reached its ceiling and the card, still
+  programming, was sent no `CMD0`). `lastHandBackStatus()` reads it after the worker is gone. A program that discards
   `stop()`'s return does not learn that the card needs power removed.
 - **A read whose CMD12 stop is not confirmed no longer stands.** A multi-block read that delivered
   every sector but whose stop reply was not a clean R1 (or whose end could not be confirmed with a

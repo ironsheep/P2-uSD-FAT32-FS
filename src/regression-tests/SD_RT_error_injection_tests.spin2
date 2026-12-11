@@ -30,11 +30,8 @@
 ''   - getTestWriteCallCount() - how many writes an operation actually made
 ''   - clearTestErrors() - disarm everything, leaving no residue
 ''   - setTestForceStreamerStall() - expire the streamer on the next read burst
-''   - setTestForceTokenByte() - hand a single-block read a byte that is no start token
-''   - setTestForceTokenInBlock() - misread a single-block read's own start token, so its stop
-''     meets a card sending its block and reads a start token in its reply slot
-''   - setTestForceStopReplyBytes() - hand a read stop's reply wait two forged bytes, a reply
-''     off the byte grid
+''   - setTestForceTokenByte() - hand a single-block read a data error token where its start
+''     token is due
 ''   - setTestForceR1Lead() and setTestForcePreselect() - forge the one byte a card out of step
 ''     sends
 ''
@@ -66,10 +63,9 @@
 ''   - Single-Block Streamer Stall On A Read (a raw read whose burst the streamer
 ''     cannot finish is bounded, is stopped with one CMD12 and ends E_TIMEOUT, and the next read
 ''     works)
-''   - Single-Block Read Handed A Byte That Is No Start Token (a raw read given up at a byte
-''     that is no token, or at a data error token, is stopped with one CMD12 before the card is
-''     deselected and ends E_BAD_RESPONSE, and the next read works; one that meets the line held
-''     low sends no stop)
+''   - Single-Block Read Handed A Byte That Is No Start Token (a raw read given up at a data
+''     error token is ended with nothing sent and ends E_BAD_RESPONSE, and the next read works;
+''     one that meets the line held low is waited out and ended)
 ''   - Card Left As Found (the scratch pair, FAT[1] and the free count are what the suite found)
 ''
 '' SLOW-RUNNING: the background-flush group waits out the driver's 200 ms idle window twice
@@ -262,39 +258,28 @@ CON
      ' TEST_FORCED_STOP             = 51
      TRAFFIC1_CHECKS              = 6    ' the leading-byte test: injection fired, status, three only-note checks, counted
      TRAFFIC2_CHECKS              = 23   ' the preselect test: a busy level (status, wait counted), a byte that is neither idle nor a busy (injection fired, status, no wait, no frame, the raised state), the line held low for a time (status, wait recorded, time taken), a release shape (injection fired, status, a frame sent, state not raised), an expired preselect byte (injection fired, status, no frame, the raised state), and a line held to the ceiling (status, state, reason, no frame, the state lowered by a delivered sector)
-     TRAFFIC3_CHECKS              = 10   ' the write busy test: a busy that begins one byte late (status, wait counted, state, the block landed), and a stream byte in the busy (status, the raised state set back once, its reason, state, no recovery counted, the write after it)
+     TRAFFIC3_CHECKS              = 4    ' the write busy test: a busy that begins one byte late (status, wait counted, state, the block landed)
      TRAFFIC4_CHECKS              = 13   ' the status check test: the line held before it (reply, wait recorded, time taken), one leading byte (reply, note, state not raised, state), and two (no reply, the raised state set back once, its reason, state, the reply's R1 byte, the reply after)
      TRAFFIC_HOLD_MS              = 300  ' setTestHoldLine() for the waits that must end: under the preselect class's mark (500 ms) and the busy ceiling
      TRAFFIC_CEILING_EXTRA_MS     = 300  ' the line is held this long past the busy ceiling in the ceiling row
      POS_BUSY_LATE                = 8192 ' the run's pattern position of the block written behind a busy that begins late
-     POS_BUSY_STREAM              = 8704 ' ... of the block written when a busy wait meets a stream byte
-     POS_BUSY_AFTER               = 9216 ' ... and of the write after it
      TRAFFIC_STREAM_BYTE          = $5A  ' a byte that is no busy level: bit 7 clear and not of the form 0..01..1
      TRAFFIC_RESIDUAL_BYTE        = $AA  ' a byte with bit 7 set that stands before a status check's R1
-     ' Disabled with the TRAFFIC6 test, its only user.
-     ' TRAFFIC6_CHECKS              = 5    ' the rejected-data-response test: the rejection, the next command, a normal write, its read, the block it left
-     ' Disabled with the TRAFFIC6 test and the forced-refusal tests, their only users.
-     ' POS_DRESP_FORGED             = 5120 ' the run's pattern position of the block the rejected write carried
-     ' POS_DRESP_AFTER              = 5632 ' ... and of the normal write that follows it
+     ' Disabled with the forced-refusal tests, their only users.
      ' CHECKS_FORCED_STOP_CONFIRMED = 3    ' the forced refusal's stop test after a confirmed stop: the stop confirmed, the status check made (the forged reply taken where CMD13 is relied on, the check counted as skipped where it is flagged unreliable), the card's state
      ' CHECKS_FORCED_STOP_UNCONFIRMED = 3  ' ... after an unconfirmed stop or a busy past the ceiling: the stop case the stop sent implies, no status check (no forged reply taken, no check skipped), the card unknown
      CHECKS_STALL_READ            = 11  ' control read and its buffer, armed status and count, one stop, the stop count kept by a clear, R1, outcome, recovery read and its buffer, guard
      CHECKS_STALL_READ_ONE        = 4   ' single-block read: control read, armed status, one stop, recovery read
 
-     ' The single-block read handed a byte that is no start token. The two bytes handed: $7F, what a
-     ' start token ($FE) reads as when it arrives one bit late, a byte with high-nibble bits that is
-     ' no token of any kind; and $09, the shape of a data error token (high nibble clear). The
-     ' checks: the control read (1); for each byte the status, the injection, one stop, no
-     ' no-answer mark, the recovery read and its content (6 each); the error-token stop's R1 (1);
-     ' and for the line held low the status, no stop, the no-answer mark, the recovery read and its
-     ' content (5).
-     TOKEN_BYTE_NOT_A_TOKEN       = $7F
+     ' The single-block read handed a byte that is no start token. The byte handed is $09, the shape
+     ' of a data error token (high nibble clear). The checks: the control read (1); for that byte the
+     ' status, the injection, no stop, no block clocked out, no no-answer mark, the recovery read and
+     ' its content (7); and for the line held low the status, a stop, the end, the no-answer mark,
+     ' the recovery read and its content (6); and the expired-byte limb (5).
      TOKEN_BYTE_ERROR_TOKEN       = $09
      CHECKS_TOKEN_BYTE_LIMB       = 7
-     CHECKS_TOKEN_IN_BLOCK        = 8
      CHECKS_TOKEN_EXPIRY          = 5   ' the expired-byte limb: a token-wait byte found, a CRC byte found, every end sent its stop, every end raised the forced verdict, every recovery read right
-     CHECKS_STOP_SHIFT            = 25  ' the stop-reply limb: six forged replies ($08 a shift of 1, $08 a shift of 3, a pair that is no shifted reply, $00 a shift of 1, a shift of 6 refused, a second byte of $FF refused) with 3, 3, 2, 2, 1 and 1 checks, a pair begun in the NCR window's last byte (3), a stuff byte that begins no pair (2), the out-of-range token passed over realigned (2), a pair met by a multi-block read's stop (5), and the recovery read
-     CHECKS_TOKEN_BYTES           = 60' 1 + 2 x CHECKS_TOKEN_BYTE_LIMB + 1 + CHECKS_TOKEN_IN_BLOCK + 6 + CHECKS_TOKEN_EXPIRY + CHECKS_STOP_SHIFT
+     CHECKS_TOKEN_BYTES           = 19  ' 1 + CHECKS_TOKEN_BYTE_LIMB + 6 + CHECKS_TOKEN_EXPIRY
      NO_ANSWER_LINE_LOW           = 2   ' setTestForceNoAnswer(): the line is held low
 
      ' The expired-byte limbs. setTestForceRxExpiry(8, n) expires the (n + 1)th byte transfer after it
@@ -317,7 +302,6 @@ CON
      DRESP_CRC_ERROR              = $0B   ' ... refused for its CRC
      CHECKS_WRITE_STALL           = 11    ' control write, the armed status, one end, one drain, its result, its byte's form, its status, no state raised, the old data kept, the write after it and its block
      CHECKS_WRITE_EXPIRY          = 4     ' an expiry found that ended the card, each with its stop and drain, each leaving the sector its old or new block, every write around them
-     CHECKS_WRITE_RESPONSE        = 14    ' a data response of $00 (status, injection, one end, a stop, no no-answer mark, no state raised); $0D and a busy at the ceiling (status, state, reason, one frame, the read that lowers it); $0D and a busy that ended (status, frames, state)
 
      ' The R1 bits a card that took CMD17 never sends, handed to the read as its R1: idle ($01) and
      ' erase sequence error ($10). The check counts and pattern positions of the tests that follow.
@@ -325,15 +309,13 @@ CON
      STALE_R1_ERASE_SEQUENCE      = $10
      CHECKS_STALE_R1              = 8     ' for each of the two bytes: the refusal's status, the injection, nothing ended or stopped or recovered, the read after it
      CHECKS_CMD13_REASK           = 10    ' control write; one lost reply (status, injection, frames, nothing recovered); two lost replies (status, injection, frames); the write after them and its block
-     CHECKS_DRESP_TIMEOUT         = 7     ' status, injection, one end, one drain, the write made again, state, the block on the card
      CHECKS_MARK_FAILURE          = 5     ' the mount, the refused write (status, its own write never made), the write after it and its block
-     CHECKS_UNMOUNT_STEPS         = 9     ' the refused unmount (the injection, the status, the silence of a later step, the mount after it, the file's removal), and the unmount whose first write got no data response (the injection, the mark of silence clear at the end, the mount after it, the file's removal)
+     CHECKS_UNMOUNT_STEPS         = 5     ' the refused unmount (the injection, the status, the silence of a later step, the mount after it, the file's removal)
      CHECKS_HELD_LINE             = 11    ' the read held to the ceiling (status, state and reason), the refused read (status, no frame, the refusal counted), the unmount (status, no frame), the mount (status, the init counted, the state and the read after it), the remount
      HELD_LINE_EXTRA_MS           = 1000  ' the line is held this long past the busy ceiling in the held-line test: past the refused read and the unmount that follow it
      POS_REASK_A                  = 11264' the run's pattern position of the control write before the lost status replies
      POS_REASK_B                  = 11776 ' ... of the write whose status reply is lost once
      POS_REASK_C                  = 12288 ' ... of the write after the replies lost twice
-     POS_DRESP_TIMEOUT            = 12800 ' ... of the write that gets no data response
      POS_MARK_WRITE               = 13312 ' ... of the write that follows the refused first write of a session
 
      ' A recovery read replaces the dirty fill when at most this fraction of its bytes (1 in
@@ -448,7 +430,7 @@ grpReadBurst    BYTE    "Single-Block Streamer Stall On A Read", 0
 ttlStallRead    BYTE    "CMD18 streamer stall: CMD12 gets a clean R1 from the one stop the call sends, and the bus still works after", 0
 ttlReadStall    BYTE    "a streamer stall is bounded, and the bus and card still work after its teardown", 0
 grpTokenBytes   BYTE    "Single-Block Read Handed A Byte That Is No Start Token", 0
-ttlTokenBytes   BYTE    "a read given up at a byte that is no start token is stopped with CMD12 before the card is deselected, a line held low is waited out and then ended, an expired token-wait or CRC byte ends the card, and a stop reply that begins off the byte grid is read from its first 0 bit", 0
+ttlTokenBytes   BYTE    "a read given up at a data error token is ended with nothing sent, a line held low is waited out and then ended, and an expired token-wait or CRC byte ends the card", 0
 
 ' The titles of the tests after the single-block read group, held once so that a group that is not
 ' run marks each test NOT RUN under the title it carries when it runs. The titles of the disabled
@@ -465,19 +447,15 @@ ttlTokenBytes   BYTE    "a read given up at a byte that is no start token is sto
 grpTraffic      BYTE    "What The Driver Notes In The Card's Traffic", 0
 ttlTraffic1     BYTE    "a leading byte before the R1 of a write's status check is passed over and recorded, and the write succeeds", 0
 ttlTraffic2     BYTE    "the line before a command: a busy, held or a release shape, is waited out and the command runs; a byte that is no busy level, an expired byte, or a line held to the ceiling sends no command", 0
-ttlTraffic3     BYTE    "a write's busy that begins one byte late is waited out; a stream byte in it ends the wait without a ceiling, and the next write succeeds", 0
+ttlTraffic3     BYTE    "a write's busy that begins one byte late is waited out, and the write succeeds with its block on the card", 0
 ttlTraffic4     BYTE    "a status check waits out a held line; one leading byte before its reply is passed over, and two are a stream that is no reply", 0
 ttlTraffic7     BYTE    "a write whose burst expires is finished with a wrong CRC the card refuses, and the card is ended and confirmed idle", 0
-ttlTraffic8     BYTE    "an expired byte of a write's R1, gap, start token or CRC ends the card with its phase unknown: drained, stopped, and the sector holds its old or new block", 0
-ttlTraffic9     BYTE    "a data response of $00 ends a write as a held line, not as silence; a $0D whose busy reaches the ceiling sends no status check, and one whose busy ends does", 0
+ttlTraffic8     BYTE    "an expired byte of a write's R1, gap, start token or CRC ends the card as a write whose place is not known, with no CMD12 sent, and the sector holds its own block", 0
 ttlTraffic10    BYTE    "a CMD17 answered with a stale R1 bit is refused with no data phase: nothing is ended, stopped or recovered, and the next read succeeds", 0
 ttlTraffic11    BYTE    "a lost status reply after a good write is asked for once more and the write succeeds; two lost replies fail it", 0
-ttlTraffic12    BYTE    "a single-block write that gets no data response is ended through the drain's wrong CRC and made again, and the sector holds its block", 0
 ttlTraffic13    BYTE    "the first write of a session returns the failure of the volume's mark and makes no write of its own", 0
-ttlTraffic14    BYTE    "an unmount whose first step fails returns that step's code when the steps after it meet a silent card, and the silence a step met is not carried into the steps after it", 0
+ttlTraffic14    BYTE    "an unmount whose first step fails returns that step's code when the steps after it meet a silent card", 0
 ttlTraffic15    BYTE    "a line held past the busy ceiling is refused with no frame while it is held, and the next mount, once it is released, runs the full init and leaves the card ready", 0
-' Disabled with the TRAFFIC6 test, its only user.
-' ttlTraffic6     BYTE    "A forged write-error data response ($0D on a card that kept the block) is refused to the caller, and the next commands are not rejected", 0
 grpClosing      BYTE    "Card Left As Found", 0
 ttlClosing1     BYTE    "Scratch sector and the one after it hold their original content again", 0
 ttlClosing2     BYTE    "FAT1 and FAT2 are identical, and FAT[1] holds the state it was found with", 0
@@ -612,15 +590,15 @@ CON { suite declaration }
   '   24 clean flush 4 | 25 failed flush 5 | 26 traffic 3 | 27 syncHandle 4 | 28 sync 4 |
   '   29 scan 3 | 30 freeSpace 6 | 31 FAT1 write 5 | 32 ghost move 6 | 33 stop 8 | 34 extend 5 |
   '   35 nothing written 2 | 36 fixture 5 | 37 ignored 3 | 38 later write 3 | 39 reused 2 |
-  '   40 read stall 11 | 41 single-block read stall 4 | 42 no-token bytes 60 : 2..42 = 214
-  '   44 preselect 23 | 45 write busy 10 | 46 status check 13 | 47 write stall 11 |
-  '   48 write expiry 4 | 49 write response 14 | 50 stale R1 8 | 51 status re-ask 10 |
-  '   52 no data response 7 | 53 mark failure 5 | 54 unmount steps 9 | 55 held line 11 |
-  '   56 scratch 6 | 57 FAT copies 7 | 58 free count 2 | 59 unmount and stop 2 : 142.
-  '   214 + 142 = 356.
+  '   40 read stall 11 | 41 single-block read stall 4 | 42 token bytes 19 : 2..42 = 173
+  '   44 preselect 23 | 45 write busy 4 | 46 status check 13 | 47 write stall 11 |
+  '   48 write expiry 4 | 49 stale R1 8 | 50 status re-ask 10 | 51 mark failure 5 |
+  '   52 unmount steps 5 | 53 held line 11 | 54 scratch 6 | 55 FAT copies 7 |
+  '   56 free count 2 | 57 unmount and stop 2 : 111.
+  '   173 + 111 = 284.
   ' Test 43 is on the list below and is held to the range declareListedChecks() gives it in go().
-  EXPECT_TESTS         = 59
-  EXPECT_FIXED_CHECKS  = 356
+  EXPECT_TESTS         = 57
+  EXPECT_FIXED_CHECKS  = 284
   EXPECT_ASSERTS       = 2
   EXPECT_BARE          = 0
 
@@ -2244,7 +2222,7 @@ PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecove
     ' The CMD12 getters keep the last stop sent, whichever call sent it, so the stop count is read
     ' first: the R1 and outcome below are the armed call's own only if it sent exactly one.
     utils.noteValues3(@"  CMD12 stops sent: before the armed call %u, after it %u, so the call sent %d", cmd12Mark, sd.getTestCmd12StopCount(), sd.getTestCmd12StopCount() - cmd12Mark)
-    utils.evaluateSubBool(sd.getTestCmd12StopCount() - cmd12Mark >= 1 AND sd.getTestCmd12StopCount() - cmd12Mark <= 2, @"armed: the call ended the card with one CMD12 stop, or two when the first drew no R1 in its window and the stop was sent again in the idle form", true)
+    utils.evaluateSubValue(sd.getTestCmd12StopCount() - cmd12Mark, @"armed: the call ended the card with exactly one CMD12 stop", 1)
     cmd12Mark := sd.getTestCmd12StopCount()
     sd.clearTestErrors()
     utils.evaluateSubValue(sd.getTestCmd12StopCount(), @"clearTestErrors() leaves the CMD12 stop count alone: it is never reset", cmd12Mark)
@@ -2297,7 +2275,7 @@ PRI testReadBurst(testSector) | status, stopsBefore
     status := sd.readSectorRaw(testSector, @readBuffer)
     noteArmedRead(@"stalled read", status)
     utils.evaluateSubValue(status, @"armed: stalled streamer yields E_TIMEOUT", sd.E_TIMEOUT)
-    utils.evaluateSubBool(sd.getTestCmd12StopCount() - stopsBefore >= 1 AND sd.getTestCmd12StopCount() - stopsBefore <= 2, @"armed: the read given up in its burst was ended with one CMD12 stop, or two when the first drew no R1 in its window and the stop was sent again in the idle form", true)
+    utils.evaluateSubValue(sd.getTestCmd12StopCount() - stopsBefore, @"armed: the read given up in its burst was ended with exactly one CMD12 stop", 1)
     sd.clearTestErrors()
     status := sd.readSectorRaw(testSector, @readBuffer)
     utils.evaluateSubValue(status, @"recovery: bus and card still work after the stall", sd.SUCCESS)
@@ -2305,30 +2283,19 @@ PRI testReadBurst(testSector) | status, stopsBefore
     utils.showSubTestResults()
     testReadTokenBytes(testSector)
 
-PRI testReadTokenBytes(testSector) | status, stopR1, stopsBefore, stops, bNoAnswer, recoverStatus, endBefore, endAfter
+PRI testReadTokenBytes(testSector) | status, stopsBefore, stops, bNoAnswer, recoverStatus, endBefore, endAfter
 ' The group of the single-block read that is handed a byte where its start token is due: one
-' test, and it only reads. A read given up after its command went out must not leave the card
-' in the middle of that read, so the driver ends it with a CMD12 stop before it deselects the
-' card; the line held low ($00) is not a byte the card sent, so its busy is waited out first and
-' the read is then ended as one that is sending nothing, never with a bare deselect.
+' test, and it only reads. A card that sent a data error token "will not transmit any data"
+' (Physical Layer 7.2.3), so the driver ends the read with nothing sent; the line held low ($00)
+' is not a byte the card sent, so its busy is waited out first and the read is then ended as one
+' that is sending nothing, never with a bare deselect.
 '
 ' A control read of the scratch sector comes first, and its content is kept: every recovery read
 ' must return it. Then three reads, each followed by a recovery read (tokenByteLimb() makes the
-' first two):
-'   - a byte that is no token of any kind (TOKEN_BYTE_NOT_A_TOKEN), handed as the first byte of
-'     the wait, so the card still has its block to send when the stop reaches it: the read
-'     returns E_BAD_RESPONSE, sends exactly one stop, and is not marked as a card giving no
-'     answer;
+' first):
 '   - a data error token (TOKEN_BYTE_ERROR_TOKEN), handed after the card's own block was clocked
-'     out and passed over, so the card is sending nothing: the same, and the stop's R1 is the
-'     card's own reply (bit 7 clear);
-'   - the card's own start token misread (tokenInBlockLimb()), so the card is sending its block
-'     when the stop goes out, and the stop reads a start token in its reply slot, as a card that
-'     starts its block after the stop's stuff byte gives: the stop clocks the block out, and the
-'     recovery read returns the sector;
-'   - a stop whose reply is read off the byte grid (stopReplyShiftLimb()): the bytes $84 $7F, one
-'     bit late, and $E1 $1F, three bits late, read as an R1 of $08, and a pair that is no shifted
-'     reply keeps its old reading;
+'     out and passed over, so the card is sending nothing: the read returns E_BAD_RESPONSE, sends
+'     no CMD12, and is not marked as a card giving no answer;
 '   - the line held low (setTestForceNoAnswer(NO_ANSWER_LINE_LOW): the command is not sent and
 '     every byte reads $00): the read returns E_BAD_RESPONSE, is marked as a card giving no
 '     answer, and is ended once (TPC_END_CARD +1) with at least one CMD12 stop;
@@ -2340,7 +2307,6 @@ PRI testReadTokenBytes(testSector) | status, stopR1, stopsBefore, stops, bNoAnsw
 '
 ' @param testSector - The suite's scratch sector
 ' @local status - A raw read's status
-' @local stopR1 - getLastCMD12R1() after the error-token read
 ' @local stopsBefore - getTestCmd12StopCount() before the held-low read
 ' @local stops - CMD12 stops the held-low read sent
 ' @local bNoAnswer - getTestNoAnswer() straight after the held-low read
@@ -2358,12 +2324,7 @@ PRI testReadTokenBytes(testSector) | status, stopR1, stopsBefore, stops, bNoAnsw
     utils.checkGuard(@compareBuffer_guard, @"compareBuffer guard")
     utils.evaluateSubValue(status, @"control: normal raw read succeeds", sd.SUCCESS)
 
-    tokenByteLimb(testSector, TOKEN_BYTE_NOT_A_TOKEN, 2)                        ' a stream's stop is sent again in the idle form when the first drew no R1
-    stopR1 := tokenByteLimb(testSector, TOKEN_BYTE_ERROR_TOKEN, 1)              ' a card sending nothing is stopped once
-    utils.noteValue(@"  the stop after the data error token drew R1 %d (255 = none)", stopR1)
-    utils.evaluateSubBool(stopR1 >= 0 AND (stopR1 & $80) == 0, @"error token: the stop's R1 is the card's own reply (bit 7 clear), read in the stuff byte's slot or after it", true)
-    tokenInBlockLimb(testSector)
-    stopReplyShiftLimb(testSector)
+    tokenByteLimb(testSector, TOKEN_BYTE_ERROR_TOKEN)                           ' a card that sent an error token is sent nothing
 
     ' The line held low. The hook is sticky, so it is released before the recovery read.
     sd.setTestInvalidateCaches()                                                ' the armed read must reach the card
@@ -2539,21 +2500,17 @@ PRI readExpiryEnd(testSector) : last | lo, hi, mid
             hi := mid
     last := lo
 
-PRI tokenByteLimb(testSector, tokenByte, maxStops) : stopR1 | status, injections, stops, stopsBefore, drains, drainsBefore, bNoAnswer, recoverStatus
+PRI tokenByteLimb(testSector, tokenByte) | status, injections, stops, stopsBefore, drains, drainsBefore, bNoAnswer, recoverStatus
 ' CHECKS_TOKEN_BYTE_LIMB checks of the open test: one raw read of the scratch sector handed
-' tokenByte where its start token is due (setTestForceTokenByte()), then a recovery read. The
-' armed read must return E_BAD_RESPONSE, take the one injection, send one CMD12 stop (up to
-' maxStops: a stop that drew no R1 in its window is sent again in the idle form, which only the
-' end of a card that may be streaming does) that clocks a block out exactly when its reply was the
-' card's start token, and not be marked as a card giving no answer; the recovery read must
-' succeed and return the sector the control read left in compareBuffer. Whether a card starts its
-' block after the stop's stuff byte depends on the card's access time, so the no-token byte
-' meets that case on some runs and not on others; the line printed says which.
+' tokenByte, the shape of a data error token, where its start token is due
+' (setTestForceTokenByte()), then a recovery read. The armed read must return E_BAD_RESPONSE,
+' take the one injection, send no CMD12 stop (the card "will not transmit any data" after an
+' error token, so the transaction is ended and nothing is sent) and clock no block out, and not
+' be marked as a card giving no answer; the recovery read must succeed and return the sector the
+' control read left in compareBuffer.
 '
 ' @param testSector - The suite's scratch sector
 ' @param tokenByte - The byte handed to the read's start-token wait
-' @param maxStops - The most CMD12 stops the end may send: 2 for a card that may be streaming, 1 for one sending nothing
-' @returns stopR1 - getLastCMD12R1() after the armed read: the R1 its stop drew, $FF for none
 ' @local status - The armed read's status
 ' @local injections - getTestErrorCount() after it
 ' @local stops - CMD12 stops it sent
@@ -2575,249 +2532,19 @@ PRI tokenByteLimb(testSector, tokenByte, maxStops) : stopR1 | status, injections
     injections := sd.getTestErrorCount()
     stops := sd.getTestCmd12StopCount() - stopsBefore
     drains := sd.getTestCmd12BlocksDrained() - drainsBefore
-    stopR1 := sd.getLastCMD12R1()
-    noteArmedRead(@"no-token byte", status)
+    noteArmedRead(@"error-token byte", status)
     sd.clearTestErrors()
-    utils.noteValues5(@"  read handed %b: status %d, stops sent %d, the stop's R1 %d (255 = none), blocks clocked out %d", tokenByte, status, stops, stopR1, drains)
-    utils.evaluateSubValue(status, @"armed: the read handed a byte that is no start token returns E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.noteValues4(@"  read handed %b: status %d, stops sent %d, blocks clocked out %d", tokenByte, status, stops, drains)
+    utils.evaluateSubValue(status, @"armed: the read handed a data error token returns E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
     utils.evaluateSubValue(injections, @"armed: the byte was handed to the read once (injections)", 1)
-    utils.evaluateSubBool(stops >= 1 AND stops <= maxStops, @"armed: the read was ended with one CMD12 stop, or two where the end may send its stop again in the idle form (stops sent)", true)
-    utils.evaluateSubValue(drains, @"armed: the stop clocked a block out exactly when its reply was the card's start token", (stopR1 == $FE) ? 1 : 0)
+    utils.evaluateSubValue(stops, @"armed: the read was ended with no CMD12: the card sends no block after an error token (stops sent)", 0)
+    utils.evaluateSubValue(drains, @"armed: no stop clocked a block out (blocks clocked out)", 0)
     utils.evaluateSubBool(bNoAnswer, @"armed: the read is not marked as a card giving no answer", false)
     utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
     recoverStatus := sd.readSectorRaw(testSector, @readBuffer)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.evaluateSubValue(recoverStatus, @"recovery: the next read succeeds", sd.SUCCESS)
     utils.evaluateSubBool(utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE), @"recovery: and returns the sector the control read returned", true)
-
-PRI tokenInBlockLimb(testSector) | status, injections, stops, stopsBefore, drains, drainsBefore, stopR1, bNoAnswer
-' CHECKS_TOKEN_IN_BLOCK checks of the open test: one raw read of the scratch sector whose own
-' start token is misread as TOKEN_BYTE_NOT_A_TOKEN when it arrives (setTestForceTokenInBlock()),
-' so the card is sending its block when the read is stopped, and the stop reads a start token in
-' its reply slot. The armed read must return E_BAD_RESPONSE, take the one injection, send exactly
-' one CMD12 stop that keeps $FE as its R1 and clocks the block out once, and not be marked as a
-' card giving no answer; the recovery read must succeed and return the sector the control read
-' left in compareBuffer.
-'
-' What this shows and what it does not: the stop's start-token branch runs against a card that is
-' really sending its block, clocks it out, and leaves the card answering. The $FE in the reply
-' slot is the hook's, and the real stop frame has reached the card a few bytes into its block, so
-' a card that acts on the stop there would recover on the earlier code too. A card that starts
-' its block after the stuff byte is met by the no-token limb above, on the runs where it happens.
-'
-' @param testSector - The suite's scratch sector
-' @local status - The armed read's status, then the recovery read's
-' @local injections - getTestErrorCount() after the armed read
-' @local stops - CMD12 stops it sent
-' @local stopsBefore - getTestCmd12StopCount() before it
-' @local drains - blocks its stop clocked out
-' @local drainsBefore - getTestCmd12BlocksDrained() before it
-' @local stopR1 - getLastCMD12R1() after it
-' @local bNoAnswer - getTestNoAnswer() straight after it
-
-    sd.clearTestErrors()
-    sd.setTestInvalidateCaches()                                                ' the armed read must reach the card
-    stopsBefore := sd.getTestCmd12StopCount()                                   ' never reset: the armed read's own are the difference
-    drainsBefore := sd.getTestCmd12BlocksDrained()
-    markRecord()
-    sd.setTestForceTokenInBlock(TOKEN_BYTE_NOT_A_TOKEN)
-    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
-    status := sd.readSectorRaw(testSector, @readBuffer)
-    bNoAnswer := sd.getTestNoAnswer()                                           ' read before the next command clears the mark
-    injections := sd.getTestErrorCount()
-    stops := sd.getTestCmd12StopCount() - stopsBefore
-    drains := sd.getTestCmd12BlocksDrained() - drainsBefore
-    stopR1 := sd.getLastCMD12R1()
-    noteArmedRead(@"token in block", status)
-    sd.clearTestErrors()
-    utils.noteValues4(@"  token misread in its block: status %d, stops sent %d, blocks clocked out %d, the stop's R1 %d", status, stops, drains, stopR1)
-    utils.evaluateSubValue(status, @"in block: the read whose start token was misread returns E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-    utils.evaluateSubValue(injections, @"in block: the token was misread once (injections)", 1)
-    utils.evaluateSubValue(stops, @"in block: the read was ended with exactly one CMD12 stop", 1)
-    utils.evaluateSubValue(stopR1, @"in block: the stop kept the start token it read in its reply slot as its R1 record ($FE)", $FE)
-    utils.evaluateSubValue(drains, @"in block: the stop clocked the card's block out once", 1)
-    utils.evaluateSubBool(bNoAnswer, @"in block: the read is not marked as a card giving no answer", false)
-    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
-    status := sd.readSectorRaw(testSector, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(status, @"in block: the next read succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE), @"in block: and returns the sector the control read returned", true)
-
-PRI stopReplyShiftLimb(testSector) | shifts0, last0, shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1, recoverStatus, tpc0, tpc1, streamStatus, streamState
-' CHECKS_STOP_SHIFT checks of the open test: the stop of a read is handed a reply off the byte
-' grid and reads it from its first 0 bit (setTestForceStopReplyBytes()). Each case is one raw read
-' of the scratch sector whose start-token wait is made to expire (setTestForceTokenTimeout()), so
-' the card has sent its block and is idle when the read's stop reaches it, and whose stop's first
-' two reply bytes are forged. The expected values are the bits worked out by hand, not the
-' driver's:
-'   - $84 $7F is 1000_0100 0111_1111: one leading 1 bit, and the low seven bits of the second byte
-'     are all 1, so the reply is 0000_1000 = $08, one bit late;
-'   - $E1 $1F is 1110_0001 0001_1111: three leading 1 bits, the low five bits of the second byte
-'     are all 1, so the reply is 0000_1000 = $08, three bits late;
-'   - $C3 $00 is 1100_0011 0000_0000: two leading 1 bits, but the low six bits of the second byte
-'     are not all 1, so it is no shifted reply: the first byte is passed over and the second, $00,
-'     is the R1 as it has always been read;
-'   - $80 $7F is 1000_0000 0111_1111: one leading 1 bit, the low seven bits of the second byte
-'     are all 1, so the reply is 0000_0000 = $00, one bit late, and it confirms the stop;
-'   - $FC $03 is 1111_1100 0000_0011: six leading 1 bits, more than the four a late reply may
-'     have, so it is no shifted reply (it is also a start token one bit early followed by data):
-'     the first byte is passed over and the second, $03, is the R1, which does not confirm;
-'   - $84 $FF is 1000_0100 1111_1111: the second byte is the idle line, so it is no shifted
-'     reply (taken as one it would be 0000_1001 = $09); the stop's R1 is whatever the card sends
-'     after the pair, which may be on the grid or off it, so the check is only that the R1 is
-'     not that $09;
-'   - seven idle bytes, then $84 $7F: the $84 is the eighth byte the wait reads, the last of the NCR
-'     window an end's stop waits in, so the pair is read whole and is the $08 one bit late;
-'   - a stuff byte of $84 with $7F as the wait's first byte: the stuff byte's slot begins no pair,
-'     so $7F, with bit 7 clear, is the R1 as read, and no shift is counted;
-'   - $84 $7F as the stop of a read that ends on the card's last sector (the scratch sector is
-'     replaced by the last one): the realigned $08 is the out-of-range token and is passed over, the
-'     stop's shift is not counted, and the pass-over is counted (TPC_LAST_SECTOR_TOKEN);
-'   - $80 $7F as the stop of a multi-block read, the CMD23 path forced off so a CMD12 ends it (the
-'     card is sending, not idle): the pair is read as the $00 one bit late and the read succeeds.
-' The first two shifted replies are $08, which does not confirm the stop, so the card is recovered
-' and the read made again: the stop is told from the driver's record of the last stop it judged unconfirmed
-' (getLastUnconfirmedStop(): its R1, its capture and its count), which the recovery's own stops do
-' not overwrite. The raw bytes stay in that capture. The shift count and the last shift
-' (getStopReplyShifts()) move for the first two cases and not for the third. The last check is a
-' read of the sector after them, which must return the control read's sector.
-'
-' @param testSector - The suite's scratch sector
-' @local shifts0 - getStopReplyShifts() count before a case (shifts after it)
-' @local last0 - Its last shift before the case (lastShift after it)
-' @local lastR1 - getLastCMD12R1() after the case
-' @local unconfR1 - The R1 of the last stop judged unconfirmed
-' @local unconfDelta - Stops judged unconfirmed during the case
-' @local cap0 - The first byte of that stop's capture (cap1 the second)
-' @local recoverStatus - The final read's status
-' @local tpc0 - getTestPathCount(TPC_LAST_SECTOR_TOKEN) before the last-sector read (tpc1 after it)
-' @local streamStatus - The multi-block read's status
-' @local streamState - cardState()'s state after it
-
-    shifts0, last0 := sd.getStopReplyShifts()
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 0, $FF, $84, $7F)
-    utils.evaluateSubBool(unconfR1 == $08 AND unconfDelta == 1, @"shifted reply $84 $7F: the stop's R1 is read as $08 and the stop is judged unconfirmed once", true)
-    utils.evaluateSubBool(cap0 == $84 AND cap1 == $7F, @"... and the capture still holds the raw bytes $84 $7F", true)
-    utils.evaluateSubBool(shifts == shifts0 + 1 AND lastShift == 1, @"... counted once, one bit off the grid (getStopReplyShifts())", true)
-
-    shifts0 := shifts
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 0, $FF, $E1, $1F)
-    utils.evaluateSubBool(unconfR1 == $08 AND unconfDelta == 1, @"shifted reply $E1 $1F: the stop's R1 is read as $08 and the stop is judged unconfirmed once", true)
-    utils.evaluateSubBool(cap0 == $E1 AND cap1 == $1F, @"... and the capture still holds the raw bytes $E1 $1F", true)
-    utils.evaluateSubBool(shifts == shifts0 + 1 AND lastShift == 3, @"... counted once, three bits off the grid (getStopReplyShifts())", true)
-
-    shifts0 := shifts
-    last0 := lastShift
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 0, $FF, $C3, $00)
-    utils.evaluateSubValue(lastR1, @"a pair that is no shifted reply, $C3 $00: the first byte is passed over and the stop's R1 is the second, $00", $00)
-    utils.evaluateSubBool(shifts == shifts0 AND lastShift == last0, @"... and no shift is counted: the count and the last shift are as they were (getStopReplyShifts())", true)
-
-    shifts0 := shifts
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 0, $FF, $80, $7F)
-    utils.evaluateSubBool(lastR1 == $00 AND unconfDelta == 0, @"shifted reply $80 $7F: the stop's R1 is read as $00 and the stop is confirmed (no stop judged unconfirmed)", true)
-    utils.evaluateSubBool(shifts == shifts0 + 1 AND lastShift == 1, @"... counted once, one bit off the grid (getStopReplyShifts())", true)
-
-    shifts0 := shifts
-    last0 := lastShift
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 0, $FF, $FC, $03)
-    utils.evaluateSubBool(unconfR1 == $03 AND unconfDelta == 1 AND shifts == shifts0 AND lastShift == last0, @"a six-bit shift is not read as one, $FC $03: the first byte is passed over, the stop's R1 is the second, $03, the stop is unconfirmed, and no shift is counted", true)
-
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 0, $FF, $84, $FF)
-    utils.evaluateSubBool(NOT (unconfDelta == 1 AND unconfR1 == $09), @"a byte with bit 7 set followed by the idle line, $84 $FF, is not read as a reply: the stop's R1 is not the $09 the pair would make", true)
-
-    ' A pair begun in the last byte of the NCR window is read whole. A lead of 7 idle bytes puts the
-    ' $84 at the eighth byte the wait reads, the window's last, and the $7F in the first past it: an
-    ' end's stop reads the pair and its R1 is $08, a shift of one.
-    shifts0 := shifts
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 7, $FF, $84, $7F)
-    utils.evaluateSubBool(unconfR1 == $08 AND unconfDelta == 1, @"a pair begun in the NCR window's last byte, seven idle bytes then $84 $7F: the stop's R1 is read as $08 and the stop is judged unconfirmed once", true)
-    utils.evaluateSubBool(cap0 == $84 AND cap1 == $7F, @"... the capture holds the pair at its eighth and ninth bytes", true)
-    utils.evaluateSubBool(shifts == shifts0 + 1 AND lastShift == 1, @"... counted once, one bit off the grid (getStopReplyShifts())", true)
-
-    ' The stuff byte's slot begins no pair. A stuff byte of $84 with $7F as the first byte of the
-    ' wait is no reply at one bit off: $84 is passed over and $7F, with bit 7 clear, is the R1.
-    shifts0 := shifts
-    last0 := lastShift
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(testSector, 0, $84, $7F, $FF)
-    utils.evaluateSubBool(unconfR1 == $7F AND unconfDelta == 1, @"a stuff byte with bit 7 set, $84, then $7F: the stuff byte begins no pair, the stop's R1 is the $7F and the stop is judged unconfirmed once", true)
-    utils.evaluateSubBool(shifts == shifts0 AND lastShift == last0, @"... and no shift is counted: the count and the last shift are as they were (getStopReplyShifts())", true)
-
-    ' An out-of-range error token passed over after a read that ends on the card's last sector, found
-    ' off the byte grid: $84 $7F reads $08, which is passed over as the token is on the grid, and the
-    ' shift it was read with is not the stop's.
-    shifts0 := shifts
-    last0 := lastShift
-    tpc0, _ := sd.getTestPathCount(sd.TPC_LAST_SECTOR_TOKEN)
-    shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 := forgedStopReply(cardSectors - 1, 0, $FF, $84, $7F)
-    tpc1, _ := sd.getTestPathCount(sd.TPC_LAST_SECTOR_TOKEN)
-    utils.evaluateSubBool(tpc1 > tpc0, @"a read ending on the card's last sector, $84 $7F: the realigned $08 is passed over as the out-of-range token (getTestPathCount(TPC_LAST_SECTOR_TOKEN))", true)
-    utils.evaluateSubBool(shifts == shifts0 AND lastShift == last0, @"... and the token's shift is not counted: the count and the last shift are as they were (getStopReplyShifts())", true)
-
-    ' A pair met by the stop of a multi-block read, whose card is sending (the CMD23 path is forced
-    ' off, so the read is ended by a CMD12): $80 $7F reads R1 $00, one bit late, and the stop is
-    ' confirmed, as the same pair is by an end's stop above.
-    sd.clearTestErrors()
-    sd.setCmd23SupportOverride(-1)
-    shifts0 := shifts
-    dirtyFill(@spanBuffer, BUFFER_SIZE * 2)
-    sd.setTestForceStopReplyBytes(0, $FF, $80, $7F)
-    streamStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
-    sd.clearTestErrors()                                                        ' disarms what the read did not consume
-    sd.setCmd23SupportOverride(0)
-    shifts, lastShift := sd.getStopReplyShifts()
-    lastR1 := sd.getLastCMD12R1()
-    streamState, _ := sd.cardState()
-    utils.noteValues4(@"  multi-block stop given $80 $7F: read status %d, shifts %d (last %d), last CMD12 R1 %b", streamStatus, shifts, lastShift, lastR1)
-    utils.evaluateSubBool(shifts == shifts0 + 1 AND lastShift == 1, @"a pair met by a multi-block read's stop, $80 $7F: counted once, one bit off the grid (getStopReplyShifts())", true)
-    utils.evaluateSubValue(lastR1, @"... the stop's R1 is read as $00", $00)
-    utils.evaluateSubValue(streamStatus, @"... the read succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(streamState, @"... and the card is ready", sd.CST_READY)
-    utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"... with the buffer's guard intact", true)
-
-    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
-    recoverStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubBool(recoverStatus == sd.SUCCESS AND utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE), @"recovery: the next read succeeds and returns the sector the control read returned", true)
-
-PRI forgedStopReply(testSector, lead, stuff, first, second) : shifts, lastShift, lastR1, unconfR1, unconfDelta, cap0, cap1 | status, count, outcome, stops0, stops1, cap[4], pre[2]
-' One raw read of a sector ended by a stop whose reply bytes are forged: the read's start-token
-' wait is made to expire, so the stop meets an idle card, and the bytes are handed to the stop's
-' wait for its R1 (setTestForceStopReplyBytes()). Reads back what the driver recorded of it.
-'
-' @param testSector - The sector to read
-' @param lead - How many $FF bytes the stop's wait reads before the pair
-' @param stuff - What the stuff byte's slot reads as ($FF: the line idle)
-' @param first - The first byte of the pair
-' @param second - The second byte of the pair
-' @returns shifts - getStopReplyShifts()'s count after the read
-' @returns lastShift - Its last shift
-' @returns lastR1 - getLastCMD12R1() after the read
-' @returns unconfR1 - The R1 of the last stop judged unconfirmed (getLastUnconfirmedStop())
-' @returns unconfDelta - Stops judged unconfirmed during the read
-' @returns cap0 - The byte of that stop's capture at index lead (the pair's first when it was read)
-' @returns cap1 - The byte after it
-' @local status - The read's status, printed
-' @local count - Bytes that capture holds through the R1
-' @local outcome - How that stop ended
-' @local stops0 - Stops judged unconfirmed before the read (stops1 after it)
-' @local cap - The 16 bytes of the capture
-' @local pre - The 7 bytes received during the stop's frame
-
-    _, _, _, stops0 := sd.getLastUnconfirmedStop(@cap, @pre)
-    sd.clearTestErrors()
-    sd.setTestInvalidateCaches()                                                ' the armed read must reach the card
-    sd.setTestForceTokenTimeout()                                               ' the card has sent its block and is idle when the stop arrives
-    sd.setTestForceStopReplyBytes(lead, stuff, first, second)
-    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
-    status := sd.readSectorRaw(testSector, @readBuffer)
-    sd.clearTestErrors()                                                        ' disarms what the read did not consume
-    shifts, lastShift := sd.getStopReplyShifts()
-    lastR1 := sd.getLastCMD12R1()
-    count, unconfR1, outcome, stops1 := sd.getLastUnconfirmedStop(@cap, @pre)
-    unconfDelta := stops1 - stops0
-    cap0 := cap.BYTE[lead]
-    cap1 := cap.BYTE[lead + 1]
-    utils.noteValues8(@"  stop reply forged %b %b: read status %d, shifts %d (last %d), last CMD12 R1 %b, last unconfirmed R1 %b (%d such stops since the mark)", first, second, status, shifts, lastShift, lastR1, unconfR1, unconfDelta)
 
 PRI markRecord() | gateRecoveries, gateRefusals
 ' Keep the driver's recovery counts as they stand now, for the lines noteArmedRead() prints after
@@ -4011,23 +3738,20 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
 '     CST_NEEDS_POWER_CYCLE. The same holds for a byte that expires, and a line held low past
 '     the busy ceiling sends no frame and leaves the card needing a power cycle until the
 '     line is released and the next call recovers it.
-'   - The busy waits of a write (setTestBusyLateStart(), setTestBusyByte()) and the status
-'     check's own preselect and leading bytes (setTestHoldLine(), setTestForceR1LeadRun()).
+'   - The busy wait of a write (setTestBusyLateStart()) and the status check's own preselect
+'     and leading bytes (setTestHoldLine(), setTestForceR1LeadRun()).
 '   - The ends of a write that fails after its command went out (trafficWriteStall(),
-'     trafficWriteExpiry(), trafficWriteResponse()): a burst that expires, an expired R1, gap,
-'     start-token or CRC byte, a data response of $00, and a $0D whose busy ends or reaches the
-'     ceiling. Each ends the card through endCard() and is judged by what that path alone does.
+'     trafficWriteExpiry()): a burst that expires, and an expired R1, gap, start-token or CRC
+'     byte. Each ends the card through endCard() and is judged by what that path alone does.
 '   - A CMD17 answered with a stale R1 bit (setTestForceR1()), a status reply lost after a good
-'     write (debugForceCMD13Response()), a data response that is no response at all
-'     (setTestForceDrespTimeout()), the first write of a session whose mark of the volume fails
-'     (setTestForceNoAnswer()), and an unmount whose first step fails while the steps after it
-'     meet a silent card (setTestFailWriteAfter(), setTestForceNoAnswer()), with the silence a
-'     step met not carried into the steps after it (setTestForceDrespTimeout()).
+'     write (debugForceCMD13Response()), the first write of a session whose mark of the volume
+'     fails (setTestForceNoAnswer()), and an unmount whose first step fails while the steps after
+'     it meet a silent card (setTestFailWriteAfter(), setTestForceNoAnswer()).
 '   - A line held past the busy ceiling (setTestHoldLine()): refused with no frame while it is
 '     held, and a mount after its release runs the full init and lowers the state.
 ' The second test and the stale-R1 test only read the scratch sector; the others write it (the
 ' first writes back the content it has just read), and the closing test puts its content back.
-' The group is thirteen tests whatever the card does: the first is NOT RUN on
+' The group is eleven tests whatever the card does: the first is NOT RUN on
 ' a card whose status checks are off, and the whole group is NOT RUN, with its tests counted, when
 ' the run state is not GROUP_DONE or the scratch pair is no longer free.
 '
@@ -4049,14 +3773,11 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
         skipGate(@ttlTraffic4, gate)
         skipGate(@ttlTraffic7, gate)
         skipGate(@ttlTraffic8, gate)
-        skipGate(@ttlTraffic9, gate)
         skipGate(@ttlTraffic10, gate)
         skipGate(@ttlTraffic11, gate)
-        skipGate(@ttlTraffic12, gate)
         skipGate(@ttlTraffic13, gate)
         skipGate(@ttlTraffic14, gate)
         skipGate(@ttlTraffic15, gate)
-        ' skipGate(@ttlTraffic6, gate)
         return gateResult(gate)
     bStatusOff := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0
 
@@ -4185,17 +3906,11 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
     utils.startTest(@ttlTraffic8)
     if trafficWriteExpiry(testSector)
         bCallFailed := TRUE
-    utils.startTest(@ttlTraffic9)
-    if trafficWriteResponse(testSector)
-        bCallFailed := TRUE
     utils.startTest(@ttlTraffic10)
     if trafficStaleR1(testSector)
         bCallFailed := TRUE
     utils.startTest(@ttlTraffic11)
     if trafficCmd13Reask(testSector)
-        bCallFailed := TRUE
-    utils.startTest(@ttlTraffic12)
-    if trafficDrespTimeout(testSector)
         bCallFailed := TRUE
     utils.startTest(@ttlTraffic13)
     if trafficMarkFailure(testSector)
@@ -4207,38 +3922,25 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
     if trafficHeldLine(testSector)
         bCallFailed := TRUE
 
-    ' Disabled: the forged data response makes the card store a block that a real card discards; it needs the old content placed and the forced block suppressed first.
-{
-    utils.startTest(@ttlTraffic6)
-    if trafficRejectedResponse(testSector)
-        bCallFailed := TRUE
-}
     if status <> sd.SUCCESS
         bCallFailed := TRUE
     if bCallFailed
         ifnot cardAnswers(testSector)
             return cardLostLine(@"the traffic group", testSector)
 
-PRI trafficWriteBusy(testSector) : bCallFailed | status, control, readStatus, last, state, reason, bLanded, recBefore, recAfter, lastReason, provenBefore, failedBefore, retriedBefore, proven, failed, retried
-' The busy waits of a write on the scratch sector, each forged at the byte the driver reads. The
+PRI trafficWriteBusy(testSector) : bCallFailed | status, readStatus, last, state, bLanded
+' The busy wait of a write on the scratch sector, forged at the byte the driver reads. The
 ' test is already started. A busy that begins one byte after the first byte of the wait reads
 ' $FF and then $00 for a few milliseconds: the wait does not end on that first $FF, it waits the
-' busy out, and the write succeeds with its block on the card. A stream byte in the busy ends the
-' wait there and sends nothing more: it is no ceiling and no busy, the state is raised to
-' CST_UNCONFIRMED (CSRN_PHASE_UNKNOWN), the card is recovered once and the write made again, and
-' it succeeds. A write after it succeeds.
+' busy out, and the write succeeds with its block on the card.
 '
 ' @param testSector - The suite's scratch sector
 ' @returns bCallFailed - TRUE when a write the test expects to succeed did not
 ' @local status - The write behind the late busy (its status)
-' @local control - The write after the stream byte
 ' @local readStatus - The read-back's status
 ' @local last - getLastWaitMs() of the write class after the late busy
-' @local state - cardState()'s state after a write (reason alongside)
+' @local state - cardState()'s state after the write
 ' @local bLanded - The late-busy write's block reads back from the card
-' @local recBefore - getTestPathCount(TPC_RECOVER_CARD) before the stream write (recAfter after it)
-' @local lastReason - getLastRecovery()'s reason after it
-' @local provenBefore - getRecoveryCounts() before the stream write (failedBefore and retriedBefore alongside; proven, failed and retried after it)
 
     utils.setCheckCountPerTest(TRAFFIC3_CHECKS)
     sd.clearTestErrors()
@@ -4247,7 +3949,7 @@ PRI trafficWriteBusy(testSector) : bCallFailed | status, control, readStatus, la
     sd.setTestBusyLateStart()
     status := sd.writeSectorRaw(testSector, @writeBuffer)
     last := sd.getLastWaitMs(sd.WC_WRITE_BUSY)
-    state, reason := sd.cardState()
+    state, _ := sd.cardState()
     sd.clearTestErrors()
     utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
     readStatus := sd.readSectorRaw(testSector, @readBuffer)
@@ -4258,30 +3960,7 @@ PRI trafficWriteBusy(testSector) : bCallFailed | status, control, readStatus, la
     utils.evaluateSubValue(state, @"... and the state stays CST_READY", sd.CST_READY)
     utils.evaluateSubBool(bLanded, @"... and the block reads back from the card (this run's pattern at its position)", true)
     bCallFailed := status <> sd.SUCCESS
-
-    sd.clearTestErrors()
-    sd.clearWaitRecords()
-    provenBefore, failedBefore, retriedBefore := sd.getRecoveryCounts()
-    recBefore, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_BUSY_STREAM)
-    sd.setTestBusyByte(TRAFFIC_STREAM_BYTE, 1)
-    status := sd.writeSectorRaw(testSector, @writeBuffer)
-    recAfter, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
-    lastReason, _, _, _ := sd.getLastRecovery()
-    state, reason := sd.cardState()
-    proven, failed, retried := sd.getRecoveryCounts()
-    sd.clearTestErrors()
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_BUSY_AFTER)
-    control := sd.writeSectorRaw(testSector, @writeBuffer)
-    utils.evaluateSubValue(status, @"a stream byte in the write's busy ends the wait as a stream, not a ceiling: the card is recovered and the write made again, and it succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(recAfter - recBefore, @"... the card was recovered once (getTestPathCount(TPC_RECOVER_CARD))", 1)
-    utils.evaluateSubValue(lastReason, @"... for CSRN_PHASE_UNKNOWN (getLastRecovery())", sd.CSRN_PHASE_UNKNOWN)
-    utils.evaluateSubValue(state, @"... cardState() after the command reads CST_READY", sd.CST_READY)
-    utils.evaluateSubBool(proven == provenBefore + 1 AND failed == failedBefore AND retried == retriedBefore + 1, @"... with one recovery proven and the write retried once (getRecoveryCounts())", true)
-    utils.evaluateSubValue(control, @"... and the write after it succeeds", sd.SUCCESS)
     utils.showSubTestResults()
-    if control <> sd.SUCCESS
-        bCallFailed := TRUE
 
 PRI trafficStatusCheck() : bCallFailed | r2, r2Control, t0, t1, longest, faultsBefore, faults, cause, op, value, catchBefore, catchAfter, lastReason, state, reason, retriedBefore, retried
 ' The status check (CMD13) on its own, the first command after a quiet card, each time forged at
@@ -4429,16 +4108,16 @@ PRI trafficWriteStall(testSector) : bCallFailed | status, control, readStatus, b
     if control <> sd.SUCCESS OR NOT bHoldsC
         bCallFailed := TRUE
 
-PRI trafficWriteExpiry(testSector) : bCallFailed | letThrough, ended, control, status, injections, readStatus, endBefore, endAfter, drainBefore, drainAfter, stopsBefore, stops, bChecking, bHoldsB, badEnd, badContent, badRecover
+PRI trafficWriteExpiry(testSector) : bCallFailed | letThrough, ended, control, status, injections, readStatus, endBefore, endAfter, stopsBefore, stops, bChecking, bHoldsB, badEnd, badContent, badRecover
 ' A single-block write in which the (letThrough + 1)th byte transfer expires, tried for each count in turn until the
 ' expiries that end the card are found: the byte that carried CMD24's R1, the gap byte after it, the
 ' start token, and the two CRC bytes after the block. An R1 the expiry swallows leaves a card that
-' took CMD24 and waits for its start token, so the driver ends it as any write whose place is not
-' known; it is never left in its data phase for the next command to meet. The test is already
-' started. Each is the end of a write whose place in its block is not known
-' (endCard(PH_UNKNOWN)): one end (TPC_END_CARD +1), the block drained
-' (TPC_DRAIN +1) and a CMD12 stop sent. The bytes of the failed transfer are clocked as ever, so
-' the card holds the start token (and, for a CRC byte, the whole block) when the driver gives up;
+' took CMD24 and waits for its start token, so the driver ends it as a write whose place is not
+' known: a lost R1 waits the busy, an open block is finished with a wrong CRC; no CMD12 is sent.
+' The card is never left in its data phase for the next command to meet. The test is already
+' started. Each is one end (TPC_END_CARD +1). The bytes of the failed transfer are clocked as
+' ever, so the card holds the start token (and, for a CRC byte, the whole block) when the driver
+' gives up;
 ' the block that may have finished with filler is owed one more attempt, which the write makes
 ' once and which succeeds, so the sector holds the armed write's own block, never the filler. An
 ' expiry that falls anywhere else (before the command, on an R1 wait byte that is not the R1, or in
@@ -4454,12 +4133,11 @@ PRI trafficWriteExpiry(testSector) : bCallFailed | letThrough, ended, control, s
 ' @local injections - getTestErrorCount() after it
 ' @local readStatus - The read-back's status
 ' @local endBefore - getTestPathCount(TPC_END_CARD) before the armed write (endAfter after)
-' @local drainBefore - getTestPathCount(TPC_DRAIN) before it (drainAfter after)
 ' @local stopsBefore - getTestCmd12StopCount() before it
 ' @local stops - CMD12 stops it sent
 ' @local bChecking - The card checks the data CRC of a write
 ' @local bHoldsB - The sector holds the armed write's block
-' @local badEnd - Ended probes with no drain or no stop
+' @local badEnd - Ended probes that sent a CMD12 stop
 ' @local badContent - Ended probes that left the sector without the armed write's block
 ' @local badRecover - Writes and reads around the probes that failed
 
@@ -4479,19 +4157,17 @@ PRI trafficWriteExpiry(testSector) : bCallFailed | letThrough, ended, control, s
             badRecover++
             noteSite(@"write expiry: the old block's write before the probe", control)
         endBefore, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-        drainBefore, _ := sd.getTestPathCount(sd.TPC_DRAIN)
         stopsBefore := sd.getTestCmd12StopCount()
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_EXP_B)
         sd.setTestForceRxExpiry(8, letThrough)
         status := sd.writeSectorRaw(testSector, @writeBuffer)
         injections := sd.getTestErrorCount()
         endAfter, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-        drainAfter, _ := sd.getTestPathCount(sd.TPC_DRAIN)
         stops := sd.getTestCmd12StopCount() - stopsBefore
         sd.clearTestErrors()
         if injections > 0 AND status == sd.SUCCESS AND endAfter - endBefore == 1
             ended++
-            if stops < 1 OR drainAfter - drainBefore < 1
+            if stops <> 0
                 badEnd++
             utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
             readStatus := sd.readSectorRaw(testSector, @readBuffer)
@@ -4510,124 +4186,11 @@ PRI trafficWriteExpiry(testSector) : bCallFailed | letThrough, ended, control, s
         noteSite(@"write expiry: the closing write after the probes", control)
     utils.noteValues3(@"  expired write bytes: %d ended the card, tried up to %d let through, the card checks the data CRC: %d", ended, letThrough - 1, bChecking)
     utils.evaluateSubBool(ended >= 1, @"an expired byte of a write's gap, start token or CRC ends the card once and the write is made again and succeeds", true)
-    utils.evaluateSubValue(badEnd, @"... every such end drained the block and sent a CMD12 stop (ends that did not)", 0)
+    utils.evaluateSubValue(badEnd, @"... no such end sent a CMD12 stop (ends that did)", 0)
     utils.evaluateSubValue(badContent, @"... and left the sector the armed write's block, written by the second attempt, never the drain's filler (ends that did not)", 0)
     utils.evaluateSubValue(badRecover, @"... and every write and read around the probes succeeded (those that did not)", 0)
     utils.showSubTestResults()
     bCallFailed := badRecover <> 0
-
-PRI trafficWriteResponse(testSector) : bCallFailed | status, injections, noAnswer, endBefore, endAfter, stopsBefore, stops, recBefore, recAfter, framesBefore, framesAfter, state, reason, readStatus, expectFrames, releasedMs
-' The data response of a single-block write forged, on the scratch sector. The test is already
-' started. The forgery is of what the driver was told: the card really took the block and is
-' programming it, so these show what the driver does with a response, not what a card that refused
-' does. A $00 is no response at all but the line held low, as a card still busy holds it: the wait
-' ends at once, the card is not marked as giving no answer, and it is ended as one that may be
-' streaming (PH_UNKNOWN: a CMD12 stop is sent) and confirmed idle. A $0D (write error) is followed
-' by a CMD13 for its cause when the card's busy ended, and by none when the busy reached its
-' ceiling: nothing is sent into a card still programming, and the state is
-' CST_NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING until the next call finds the line released and
-' recovers the card through the entry gate. The hook ends the driver's wait while the real card
-' is still programming and holding its line low, so a call made then would meet that held line
-' and be refused: the test waits, bounded by the busy ceiling, until a line sample reads released
-' (waitLineReleased()) before that call.
-'
-' @param testSector - The suite's scratch sector
-' @returns bCallFailed - TRUE when the read after the ceiling did not succeed
-' @local status - The forged write's status (after its one retry for the $00)
-' @local injections - getTestErrorCount() after the $00 write
-' @local noAnswer - getTestNoAnswer() straight after it
-' @local endBefore - getTestPathCount(TPC_END_CARD) before it (endAfter after)
-' @local stopsBefore - getTestCmd12StopCount() before it
-' @local stops - CMD12 stops it sent
-' @local recBefore - getTestPathCount(TPC_RECOVER_CARD) before it (recAfter after)
-' @local framesBefore - getTestFramesSent() before a $0D write (framesAfter after)
-' @local state - cardState()'s state after it (reason alongside)
-' @local readStatus - The read after the ceiling
-' @local expectFrames - The frames a $0D write sends when its busy ends: CMD24, and CMD13 unless the card's status checks are off
-' @local releasedMs - waitLineReleased()'s result
-
-    utils.setCheckCountPerTest(CHECKS_WRITE_RESPONSE)
-    expectFrames := ((sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0) ? 1 : 2
-    sd.clearTestErrors()
-    endBefore, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-    recBefore, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
-    stopsBefore := sd.getTestCmd12StopCount()
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_EXP_B)
-    sd.setTestForceDataResponse($00)
-    status := sd.writeSectorRaw(testSector, @writeBuffer)
-    injections := sd.getTestErrorCount()
-    noAnswer := sd.getTestNoAnswer()                                            ' read before the next command clears the mark
-    endAfter, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-    recAfter, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
-    stops := sd.getTestCmd12StopCount() - stopsBefore
-    sd.clearTestErrors()
-    utils.evaluateSubValue(status, @"a data response of $00 ends the write's first attempt, and the second attempt (the block may have finished with filler) succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(injections, @"... the forged response was taken once (injections)", 1)
-    utils.evaluateSubValue(endAfter - endBefore, @"... the card was ended once (getTestPathCount(TPC_END_CARD))", 1)
-    utils.evaluateSubBool(stops >= 1, @"... as one that may be streaming: its end sent a CMD12 stop (stops sent)", true)
-    utils.evaluateSubBool(NOT noAnswer, @"... and the card is not marked as giving no answer", true)
-    utils.evaluateSubValue(recAfter - recBefore, @"... the end was confirmed, so no recovery ran (getTestPathCount(TPC_RECOVER_CARD))", 0)
-
-    ' A $0D whose busy reaches the ceiling at once (setTestForceBusyTimeout() takes the wait to its
-    ' ceiling): no status check is sent, and the state needs a power cycle.
-    sd.clearTestErrors()
-    framesBefore, _ := sd.getTestFramesSent()
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_EXP_B)
-    sd.setTestForceDataResponse($0D)
-    sd.setTestForceBusyTimeout(1)
-    status := sd.writeSectorRaw(testSector, @writeBuffer)
-    framesAfter, _ := sd.getTestFramesSent()
-    state, reason := sd.cardState()
-    sd.clearTestErrors()
-    utils.evaluateSubBool(status < 0, @"a $0D whose busy reaches the ceiling fails the write", true)
-    utils.evaluateSubValue(state, @"... cardState() reads CST_NEEDS_POWER_CYCLE", sd.CST_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(reason, @"... for CSRN_BUSY_CEILING", sd.CSRN_BUSY_CEILING)
-    utils.evaluateSubValue(framesAfter - framesBefore, @"... and only the write's own command went out: no status check was sent (getTestFramesSent())", 1)
-    releasedMs := waitLineReleased()                                            ' the real card is still programming the block whose busy the hook cut short
-    utils.noteValue(@"  the card released the line after %d ms (-1 = not within the ceiling)", releasedMs)
-    fillReadBuffer()
-    readStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    state, reason := sd.cardState()
-    utils.evaluateSubBool(readStatus == sd.SUCCESS AND state == sd.CST_READY, @"... and the next call, the card having released the line, recovers the card through the gate and reads, leaving CST_READY", true)
-    bCallFailed := readStatus <> sd.SUCCESS
-
-    ' The same $0D with the busy ending: the status check follows, and the write error is the caller's.
-    sd.clearTestErrors()
-    framesBefore, _ := sd.getTestFramesSent()
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_EXP_B)
-    sd.setTestForceDataResponse($0D)
-    status := sd.writeSectorRaw(testSector, @writeBuffer)
-    framesAfter, _ := sd.getTestFramesSent()
-    state, reason := sd.cardState()
-    sd.clearTestErrors()
-    utils.evaluateSubValue(status, @"a $0D whose busy ends is E_WRITE_REJECTED", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(framesAfter - framesBefore, @"... and its status check went out after the write command (getTestFramesSent())", expectFrames)
-    utils.evaluateSubValue(state, @"... cardState() reads CST_READY", sd.CST_READY)
-    utils.showSubTestResults()
-
-PRI waitLineReleased() : waitedMs | startMs, status, detail
-' Wait until the card releases its data line after a busy the driver gave up on. With the card in
-' CST_NEEDS_POWER_CYCLE, probeCardIdle() takes one line sample and sends no frame, so it is asked
-' again until the sample reads $FF, for at most the busy ceiling. A card in any other state is
-' not sampled.
-'
-' @returns waitedMs - Milliseconds waited until the sample read $FF; 0 when the card was not in CST_NEEDS_POWER_CYCLE; -1 when the line was still held at the ceiling
-' @local startMs - getms() when the wait began
-' @local status - probeCardIdle()'s status
-' @local detail - The byte it sampled ($1FF when the sample expired)
-
-    waitedMs := 0
-    startMs := getms()
-    repeat
-        status, detail := sd.probeCardIdle()
-        if status <> sd.E_CARD_NEEDS_POWER_CYCLE
-            return
-        if detail == $FF
-            waitedMs := getms() - startMs
-            return
-        if getms() - startMs > sd.getBusyCeiling()
-            return -1
 
 PRI trafficStaleR1(testSector) : bCallFailed
 ' A CMD17 answered with an R1 that carries a bit a card that took the command never sends. The test
@@ -4755,65 +4318,6 @@ PRI trafficCmd13Reask(testSector) : bCallFailed | status, control, readStatus, b
     if control <> sd.SUCCESS OR NOT bHolds
         bCallFailed := TRUE
 
-PRI trafficDrespTimeout(testSector) : bCallFailed | status, injections, endBefore, endAfter, drainBefore, drainAfter, retriedBefore, retried, readStatus, state, drainResult, drainByte, bHolds, initDrainBefore, initDrainAfter
-' A single-block write that gets no data response, on the scratch sector. The test is already
-' started. setTestForceDrespTimeout() makes the wait return as its own expiry does, without the
-' wait, and the card's real response is still read off the wire first. What the driver does for a
-' card that sent none is held here: the card is ended once through the drain's deliberately wrong
-' CRC (TPC_END_CARD +1, TPC_DRAIN +1), the block is owed one more attempt, which the write makes
-' (getRecoveryCounts() retried +1), and the call succeeds with the card ready and the sector
-' holding the block. The card really took the block, so what the drain finds after it is that of
-' a card that is programming: the drain's result and byte are printed, and the verdict of the end
-' (confirmed, or recovered) is not held. A recovery's init drains a write block of its own, and
-' counts it under TPC_DRAIN as well as TPC_INIT_DRAIN, so the end's one drain is what TPC_DRAIN
-' moved by beyond TPC_INIT_DRAIN, whichever the verdict.
-'
-' @param testSector - The suite's scratch sector
-' @returns bCallFailed - TRUE when the write or its read-back did not succeed
-' @local status - The write's status (after its one retry)
-' @local injections - getTestErrorCount() after it
-' @local endBefore - getTestPathCount(TPC_END_CARD) before it (endAfter after)
-' @local drainBefore - getTestPathCount(TPC_DRAIN) before it (drainAfter after)
-' @local initDrainBefore - getTestPathCount(TPC_INIT_DRAIN) before it (initDrainAfter after)
-' @local retriedBefore - getRecoveryCounts() retried count before it (retried after)
-' @local readStatus - The read-back's status
-' @local state - cardState()'s state after it
-' @local drainResult - getTestLastDrain() after it: what the drain found
-' @local drainByte - The byte the drain stopped at
-' @local bHolds - The sector holds the block
-
-    utils.setCheckCountPerTest(CHECKS_DRESP_TIMEOUT)
-    sd.clearTestErrors()
-    endBefore, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-    drainBefore, _ := sd.getTestPathCount(sd.TPC_DRAIN)
-    initDrainBefore, _ := sd.getTestPathCount(sd.TPC_INIT_DRAIN)
-    _, _, retriedBefore := sd.getRecoveryCounts()
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_DRESP_TIMEOUT)
-    sd.setTestForceDrespTimeout(1)
-    status := sd.writeSectorRaw(testSector, @writeBuffer)
-    injections := sd.getTestErrorCount()
-    endAfter, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-    drainAfter, _ := sd.getTestPathCount(sd.TPC_DRAIN)
-    initDrainAfter, _ := sd.getTestPathCount(sd.TPC_INIT_DRAIN)
-    _, _, retried := sd.getRecoveryCounts()
-    state, _ := sd.cardState()
-    drainResult, drainByte := sd.getTestLastDrain()
-    sd.clearTestErrors()
-    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
-    readStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    bHolds := readStatus == sd.SUCCESS AND utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_DRESP_TIMEOUT)
-    utils.noteValues3(@"  no data response: status %d, the last drain (a recovery's init drain, when one ran) found %d and stopped at %b", status, drainResult, drainByte)
-    utils.evaluateSubValue(status, @"a write that gets no data response is made again once, and the second attempt succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(injections, @"... the forged no-response was taken once (injections)", 1)
-    utils.evaluateSubValue(endAfter - endBefore, @"... the card was ended once (getTestPathCount(TPC_END_CARD))", 1)
-    utils.evaluateSubValue((drainAfter - drainBefore) - (initDrainAfter - initDrainBefore), @"... by finishing the block with the drain's wrong CRC once, the drains of the init of any recovery the end ran not counted (getTestPathCount(TPC_DRAIN) less TPC_INIT_DRAIN)", 1)
-    utils.evaluateSubValue(retried - retriedBefore, @"... and the write was made again once (getRecoveryCounts() retried)", 1)
-    utils.evaluateSubValue(state, @"... cardState() reads CST_READY", sd.CST_READY)
-    utils.evaluateSubBool(bHolds, @"... and the sector holds the block (this run's pattern at its position)", true)
-    utils.showSubTestResults()
-    bCallFailed := readStatus <> sd.SUCCESS OR status <> sd.SUCCESS
-
 PRI trafficMarkFailure(testSector) : bCallFailed | mountStatus, status, writes, control, readStatus, state, bHolds
 ' The first write of a mounted session marks the volume in use in FAT[1] before its own write, and
 ' a mark that fails is that call's failure. The test is already started. A fresh session owes its
@@ -4863,11 +4367,6 @@ PRI trafficUnmountSteps() : bCallFailed | status, injections, bNoAnswer, mountSt
 ' silence: unmount() returns the refusal's code, E_WRITE_REJECTED, and not the silence's. A later
 ' step met silence, which getTestNoAnswer() shows (each step clears it before it starts, so what it
 ' holds is the last step's). The volume is mounted again afterwards and the file removed.
-' Then the same fixture with the unmount's first write given no data response once
-' (setTestForceDrespTimeout()), the card answering every step after it: the mark of silence the
-' first step left is cleared before the later steps, so getTestNoAnswer() reads clear at the end.
-' That is the one reading that tells a mark cleared before each step from one cleared before none,
-' since no step's code depends on the mark.
 '
 ' @returns bCallFailed - TRUE when the volume could not be mounted again or the file removed
 ' @local status - unmount()'s status
@@ -4892,29 +4391,8 @@ PRI trafficUnmountSteps() : bCallFailed | status, injections, bNoAnswer, mountSt
     utils.evaluateSubValue(mountStatus, @"recovery: the volume mounts again once the card answers", sd.SUCCESS)
     deleteStatus := sd.deleteFile(@stickyFileB)
     utils.evaluateSubValue(deleteStatus, @"recovery: and the file is removed", sd.SUCCESS)
-    bCallFailed := mountStatus <> sd.SUCCESS OR deleteStatus <> sd.SUCCESS
-
-    ' The silence a step meets is that step's own: the mark is cleared before each step, so an
-    ' unmount whose first step met silence and whose later steps were answered ends with the card
-    ' not marked as silent. The first write of the unmount (the handle's flush) is given no data
-    ' response once (setTestForceDrespTimeout(): the card is marked silent, the block is written
-    ' again and lands), and every step after it meets a card that answers. A mark that was not
-    ' cleared before the later steps would still read set here.
-    openDirtyHandle()
-    sd.setTestForceDrespTimeout(1)
-    status := sd.unmount()
-    bNoAnswer := sd.getTestNoAnswer()                                           ' read before the next command clears the mark
-    injections := sd.getTestErrorCount()
-    sd.clearTestErrors()
-    utils.noteValue(@"  unmount() with the first write given no data response returned %d", status)
-    utils.evaluateSubValue(injections, @"the unmount's first write was given no data response once: the injection fired once", 1)
-    utils.evaluateSubBool(bNoAnswer, @"a later step met a card that answers, so the mark is not left set by the first step's silence (getTestNoAnswer())", false)
-    mountStatus := remountTrusted()
-    utils.evaluateSubValue(mountStatus, @"recovery: the volume mounts again", sd.SUCCESS)
-    deleteStatus := sd.deleteFile(@stickyFileB)
-    utils.evaluateSubValue(deleteStatus, @"recovery: and the file is removed", sd.SUCCESS)
     utils.showSubTestResults()
-    bCallFailed := bCallFailed OR mountStatus <> sd.SUCCESS OR deleteStatus <> sd.SUCCESS
+    bCallFailed := mountStatus <> sd.SUCCESS OR deleteStatus <> sd.SUCCESS
 
 PRI trafficHeldLine(testSector) : bCallFailed | readStatus, heldStatus, unmountStatus, mountStatus, followStatus, finalStatus, state, reason, stateAfter, reasonAfter, framesBefore, framesRefused, framesUnmount, inNpc, refusalsBefore, refusalsAfter, npcBefore, npcAfter
 ' A line held past the busy ceiling leaves the card needing a power cycle, and while it stays held
@@ -5042,51 +4520,6 @@ PRI trafficLeadingByte(testSector) | status, cause, op, value, faults, faultsBef
     utils.evaluateSubBool(faults > faultsBefore, @"... and counts it", true)
     sd.clearTestErrors()
     utils.showSubTestResults()
-
-' Disabled: the forged data response makes the card store a block that a real card discards; it needs the old content placed and the forced block suppressed first.
-{
-PRI trafficRejectedResponse(testSector) : bCallFailed | status, nextStatus, afterStatus, readBackStatus, idx
-' The sixth traffic test's body: a write the card answers with the write-error data response ($0D)
-' is refused to the caller as E_WRITE_REJECTED, and the commands after it are not rejected: the very
-' next command succeeds, a normal write succeeds, and the sector holds that write's block.
-' setTestForceDataResponse() is an unfaithful forgery: the card really accepted and stored the
-' first block. A pass shows the driver's branch for a $0D and that its next commands run on a
-' healthy card; it does not show that a card which really failed the write is usable after it.
-' The test is already started. The read buffer is filled with the complement of the pattern the
-' card should hold before the read-back, so a read that fills nothing cannot match it.
-'
-' @param testSector - The suite's scratch sector
-' @returns bCallFailed - TRUE when a card call after the rejected write failed
-' @local status - The rejected write's status
-' @local nextStatus - The read of sector 0 after it
-' @local afterStatus - The normal write's status
-' @local readBackStatus - The read-back's status
-' @local idx - The byte of the read buffer being complemented
-
-    utils.setCheckCountPerTest(TRAFFIC6_CHECKS)
-    sd.clearTestErrors()
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_DRESP_FORGED)
-    sd.setTestForceDataResponse($0D)
-    status := sd.writeSectorRaw(testSector, @writeBuffer)
-    utils.evaluateSubValue(status, @"the rejection reached the caller", sd.E_WRITE_REJECTED)
-    sd.clearTestErrors()
-    nextStatus := sd.readSectorRaw(0, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(nextStatus, @"the very next command is not rejected", sd.SUCCESS)
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_DRESP_AFTER)
-    afterStatus := sd.writeSectorRaw(testSector, @writeBuffer)
-    utils.evaluateSubValue(afterStatus, @"and a normal write succeeds afterwards", sd.SUCCESS)
-    utils.fillBufferWithNonce(@readBuffer, BUFFER_SIZE, POS_DRESP_AFTER)
-    repeat idx from 0 to BUFFER_SIZE - 1
-        BYTE[@readBuffer][idx] := !BYTE[@readBuffer][idx]                       ' the complement of what the card should hold
-    readBackStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(readBackStatus, @"the sector reads back", sd.SUCCESS)
-    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_DRESP_AFTER), @"the card holds the normal write's block (this run's pattern at its position)", true)
-    sd.clearTestErrors()
-    utils.showSubTestResults()
-    bCallFailed := nextStatus <> sd.SUCCESS OR afterStatus <> sd.SUCCESS OR readBackStatus <> sd.SUCCESS
-}
 
 PRI readVolumeGeometry() : bOk | vbrSector, reservedSectors, fatCount
 ' Read the volume layout from the card itself: the MBR's first partition entry

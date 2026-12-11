@@ -273,8 +273,8 @@ Version 1.8.0 was not released; its changes ship in 2.0.0.
   dismount (`CMD0`, deselect, 16 clocks); this driver now does the same. After the CRC restore
   and before the worker cog stops, `stop()` has the worker send `CMD0`, raise chip select, clock
   16 times with chip select and MOSI high, and clear the SCK, MOSI and MISO smart-pin modes.
-  If the card is still busy at the write ceiling the `CMD0` is sent anyway, and a write still
-  programming is abandoned (the SD specification says `CMD0` ends programming). A card that
+  If the card is still busy at the write ceiling it is sent nothing more, no `CMD0` (the SD
+  specification says `CMD0` ends programming), and is left to its power cycle. A card that
   does not answer costs the busy ceiling plus the 1 s command timeout: the `CMD59(0)` and the
   hand-back run on the worker as part of its `stop()` command and are bounded by those card
   timeouts. None of this changes what `stop()` returns. `unmount()` is unchanged. A reset without
@@ -861,13 +861,15 @@ Version 1.8.0 was not released; its changes ship in 2.0.0.
   `E_CARD_WEDGED` history.
 
 - **Every read the driver gives up on is stopped before the card is deselected.** A read
-  abandoned after its command was sent now ends with `CMD12` (Physical Layer §4.3): a sector
-  read that met a byte that is neither a start token nor a line held low, one whose reply or
-  data burst was cut short, a multi-block read whose `CMD18` was not answered cleanly, and a
-  register read (`CMD6`, CSD, CID, SCR, SD status) that drew an error reply or no data. The
-  error code each call returns is unchanged, and none of these stops feeds the
-  `E_CARD_WEDGED` history. A single-block or register read that meets a line held low keeps
-  its earlier handling and is not sent a stop.
+  abandoned after its command was sent, with its block possibly still coming, now ends with
+  `CMD12` (Physical Layer §4.3): a sector read that met a byte that is neither a start token,
+  a data error token nor a line held low, one whose start token never came or whose data
+  burst was cut short, a multi-block read whose `CMD18` drew no reply, and a register read
+  (`CMD6`, CSD, CID, SCR, SD status) that drew no reply or no data. A read the card refused
+  (an R1 with an error bit) or answered with a data error token has no block coming, and ends
+  with the card deselected and nothing sent. The error code each call returns is unchanged,
+  and none of these stops feeds the `E_CARD_WEDGED` history. A single-block or register read
+  that meets a line held low keeps its earlier handling and is not sent a stop.
 
 - **Every exit from high-speed mode confirms the card's mode.** After a failed
   `attemptHighSpeed()`, a `setSPISpeed()` out of high speed, and `unmount()`, the driver asks

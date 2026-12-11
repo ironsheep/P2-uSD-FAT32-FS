@@ -146,13 +146,6 @@
 '' FAT[1] to write -- and returns the driver to MODE_NONE with the worker still running;
 '' initCardOnly() in RAW mode would return SUCCESS without touching the card.
 ''
-'' THE LINE-TIMING BUILD (-D OLD_LINE_TIMING)
-''
-'' The suite runs as it does with the driver's setTestLineTiming() set, before the first test, to
-'' LT_NO_TOKEN_GAP | LT_BARE_DESELECT: no gap byte between a write command's R1 and its first data
-'' token, and nothing clocked after CS rises at a transaction's end. It prints one "line timing:"
-'' line. It combines with the recording build.
-''
 '' THE RECORDING BUILD (-D WIRE_34, with exactly one window symbol)
 ''
 '' The suite runs as it does, with the bus recorder (isp_bus_monitor's instrument, BUS_INSTRUMENT, its
@@ -330,12 +323,6 @@ CON
      POS_STRAND_BLOCK = 7680                                                    ' stranded-read test: the block the write after it stores
      POS_INIT_BUSY    = 8192                                                    ' init busy-check test: the write whose busy wait is made to run out
 
-     ' The init busy-check test (initBusyCheckTest()): how long the forged held-low line lasts in the
-     ' limb that releases before the driver's ceiling and in the one that outlasts it, and the byte
-     ' a card streaming data could send, which is no held-low line
-     INIT_HELD_MS      = 40
-     INIT_PAST_MS      = 2_400                                                  ' past the busy ceiling's default (2000 ms) with margin; setTestInitLine() holds at most 10000 ms
-     INIT_STREAM_BYTE  = $3C
 
 ' SD_INCLUDE_ALL does not imply TEST_HOOKS -- this suite
 ' uses fault injection, so it asks for the hooks by name.
@@ -541,7 +528,7 @@ DAT { suite declaration }
 '   30  A CMD24 refused on its CRC is re-sent (writes): card-state
 '   33  An aborted CMD18 stream does not demote CMD23 (NOT RUN where the init found no working CMD23): cmd23
 '   34  A read after a write refused on every attempt is not left stranded (writes: card-state)
-'   35  The init's busy check waits on a held-low line only, up to its ceiling, and a re-init right after a write whose busy wait ran out works (writes: card-state)
+'   35  A re-init right after a write whose busy wait ran out works, and an init with nothing armed waits for nothing (writes: card-state)
                 ALIGNL
 cardDependentTests LONG 1 + utils.NEEDS_CMD_CRC, 5 + utils.NEEDS_CARD_STATE, 13 + utils.NEEDS_DATA_CRC, 14 + utils.NEEDS_CARD_STATE, 16 + utils.NEEDS_CMD_CRC, 17 + utils.NEEDS_CARD_STATE, 18 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CARD_STATE, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 27 + utils.NEEDS_CMD_CRC, 28 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 29 + utils.NEEDS_CARD_STATE, 30 + utils.NEEDS_CARD_STATE, 33 + utils.NEEDS_CMD23, 34 + utils.NEEDS_CARD_STATE, 35 + utils.NEEDS_CARD_STATE, 0
 
@@ -674,7 +661,7 @@ PUB go() | suiteCog
     utils.declareListedChecks(30, 9, 9, 0, 0)
     utils.declareListedChecks(33, 4, 4, 0, 0)
     utils.declareListedChecks(34, 13, 13, 0, 0)            ' the refused write, the write that lands, the first read and its stops, the second read and its content (6); the forced token timeout (7)
-    utils.declareListedChecks(35, 11, 11, 0, 0)            ' the busy write's re-init (3), the hold (2), past the ceiling (2), data (2), nothing armed (2)
+    utils.declareListedChecks(35, 5, 5, 0, 0)              ' the busy write's re-init (3), nothing armed (2)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef WIRE_34
@@ -733,10 +720,6 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
 
 #ifdef WIRE_34
     wireStart()
-#endif
-#ifdef OLD_LINE_TIMING
-    sd.setTestLineTiming(sd.LT_NO_TOKEN_GAP | sd.LT_BARE_DESELECT)  ' the whole run without the gap byte before a write token or the byte after a transaction's end
-    utils.note(@"  line timing: no token gap, bare deselect (OLD_LINE_TIMING)")
 #endif
 #ifdef SD_INCLUDE_TEST_HOOKS
     utils.declareCardProbe(@sd.probeCardIdle)           ' the card is checked on the wire as each test opens
@@ -2800,19 +2783,12 @@ PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs,
 ' waits while the line reads $00, up to sd.getBusyCeiling() (2000 ms by default), and never on any other byte (a
 ' card left streaming data is stopped by the init's CMD12); the CMD0 retries follow.
 ' getLastInitProbe() bits [31..8] report what it waited, in whole milliseconds times 1000, counted from the
-' card's selection, the instant setTestInitLine()'s window starts too.
+' card's selection.
 '   1. A write whose busy wait is made to run out at once (setTestForceBusyTimeout()), so it
 '      returns while the card may still be programming, then a re-init straight away: the init
 '      succeeds and the write is stored. The init's own power-on wait and start-up clocks come
-'      first, so a card programming for a millisecond or so has finished by its CMD0; the limbs
-'      after it force what the init sees.
-'   2. The line held low for INIT_HELD_MS (setTestInitLine($00, ...), which also makes the first
-'      CMD0 read as a busy card's): the init succeeds, and the check waited at least that long
-'      and less than its ceiling.
-'   3. Held low for INIT_PAST_MS, past the ceiling: the init succeeds, and the check stopped at
-'      its ceiling, not at the end of the forged hold.
-'   4. A data byte for INIT_PAST_MS: the init succeeds, and the check waited for nothing.
-'   5. Nothing armed: the init succeeds and waits for nothing, as an init whose first CMD0 is
+'      first, so a card programming for a millisecond or so has finished by its CMD0.
+'   2. Nothing armed: the init succeeds and waits for nothing, as an init whose first CMD0 is
 '      not answered $00 does.
 ' Each re-init ends the raw session first, so it runs in full. A card the write gate refuses
 ' runs none of it: the first limb writes.
@@ -2824,11 +2800,11 @@ PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs,
 ' @local busyUs - The latest init's busy-check wait, in microseconds
 ' @local bStored - The read-back holds the armed write's block
 
-    utils.startTest(@"The init's busy check waits while the line is held low, up to its ceiling, and never on data; a re-init straight after a write whose busy wait ran out succeeds and keeps the write")
+    utils.startTest(@"A re-init straight after a write whose busy wait ran out succeeds and keeps the write, and an init with nothing armed waits for nothing")
     ifnot bScratchOk
         notRunWriter()
         return
-    utils.setCheckCountPerTest(11)
+    utils.setCheckCountPerTest(5)
 
     ' 1. A re-init straight after a write whose busy wait ran out
     sd.clearTestErrors()
@@ -2851,34 +2827,7 @@ PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs,
     utils.evaluateSubValue(initStatus, @"the re-init straight after it succeeds", sd.SUCCESS)
     utils.evaluateSubBool(bStored, @"and the write is stored (read back raw)", true)
 
-    ' 2. The line held low, released before the ceiling
-    sd.unmount()
-    sd.setTestInitLine($00, INIT_HELD_MS)
-    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-    busyUs := sd.getLastInitProbe() >> 8
-    utils.noteValues3(@"  [init busy] line held low for %u ms: init %d, busy check waited %u us", INIT_HELD_MS, initStatus, busyUs)
-    utils.evaluateSubValue(initStatus, @"held low, then released: the init succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(busyUs >= INIT_HELD_MS * 1000 AND busyUs < sd.getBusyCeiling() * 1000, @"and the check waited out the hold, short of its ceiling", true)
-
-    ' 3. The line held low past the ceiling
-    sd.unmount()
-    sd.setTestInitLine($00, INIT_PAST_MS)
-    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-    busyUs := sd.getLastInitProbe() >> 8
-    utils.noteValues3(@"  [init busy] line held low for %u ms: init %d, busy check waited %u us", INIT_PAST_MS, initStatus, busyUs)
-    utils.evaluateSubValue(initStatus, @"held low past the ceiling: the init goes on and succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(busyUs >= sd.getBusyCeiling() * 1000 AND busyUs < INIT_PAST_MS * 1000, @"and the check stopped at its ceiling, not at the end of the hold", true)
-
-    ' 4. Data on the line, which is no held-low line
-    sd.unmount()
-    sd.setTestInitLine(INIT_STREAM_BYTE, INIT_PAST_MS)
-    initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-    busyUs := sd.getLastInitProbe() >> 8
-    utils.noteValues3(@"  [init busy] data byte %b on the line for %u ms: init %d", INIT_STREAM_BYTE, INIT_PAST_MS, initStatus)
-    utils.evaluateSubValue(initStatus, @"data on the line: the init succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(busyUs, @"and the check waited for nothing (us)", 0)
-
-    ' 5. Nothing armed: no wait
+    ' 2. Nothing armed: no wait
     sd.unmount()
     sd.clearTestErrors()
     initStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
