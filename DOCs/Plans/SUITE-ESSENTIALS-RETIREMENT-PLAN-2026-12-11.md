@@ -50,9 +50,9 @@ sections 2 to 6; the table below is its summary. `final` is one of:
 
 | Word | Meaning | Tests |
 |---|---|---|
-| KEEP | stays a scored test | 1,451 |
+| KEEP | stays a scored test | 1,452 |
 | RETIRE | the test is removed | 120 |
-| SETUP | a harness or self check: it becomes an unscored setup step (section 4) | 85 |
+| SETUP | a harness or self check: it becomes an unscored setup step (section 4) | 84 |
 | FOLD | its checks stay, as checks of the test named in `into` (section 3) | 15 |
 
 **How the list was drawn** (scripts and inputs in `DOCs/Analysis/study-320-returns/plan-research/`:
@@ -77,7 +77,7 @@ sections 2 to 6; the table below is its summary. `final` is one of:
 3. **Band 4, recovery entered through a forged trigger (31): keep 19.** One per recovery outcome: `recovery` 8-14,
    16, 18, 19; `mount_interaction` 2; `error_injection` 48; `speed` 36. Last known catchers: `error_injection` 44,
    45; `idle_worker` 7; `lifecycle` 31; `multiblock` 28; `mount` 102.
-4. **Band 4, write-address floors (18): 3 tests** (`guard_limb` 12, 20, 27); the other 15 fold into them.
+4. **Band 4, write-address floors (18): 3 tests** (`guard_limb` 12, 20, 27); 14 others fold into them and one, 18, into kept test 19 (section 3).
 5. **Band 5, forged cog interleavings (34): keep 30.** `session` 4, 7, 8 (the named proof of the `start()` locking
    fix) and 27 last known catchers: `clock_start` 19, 22-25; `cogcwd` 10, 11; `idle_worker` 4; `lifecycle` 11,
    13-16; `session` 1-3, 5, 6, 9-11, 16, 17, 21-23; `timestamp` 11. Retired: `session` 24-26, `clock_start` 21.
@@ -117,7 +117,6 @@ lost every known catcher.
 | guard_limb | 41 | - | 1, 25, 32, 38-40 | 13-16, 18, 21-24, 26, 28-31, 33 | 20 |
 | hs_integrity | 15 | - | 1, 3, 14 | - | 12 |
 | idle_worker | 9 | - | 1 | - | 8 |
-| lifecycle | 35 | - | 19 | - | 34 |
 | mount | 110 | 34-36, 40, 42-54, 56-57, 59-61, 64, 66-67, 69, 71-74, 77, 93 | 79, 81, 107, 109 | - | 74 |
 | mount_interaction | 8 | 7 | - | - | 7 |
 | multiblock | 38 | 13, 25, 27, 29, 36 | - | - | 33 |
@@ -137,14 +136,60 @@ lost every known catcher.
 | write_read_seek | 10 | - | 1 | - | 9 |
 
 Unchanged: crc_validation 39, fifo 18, format 97, fsck 49, fsck_guards 37, fsck_windows 3, identify 15,
-raw_sector 36. Total after the retirement: 1,451 tests. Sections 15 and 16 then add five (raw_sector 37, recovery
-21, lifecycle 35, error_injection 52), for 1,456. `error_injection` 41 and 42 are on the list as RETIRE and are
-held by section 2 until their reds are at cause; the numbers while they stay are given there.
+lifecycle 35 (revision R5), raw_sector 36. Total after the retirement: 1,452 tests. Sections 15 and 16 then add
+five (raw_sector 37, recovery 21, lifecycle 36, error_injection 52), for 1,457. `error_injection` 41 and 42 are on
+the list as RETIRE and are held by section 2 until their reds are at cause; the numbers while they stay are given
+there.
+
+**These totals count each test once, and smoke by its larger build (revision R6).** The smoke suite has two
+builds: with raw sector access it opens 6 tests (5 after the retirement), and the build the regression roster
+runs opens 5 (4 after), because its raw read of the file exists only in the first. So a roster run's sum is one
+below every total here: 1,670 today, set A 349 where the table says 350. No gate adds these sums; each suite is
+judged against its own declaration.
 
 **Verification of the list itself (before any suite is edited).** Normal: every test number 1..N of every suite
 appears once in the TSV, and each title in `titles.tsv` equals the suite's `startTest()` argument. Edge: a family
 whose tests share one helper with a per-value call list is checked at the call list, so the kept value is the one
 the TSV names. Error: a retired test whose helper also serves a kept test keeps the helper.
+
+**Result, 2026-12-11 («#322»): the list holds, after one row was corrected by its generator.**
+- *Numbers:* all 42 suites run 1..N once in the list, and N is each suite's `EXPECT_TESTS` (smoke's being its
+  larger build's 6, as above).
+- *Titles:* all 1,670 titles in `titles.tsv` are the strings their suites open those tests with, in the order the
+  suite runs them (35 suites by a script that walks `runSuiteBody()`, the other 7 by reading).
+- *Families:* fatchain 3-6 (`linkCases()`, called at `:809`-`:815`) are all kept; read_write 29-32 are kept and 33,
+  the end-mark call, is retired (`linkGroup()`, `:1587-1591`); mount 33-77 are tabled call by call. Sixteen more
+  helpers open both kept and retired tests.
+- *Helpers:* 130 of the 135 retired or folded tests share a helper or a title label with a kept test, so a
+  retirement removes the call and keeps the helper unless the return's table shows no kept user. Five share none:
+  test_hooks 48-50, volume 12 and 62.
+- *The wrong row:* lifecycle 19 was sorted as a harness check by its title and is a test of `start()` (R5).
+- *After the correction:* KEEP 1,452, FOLD 15, SETUP 84, RETIRE 120; of the 429 seeded faults 380 keep every known
+  catcher, 17 keep some, 32 have none today, and none loses its last.
+- *For the retirement tasks:* error_injection 40 ends by calling 41, which ends by calling 42
+  (`testStallRead()`, `testReadBurst()`, `testReadTokenBytes()`), so retiring 40 re-points the call. Register 18
+  opens under another title on a card that sends a dummy data CRC (`:1008`). Format opens one more clean-up test
+  only when its restore format fails (`:3536`). guard_limb 18's checks run after control test 17 on purpose, so
+  they fold into 19 (section 3). `measuredStallMs` is set only inside error_injection 40 (`:2217`) and read only
+  inside the switched-off block (`:3480`), whose comment at `:3459` then describes a measurement no live test
+  makes: «#335» rewrites that comment, and the variable's own at `:471-473`, when 40 goes. The list's own title column is cut at 110 characters, so it
+  joins to `titles.tsv` by suite and number.
+- *One unevenness is left as the study drew it.* A suite's end-of-run check that the card's free count is what it
+  was at the start is a step in seven suites (cogcwd 15, test_hooks 59, file_write 118, seek 41, directory 94,
+  dirhandle 45, read_write 47) and a scored test in four (multicog 31, multihandle 100, error_injection 56,
+  guard_limb 37). cogcwd 15 and multicog 31 are the same check sorted two ways. A step requires every
+  condition its test asserted (section 4) and fails the run as a test does, so nothing goes unchecked either way;
+  the totals differ by a few tests. Sorting them one way is a count question for closeout, not a
+  coverage one, and is not taken here.
+- *Audited* by a fresh reader after the correction: no wrong number in the list or in any task; its three text
+  findings (two stale statements here, the fold of guard_limb 18) are fixed. Tasks changed after it: «#336» (18
+  into 19), «#325» (the guides state the every-condition rule), «#335» (the `measuredStallMs` comment), and the
+  setup-step check of «#329» to «#335» and «#337», which now reads each step for every condition its test
+  asserted. A second reader then checked those fixes against the source: READY, and its three text findings
+  (the band 4 line in this section, the variable's own comment in «#335», the census in the bullet above) are
+  fixed. Both returns and what was done about each finding:
+  `DOCs/Analysis/study-320-returns/t322-list-verification/AUDIT-RETURN.md`.
+- *The return, its tables and scripts:* `DOCs/Analysis/study-320-returns/t322-list-verification/`.
 
 ## 2. Retire the 120 tests
 
@@ -174,7 +219,7 @@ cards 25 and 11, under the three-cards plan's open root causes RC3 and RC2
 (`THREE-CARDS-GREEN-PLAN-2026-12-11.md`, the table of eight reds, rows 3 and 6 to 8), and either may be a driver
 defect. **The list still marks both RETIRE:** it is generated by the measure and is not hand-edited, so this
 paragraph is the hold, and the numbers that depend on it are: while both stay, `error_injection` declares 54
-tests (52 once they go), set B holds 695 (693), and the suites together 1,458 (1,456). The seeded-fault measure guards known
+tests (52 once they go), set B holds 695 (693), and the suites together 1,459 (1,457). The seeded-fault measure guards known
 faults; it says nothing about an open one. So these two are the last to go: they stay, with the three-cards
 plan's test-side fix and note lines (section 19), through this sprint's visit. Each is retired only once its red
 is at cause and the cause is one no card can produce. If the cause is a driver defect a card can reach, the test
@@ -195,8 +240,13 @@ first lines; the `guard_limb` "armed by" chains are the known case and are secti
 **Why.** Three armed conditions print as eighteen tests (`guard_limb` 12-18, 20-26, 27-33); the floors guard
 against a write below the volume and are their only tests.
 
-**Target.** Three tests, 12, 20 and 27. The checks of 13-16 and 18 become checks of 12; 21-24 and 26 of 20; 28-31
-and 33 of 27. No assertion is dropped. `guard_limb` 19 and 36 stay tests (the manifest names them).
+**Target.** Three tests, 12, 20 and 27. The checks of 13-16 become checks of 12; 21-24 and 26 of 20; 28-31
+and 33 of 27. No assertion is dropped. `guard_limb` 19 and 36 stay tests (the manifest names them). **18's two
+checks go to test 19, not to 12** (found by «#322»; the list's `into` still reads 12, since the list is generated):
+they are read on purpose after control test 17 has run (`SD_RT_guard_limb_tests.spin2:722-729`: the control's
+create writes the FAT sector that holds the lost cluster's cell, so a driver that kept a half-zeroed cache would
+show there), test 12's results are closed by then, and a check is counted in the test open when it is evaluated.
+Test 19 is the kept test the same helper opens next. The count of 20 does not move.
 
 **Integration.** The manifest names `guard_limb` 16's title twice: those entries are re-pointed to test 12's title
 (section 6).
@@ -208,7 +258,7 @@ scratch copy of the driver, the folded tests still fail. The manifest holds no w
 sector-store floor removed (`must_fail` names folded test 12) and the handle-write floor removed (`must_fail`
 names folded tests 20 and 27), run with the visit's seeded runs.
 
-## 4. Harness and self checks become unscored setup steps (85 tests)
+## 4. Harness and self checks become unscored setup steps (84 tests)
 
 **Why.** A total should count tests of the driver. These check our own apparatus: the worker landed on its mapped
 cog, the raw oracle's self-check, a clean-up read-back.
@@ -219,11 +269,16 @@ the cog-map check in `SD_RT_fsck_tests.spin2:757`, and the clean-up at
 `SD_RT_mount_interaction_tests.spin2:1062-1075`.
 
 **Target.**
-- **Cog-map test** (26 tests): `ifnot utils.requireSetup(sd.start(...) == utils.workerCog(), @"SETUP: driver worker
+- **Cog-map test** (25 tests): `ifnot utils.requireSetup(sd.start(...) == utils.workerCog(), @"SETUP: driver worker
   runs on its mapped cog")`, as fsck has it.
 - **`selfCheck()` oracle test** (11): `requireSetup(map.selfCheck(@work) == 0, ...)`.
-- **Clean-up tests** (38) and the remaining preconditions and instrument self-tests (10): the same form, the label
+- **Clean-up tests** (38 by title) and the remaining ten (preconditions, instrument self-tests, and four
+  clean-ups not titled so: error_injection 54, test_hooks 91, defrag 48, cogcwd 15): the same form, the label
   beginning `CLEANUP:` or `SETUP:`. A clean-up never returns early: its value is not used to skip anything.
+- **Every condition is kept.** A test that made several checks becomes a step that requires each of them (one
+  `requireSetup()` per condition, or their conjunction under one label), so a step fails a run on exactly what
+  its test failed on. Several clean-ups assert driver results as they go (cogcwd 15: `unmount()` SUCCESS and the
+  free-sector balance; the suite-end steps that compare FSInfo's free count with the start): those stay asserted.
 - **The template** in `src/regression-tests/README.md:714-717` shows the `requireSetup` form of the cog-map check,
   and its text says a suite's count holds tests of the driver. The scored closing `unmount()`/`stop()` test is
   unchanged (`CLAUDE.md`, *Writing Tests*).
@@ -247,7 +302,7 @@ numbers; `declareListedChecks(N, ...)` by test number; and a header comment hold
 `tools/check_declared_counts.py` recounts them from the source in every arm; `tools/check_suite_declarations.sh`
 checks the list numbers. Both are in `BUILD_COMMAND`.
 
-**Target.** For each of the 34 suites the list edits (the other eight are edited by sections 9, 10, 15 and 16, so
+**Target.** For each of the 33 suites the list edits (the other nine are edited by sections 9, 10, 15 and 16, so
 all 42 change in this sprint): the new literals in every arm; every later test number on the
 card-dependent list and in each `declareListedChecks()` moved down; the header arithmetic and every comment that
 names a test by number rewritten (register 66, multiblock 42, hs_integrity 41, raw_sector 33 and crc_validation 30
@@ -256,10 +311,11 @@ Sections 15 and 16 add to the same declarations: raw_sector one test, recovery t
 error_injection one. A test added at the end of its group renumbers only what follows it.
 
 **The recount tool does not read every suite.** `check_declared_counts.py` reports 23 suites OK and 19 UNPARSED
-today (the baseline run of 2026-12-11; open entry `DECLARED-COUNTS-TOOL-LEAVES-18-SUITES-UNPARSED`), and 16 of the
+today (the baseline run of 2026-12-11; open entry `DECLARED-COUNTS-TOOL-LEAVES-18-SUITES-UNPARSED`), and 15 of the
 19 are suites the list edits (directory, dirhandle, error_injection, fatchain, file_write, hs_integrity,
-lifecycle, mount, mount_interaction, multihandle, read_write, register, seek, speed, test_hooks and volume); a
-17th, raw_sector, gains section 15's test. The other two are crc_validation and format, whose counts do not move.
+mount, mount_interaction, multihandle, read_write, register, seek, speed, test_hooks and volume); two more,
+raw_sector and lifecycle, gain a test from sections 15 and 16. The other two are crc_validation and format, whose
+counts do not move.
 For those, the desk recount is by hand against the header arithmetic, and the proof of the declaration is the
 framework's own `EXPECT MET` line in the section 12 run (`isp_rt_utilities.spin2:826`), which the runner's
 verdict reads and refuses a run without (`tools/lib_verdict.sh:311-312`, `:524-526`).
@@ -330,9 +386,10 @@ BELOW THE MEASURED DEPTH: first confirm which tests held the deepest path, by it
 |---|---|---|---|---|
 | A | every card | smoke, identify, register, raw_sector, multiblock, crc_validation, speed, hs_integrity, mount, read_write, recovery, coherence | 350 | 321 |
 | B | the nominated cards (3, 25 and 11 today) | file_write, file_ops, write_read_seek, seek, directory, dirhandle, fatchain, volume, defrag, multihandle, multicog, async, stress, timestamp, cogcwd, error_injection, mount_interaction | 693 | 2,042 |
-| C | once per release, one card | session, lifecycle, idle_worker, clock_start, clock_rate, error_handling, guard_limb, test_hooks, format, fsck, fsck_guards, fsck_windows, fifo | 413 | 1,556 |
+| C | once per release, one card | session, lifecycle, idle_worker, clock_start, clock_rate, error_handling, guard_limb, test_hooks, format, fsck, fsck_guards, fsck_windows, fifo | 414 | 1,556 |
 
-The counts include the five tests sections 15 and 16 add (three in set A, one in set B, one in set C), and assume
+The counts include the five tests sections 15 and 16 add (three in set A, one in set B, one in set C), count smoke
+by its larger build (a roster run of set A sums to 349; section 1, revision R6), and assume
 `error_injection` 41 and 42 retired (section 2 holds them until their reds are at cause; until then set B is 695).
 
 **The times.** The run of 2026-12-11 (`tools/logs/sweep_261211-122337.txt`) took 3,854 s of suite time, and in it
@@ -897,7 +954,22 @@ Each line: the date, what changed, and its one cause code (`sprint-plan` §6).
   declared-1 becomes declared, Pass declared-3 becomes declared-2, and the two test numbers with them). «#330»
   recomputes the four values; nothing else changes. Found by the task-set audit. Section 7.
 
-R4 is a correction of arithmetic. R1 to R3 were decided by the author as engineering (how a verify case is
+- **R5, 2026-12-11, cause 2.** The study sorted lifecycle 19 as a harness check, by a title that ends "on its
+  mapped cog". It is a test of the driver: `start()` from a stopped driver returns the mapped cog, writes SUCCESS
+  to `ERROR()` after a refused start left `E_BAD_PIN_CONFIG` there, and takes exactly two locks
+  (`SD_RT_lifecycle_tests.spin2:1374-1405`; the suite's header names it at `:31`). The lock count after a
+  successful `start()` is asserted nowhere else (`startAccepted()`, `:999-1003`, asserts the cog, SUCCESS and the running worker for its own
+  cases). Its row in `DISPOSITIONS.tsv` is corrected to a kept test and the list regenerated; one row changed.
+  SETUP 85 becomes 84 (25 cog-map checks, not 26), KEEP 1,451 becomes 1,452, set C 413 becomes 414, the total
+  1,456 becomes 1,457 (1,459 with the hold), the list edits 33 suites and not 34, and lifecycle stays 35 through
+  «#337» and is 36 after «#340». Found by «#322», the list's own verification. Sections 1, 2, 4, 5 and 8;
+  «#337» and «#340».
+- **R6, 2026-12-11, cause 3.** The totals were taken as what a regression run opens. The list counts smoke's
+  larger build (6 tests), and the roster builds the smaller (5; `SD_RT_smoke_tests.spin2:207-210`, and the roster
+  logs print `tests=5`), so a roster run sums to one fewer than every total here. No row changes; sections 1 and
+  8 say so, and «#339»'s line for set A. Found by «#322».
+
+R4 and R5 are corrections of fact, and R6 of what a number counts. R1 to R3 were decided by the author as engineering (how a verify case is
 proved), by one rule: a named case is
 proved on hardware under the seal where a route exists, and the cheapest such route is taken. R3's narrowing for
 the fsck suites is shown to Stephen at the hand-back of the task set.
@@ -1013,7 +1085,7 @@ Open items and their dispositions:
 
 | Premise | Command | Result, 2026-12-11 |
 |---|---|---|
-| The list's counts | `python3 -I DOCs/Analysis/study-320-returns/plan-research/retire_list.py DOCs/Analysis/study-320-returns/DISPOSITIONS.tsv /tmp/out.tsv --catchers all --hooks` | KEEP 1,451, FOLD 15, SETUP 85, RETIRE 120 of 1,671 |
+| The list's counts | `python3 -I DOCs/Analysis/study-320-returns/plan-research/retire_list.py DOCs/Analysis/study-320-returns/DISPOSITIONS.tsv /tmp/out.tsv --catchers all --hooks` | KEEP 1,452, FOLD 15, SETUP 84, RETIRE 120 of 1,671 (re-run 2026-12-11 after R5; 1,451 and 85 before it) |
 | No seeded fault loses its last catcher | `python3 -I …/plan-research/seed_exposure.py DOCs/Plans/SUITE-ESSENTIALS-RETIREMENT-LIST.tsv …/plan-research/titles.tsv tools/seed_fault_expected.json --quiet` | 380 all kept, 17 some kept, 32 none today, 0 lost |
 | `titles.tsv` holds today's titles | taken from the newest `tools/logs/SD_RT_*_tests_2612*.log` whose test count equals the suite's declared count | 1,670 titles for 1,671 tests: smoke's raw-read test prints only in its `SMOKE_RAW` arm, and the manifest names no smoke test (`grep -c SD_RT_smoke_tests tools/seed_fault_expected.json` gives 0) |
 | `multiblock` 24, 34, 35 run on card 11 | `grep -n "NOT RUN:" tools/logs/SD_RT_multiblock_tests_261211-135353.log` | NOT RUN: 1 (test #16); 24, 34, 35 pass |
@@ -1091,7 +1163,7 @@ the catalog already name them.
    card's volume stops short of the card's end or the cluster holds a file, it runs the same way, because every
    sector goes back before the next is touched.
 9. **What RC2 and RC3 turn out to be.** If either is a driver defect a card can reach, its test moves from the
-   retire list to KEEP and the counts move by one each (set B 694 or 695; the total 1,457 or 1,458).
+   retire list to KEEP and the counts move by one each (set B 694 or 695; the total 1,458 or 1,459).
 10. **Whether error_injection's recording build fits the hub** (`MULTIBLOCK-RECORDER-BUILD-EXCEEDS-HUB` is the
     precedent that one did not). If it does not, the window build leaves out the test groups the window does not
     cover, behind its own build symbol, and the default build is untouched.
@@ -1135,7 +1207,7 @@ source. All 17 round-1 findings: resolved. Its nine findings were text, each che
 |---|---|---|
 | 1 | Section 8's verify compiled a flagless `--set C`, which the section itself refuses | the verify names `--set C --include-format --compile-only`; the refusal holds under `--compile-only` |
 | 2 | Section 16 item 3's two observables are the same on the driver and on its seeded fault | the test judges the frames the hand-back sent and the time `stop()` took; its first step shows both |
-| 3 | The hold on `error_injection` 41 and 42 was in prose only | sections 1 and 2 state the hold and the numbers while it lasts (54 declared, set B 695, 1,458); section 13's row corrected; the list is generated and stays as the measure made it |
+| 3 | The hold on `error_injection` 41 and 42 was in prose only | sections 1 and 2 state the hold and the numbers while it lasts (54 declared, set B 695, 1,458, which R5 made 1,459); section 13's row corrected; the list is generated and stays as the measure made it |
 | 4 | A premise row cited the wrong named unknown | unknown 2 now covers a suite leaning on another suite's leavings |
 | 5 | Section 13's table and the command's 22 do not match one for one | section 13 says what the table is; the superseded 58 is gone |
 | 6 | "As `settledFreeCount()` does" was half true; red 41 was put on card 25 | section 19 says how file_write differs; section 2 gives each red its cards |
@@ -1185,7 +1257,7 @@ are `T1` to `T27` and `T<k>` is «#(321+k)». What execution needs from it:
   test. A choice proved wrong there costs a plan revision and another visit.
 
 **Set audit (a fresh `task-audit` agent, 2026-12-11): no blocking finding, 3 SHOULD-FIX, 9 MINOR;** every one of
-about 130 sampled anchors was right, the arithmetic chain reproduces (A 350, B 693 or 695 with the hold, C 413),
+about 130 sampled anchors was right, the arithmetic chain reproduces (A 350, B 693 or 695 with the hold, C 413; C is 414 since R5),
 no task retires `error_injection` 41 or 42, edits the driver or writes a README count. Resolved:
 
 - *«#343» cited a commit «#345» makes later:* «#345» now keeps its own record row and «#343» names the file as
@@ -1221,7 +1293,7 @@ committed tree after «#344».
 | §3 | guard_limb floor fold, and the two write-floor mutations (R1) | «#336» | 38 |
 | §3 | the two floor mutations run and scored | «#346», «#348» | 48, 50 |
 | §4 | setup steps: the convention, naming the proof of its failing side | «#325» | 27 |
-| §4 | setup steps: 85 conversions, each read for its `requireSetup()` call and label | «#329» to «#337» | 31-39 |
+| §4 | setup steps: 84 conversions, each read for its `requireSetup()` call and label | «#329» to «#337» | 31-39 |
 | §4 | failing side: the existing pair `RT_apparatus_require_setup` (R2), run and scored | «#346», «#348» | 48, 50 |
 | §5 | declarations and counts | «#329» to «#340» (each for its suites); «#327» and «#328» (fixed checks) | 29-42 |
 | §5 | the stale-number sweep, the full pattern on the final numbering | «#344» | 46 |
