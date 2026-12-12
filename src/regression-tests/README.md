@@ -674,8 +674,8 @@ DAT
 PUB go() | suiteCog
     ' Cog 0 launches the suite, watches it, reports, and emits END_SESSION. It touches no SD hardware.
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)   ' first: it waits out the loader before anything prints
-    utils.declareSuite(3, 2, @cardDependentTests)   ' tests, checks in the tests not card-dependent, that list; counted from a transcript (see THEORY-OF-OPERATIONS.md, 2.4)
-    utils.declareScores(2, 0)                       ' single evaluate*() calls and the suite's own recordPass()/recordFail() calls in the tests that are not card-dependent
+    utils.declareSuite(2, 2, @cardDependentTests)   ' tests, checks in the tests not card-dependent, that list; counted from a transcript (see THEORY-OF-OPERATIONS.md, 2.4)
+    utils.declareScores(1, 0)                       ' single evaluate*() calls and the suite's own recordPass()/recordFail() calls in the tests that are not card-dependent
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -710,11 +710,11 @@ PRI runTests() | status, pLabel
     utils.markCogsBeforeWorker()            ' the cogs running now: the one the mount starts is the worker's
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.recordWorkerCog()                 ' records the one cog that appeared, even when the mount was refused after the worker started; bracket every later restart the same way
-    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")   ' the one score a refused mount gets
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")   ' the one score a refused mount gets
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
     utils.startTestGroup(@"Group Name")
 
@@ -723,11 +723,41 @@ PRI runTests() | status, pLabel
     utils.evaluateRange(strsize(pLabel), @"volumeLabel() length", 0, 11)   ' a FAT label is at most 11 characters; a pointer to a buffer is never zero, so a check of the pointer cannot fail
 ```
 
+**Setup steps are not tests.** A suite's count holds tests of the driver. A setup step is a check of the run itself:
+that the suite's apparatus is sound, and that the card is left as the suite found it. It scores nothing while its
+condition holds and opens one named failing test when it does not, so a failed step fails the run.
+`utils.requireSetup(condition, pLabel)` is the one call for every setup step, and it returns TRUE when the condition
+held. The condition is TRUE or FALSE, never a bare status: `status == sd.SUCCESS` (`SUCCESS` is 0, and a bare status
+would fail exactly when the call succeeded). A step that holds has no test number and the suite's declaration counts
+none of it; one that fails takes the next number. A step is never NOT RUN.
+
+What a check is for decides which it is. A check made to show that the driver does what its contract says is a test.
+A check made to show that an instrument gives its known answers, that a fixture is in place, or that what the suite
+changed is put back is a step, and it is a step when it calls the driver to find out: what the driver returns is then
+one of the step's conditions, and it fails the run as a test would. Where what a check is for cannot be told, it is a
+test.
+
+A step has one of two shapes, by what its caller does with the result:
+- **A gate.** Later work depends on it, and the caller skips that work: `ifnot utils.requireSetup(...)` with `return`
+  under it, as the template's mount step and worker-cog step have it, or the result kept in a variable and tested
+  before the work. On that path too, `runSuiteBody()` unmounts and stops the worker.
+- **A stand-alone step.** Nothing later depends on it, and the result is not used: a clean-up that puts back what the
+  suite changed and reads it back, or an instrument's known answers read again after the tests that leaned on them.
+
+No failed step skips a restore that can be made, or the closing test. A gate's `return` passes over tests and never
+over a clean-up, and a failed check inside a clean-up does not stop the restores after it. A restore runs when its
+save ran, and the save is a step of its own. See `restoreFound()` in `SD_RT_mount_interaction_tests.spin2`.
+
+The label of a stand-alone step that reports on putting the card back begins `CLEANUP:`; every other step's begins
+`SETUP:`. The rest of the label names what the step makes true. A step with several conditions requires each of them,
+with every value read into a variable before a call that changes it. The closing test is not a setup step and stands
+in for none: the closing `unmount()` and scored `stop()` stay a test, as the template's `runSuiteBody()` has them.
+
 A test that runs several records of the same checks (a loop) calls `utils.setCheckRecordCount(n)` after
 `setCheckCountPerTest()`, so the declared total is records times checks. The declaration's numbers are counted from a
-transcript and corrected the way `THEORY-OF-OPERATIONS.md` (section 2.4) describes; the `3, 2` above are the template's
-own: its three tests (the worker's cog, the label, the closing test) and the closing test's two checks. `declareScores(asserts,
-bare)` declares the other two kinds of score: the `2, 0` above are the worker-cog test's `evaluateSingleValue()` and the label
+transcript and corrected the way `THEORY-OF-OPERATIONS.md` (section 2.4) describes; the `2, 2` above are the template's
+own: its two tests (the label and the closing test; the mount and worker-cog setup steps count as none) and the closing
+test's two checks. `declareScores(asserts, bare)` declares the other two kinds of score: the `1, 0` above are the label
 test's `evaluateRange()`, and no `recordPass()` or `recordFail()`. A test that closes several records calls
 `utils.endCheckRecord()` after each one.
 
@@ -857,7 +887,7 @@ its own purposes starts it again (`mount()` or `initCardOnly()`) before `runTest
 | `endCheckRecord()` | Close one record of a test that declared more than one (`setCheckRecordCount()`): the checks since the test began, or since the record before, must be exactly `setCheckCountPerTest()`'s count |
 | `declareSuite(tests, fixedChecks, pCardDependent)` | Declare, from `go()`, the tests the suite opens, the sub-checks of its tests that are not card-dependent, and the zero-ended list of card-dependent entries (a test number plus its `NEEDS_*` value, see *NOT RUN Output*) |
 | `declareScores(asserts, bare)` | Declare, from `go()` right after `declareSuite()`, the single `evaluate*()` calls and the suite's own `recordPass()` and `recordFail()` calls in the tests that are not card-dependent; a declared suite that does not call it fails |
-| `requireSetup(condition, pLabel)` | Gate a setup step: on FALSE it records one named failing test and returns FALSE, so the caller skips the dependent work. A setup that failed is a failure, never a NOT RUN |
+| `requireSetup(condition, pLabel)` | Require a setup step: on FALSE it records one named failing test and returns FALSE, and a gate's caller skips the work that depends on it. The condition is TRUE or FALSE, never a bare status. A setup that failed is a failure, never a NOT RUN |
 | `declareListedChecks(test, minChecks, maxChecks, asserts, bare)` | Declare, from `go()` after `declareSuite()`, the run of one card-dependent test when the card lets it run; a listed test that runs with none declared fails (see *NOT RUN Output*) |
 | `recordNotRun(pReason)` | Mark the open test NOT RUN, naming no capability (`NEEDS_UNNAMED`); for a suite that declares nothing, since a declared suite fails a NOT RUN that names nothing |
 | `recordNotRunFor(needs, pReason)` | Mark the open test NOT RUN for a named capability, one of the `NEEDS_*` values; it must be a value the test's declared entry names, and `volume`, `card-state`, `clock` and `timing` need a `notePremiseFor()` line for the same code before it |
