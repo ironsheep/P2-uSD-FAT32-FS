@@ -2031,7 +2031,7 @@ SUITES+=(
 
 # Layer 7: Directory operations
 SUITES+=(
-    # The directory silo: about 70 tests, most a before-state snapshot read twice (300 to 900 raw
+    # The directory silo: most tests take a before-state snapshot read twice (300 to 900 raw
     # sector reads at 64 sectors per cluster) and many a directory cluster filled raw. The setup
     # reads the whole FAT twice: the driver's count (freeSpaceExact(): about 10 to 14 s on a 64 GB
     # card, about 27 s on the 8 GB card at 8 sectors per cluster) and the raw count of FAT1's free
@@ -2043,9 +2043,9 @@ SUITES+=(
     "SD_RT_directory_tests.spin2:300"
     # The directory-listing silo, estimated, not yet measured. Three whole-FAT reads: the driver's
     # scan at the start and at the clean-up, and the oracle's raw count at the clean-up, each about
-    # 10 to 14 s on a 64 GB card. About 40 tests,
-    # each a sync() and a CRC snapshot of FSInfo, the FATs' first sectors, the root and one or two
-    # directories read twice: at 64 sectors per cluster about 400 raw reads each, 16,000 in all.
+    # 10 to 14 s on a 64 GB card. Each test
+    # is a sync() and a CRC snapshot of FSInfo, the FATs' first sectors, the root and one or two
+    # directories read twice: at 64 sectors per cluster about 400 raw reads each, about 15,000 in all.
     # Eight plants of a directory cluster filled and put back raw (about 200 transfers each), the
     # two-cluster DHPLANT planted and put back, and readDirectory() walking each directory from its
     # start for every index: 4,000. The cycle walks 2 MiB of directory sectors twice, about 8,200

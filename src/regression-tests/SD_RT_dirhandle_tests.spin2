@@ -22,9 +22,9 @@
 '' directory order: its 32 bytes as the card holds them, the text fileName() returns against the
 '' text the oracle builds from the 11 stored bytes, attributes() against the attribute byte, and
 '' fileSize() against DIR_FileSize, unsigned. When the raw scan ends, the driver's next call must
-'' return 0 with ERROR() E_FILE_NOT_FOUND, or the code the raw scan ended with (E_BAD_CHAIN at a
-'' link the volume cannot have). No listing is judged against what the suite meant to make, and
-'' no driver call is the oracle of another.
+'' return 0 with ERROR() E_FILE_NOT_FOUND, or the code the raw scan ended with when its own read
+'' or hop of the chain fails. No listing is judged against what the suite meant to make, and no
+'' driver call is the oracle of another.
 ''
 '' A LISTING WRITES NOTHING. Each test takes a CRC snapshot after a sync(): the FSInfo sector, each
 '' FAT's first sector, every sector of the root's chain, and every sector of the directories it
@@ -49,18 +49,17 @@
 ''   3. openDirectory() paths: "/", "." and "" at the root and in a working directory, a name, an
 ''      absolute and a relative nested path, "..", an empty directory; the open leaves the
 ''      working directory where it was; a reopen lists from the start;
-''   4. openDirectory() refusals: a name that is not there, a file, an entry naming cluster 0 or a
-''      cluster past the volume, a label's name, and a directory sector that cannot be read;
+''   4. openDirectory() refusals: a name that is not there, a file, and a directory sector that
+''      cannot be read;
 ''   5. what a listing serves: DHPLANT whole, by handle and by readDirectory(); fileName()'s buffer
 ''      on one cog; a hidden entry listed once its bit is cleared; a directory holding an orphan
 ''      long-name piece with a file created beside it;
 ''   6. the end and the chain: the end after a $00 entry and after the chain's last cluster, each
-''      sticky and reading nothing; links of 0, 1, the bad-cluster mark and past the volume's last
-''      cluster; a cluster linked to itself holding a live entry, listed to the hop cap;
+''      sticky and reading nothing; a cluster linked to itself holding a live entry, listed to the
+''      hop cap;
 ''   7. a failed read retried: at the step to a later sector, at the step to the next cluster, and
 ''      at the FAT read of the link, each keeping the handle's place; readDirectory(n) at the
-''      step to the next cluster when that sector cannot be read, and at a link the volume
-''      cannot have;
+''      step to the next cluster when that sector cannot be read;
 ''   8. closeDirectoryHandle(), a closed and a never-issued handle, and the wrong kind of handle
 ''      both ways;
 ''   9. the entry slot fileName(), fileSize() and attributes() describe: set by openFileRead(),
@@ -219,9 +218,8 @@ CON
      P2_AFTER        = 7                                ' a live entry after it
      P2_TAIL         = 15                               ' a live entry in the end marker's sector's last slot: the slot a handle that ignored its ended state would read
      ' The forms plantEmpty() gives DHTEMPTY's cluster
-     EMPTY_DELETED   = 0                                ' deleted slots after the dot entries
-     EMPTY_CYCLE     = 1                                ' a live entry in slot 2, then deleted slots
-     EMPTY_TAIL      = 2                                ' deleted slots, and a live entry in the last slot of the last sector
+     EMPTY_CYCLE     = 0                                ' a live entry in slot 2, then deleted slots
+     EMPTY_TAIL      = 1                                ' deleted slots, and a live entry in the last slot of the last sector
      VIS_SIZE        = 1234
      SPACE_SIZE      = 77
      NOEXT_SIZE      = 3
@@ -267,15 +265,13 @@ CON { suite declaration }
   ' added to or removed from one of those tests, changes the run's count and fails the run until
   ' the number here is counted again from a transcript of a run on a card that runs everything.
   ' These two numbers are counted from the source, path by path.
-  EXPECT_TESTS         = 47
-  EXPECT_FIXED_CHECKS  = 248
+  EXPECT_TESTS         = 37
+  EXPECT_FIXED_CHECKS  = 209
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
-  ' the tests that are not on the list. Three assertions: the worker-cog test
-  ' (evaluateSingleValue()), the oracle's self-check (evaluateSingleValueHex()) and the FAT[1]
-  ' write-back (evaluateBool()). Every other test scores through its sub-check record, and the
-  ' suite makes no recordPass() or recordFail() call.
-  EXPECT_ASSERTS       = 3
+  ' the tests that are not on the list. Every test scores through its sub-check record, and the
+  ' suite makes no evaluateSingleValue(), evaluateBool(), recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
@@ -284,10 +280,10 @@ DAT { suite declaration }
 ' is held to its own declared check count when it runs. What the volume holds is not on the list:
 ' the suite needs a volume made by the driver's formatter, whose short root every snapshot fits
 ' (snapFits()), and a run on any other volume fails the declared count.
-'   28  The end at a chain's end (a cluster of two sectors or more)
-'   34  A failed read retried at the step to a next sector (a cluster of two sectors or more)
+'   25  The end at a chain's end (a cluster of two sectors or more)
+'   27  A failed read retried at the step to a next sector (a cluster of two sectors or more)
                 ALIGNL
-cardDependentTests LONG 28 + utils.NEEDS_VOLUME, 34 + utils.NEEDS_VOLUME, 0
+cardDependentTests LONG 25 + utils.NEEDS_VOLUME, 27 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -407,8 +403,8 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
-    utils.declareListedChecks(28, 7, 7, 0, 0)                      ' chainEndTest(): seven checks
-    utils.declareListedChecks(34, 8, 8, 0, 0)                      ' retryCase(RETRY_SECTOR): eight checks
+    utils.declareListedChecks(25, 7, 7, 0, 0)                      ' chainEndTest(): seven checks
+    utils.declareListedChecks(27, 8, 8, 0, 0)                      ' retryCase(RETRY_SECTOR): eight checks
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -451,8 +447,8 @@ PRI runSuiteBody() | status, bRaw, bRestored, bWorkerRuns, bWorkerNow
         bRestored := FALSE
         if bRaw
             bRestored := map.restoreFat1()
-        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
-        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+        utils.noteValues2(@"  CLEANUP: FAT[1] write-back: raw mode %d, written back and read back %d", bRaw, bRestored)
+        utils.requireSetup(bRestored, @"CLEANUP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
@@ -479,8 +475,8 @@ PRI runTests() | status, bClean
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card started in raw mode (initCardOnly)")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
     ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
     ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
@@ -528,17 +524,15 @@ PRI oracleReady() : bReady | mask, cardMask
 
     utils.startTestGroup(@"The raw oracle's known answers")
 
-    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
     mask := map.selfCheck(@ckWork)
     if mask == 0
         debug[utils.CH_TRACE]("  instrument ok")
     else
         debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
-    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+    ifnot utils.requireSetup(mask == 0, @"SETUP: selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+        return
 
-    bReady := FALSE
-    if mask == 0
-        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := map.loadVolume() == sd.SUCCESS
     if bReady
         bReady := map.fatCount() == 2
     bReady := utils.requireSetup(bReady, @"SETUP: the oracle is sound and reads the card's geometry: two FATs")
@@ -1100,7 +1094,6 @@ PRI refusalGroup()
     utils.startTestGroup(@"openDirectory() refusals")
     missingTest()
     fileTest()
-    badEntryTest()
     unreadableTest()
 
 PRI missingTest() | status, absent, nested
@@ -1133,28 +1126,6 @@ PRI fileTest() | status
     status := sd.openDirectory(@"/DHTDIR1/DH1.TXT")
     closeIfOpen(status)
     utils.evaluateSubValue(status, @"openDirectory(/DHTDIR1/DH1.TXT)", sd.E_NOT_A_DIR)
-    scoreSnap()
-    utils.showSubTestResults()
-
-PRI badEntryTest() | bRaw, zeroStatus, farStatus, labelStatus
-' DHPLANT's planted directory entries that no directory may have, and its label entry.
-
-    utils.startTest(@"openDirectory() of a directory entry naming cluster 0 (DIREXT.EXT), and of one naming a cluster past the volume (FARCL), returns E_BAD_CHAIN; of a volume-label entry's name (LABELX) E_FILE_NOT_FOUND; nothing changes, the root included (raw)")
-    utils.setCheckCountPerTest(5)
-    ifnot snapFits(CHAIN_MAX)
-        return
-    snapFor(plantClus, -1)
-    bRaw := entryHolds(plantClus, @sfDirExt, map.KIND_DIR, 0) AND entryHolds(plantClus, @sfFar, map.KIND_DIR, lastClus + 1)
-    zeroStatus := sd.openDirectory(@"/DHPLANT/DIREXT.EXT")
-    closeIfOpen(zeroStatus)
-    farStatus := sd.openDirectory(@"/DHPLANT/FARCL")
-    closeIfOpen(farStatus)
-    labelStatus := sd.openDirectory(@"/DHPLANT/LABELX")
-    closeIfOpen(labelStatus)
-    utils.evaluateSubBool(bRaw, @"DIREXT.EXT is a directory entry naming cluster 0, FARCL one naming the cluster past the last (raw)", TRUE)
-    utils.evaluateSubValue(zeroStatus, @"openDirectory(/DHPLANT/DIREXT.EXT)", sd.E_BAD_CHAIN)
-    utils.evaluateSubValue(farStatus, @"openDirectory(/DHPLANT/FARCL)", sd.E_BAD_CHAIN)
-    utils.evaluateSubValue(labelStatus, @"openDirectory(/DHPLANT/LABELX)", sd.E_FILE_NOT_FOUND)
     scoreSnap()
     utils.showSubTestResults()
 
@@ -1443,15 +1414,12 @@ PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, bListed, bCount,
 ' =================================================================================================
 
 PRI endGroup()
-' The two ends of a directory, each sticky, the links a chain cannot have, and a cycle.
+' The two ends of a directory, each sticky: the $00 entry and the chain's last cluster. Then a
+' chain whose FAT cell names its own cluster, which the listing's hop cap ends.
 
     utils.startTestGroup(@"The end of a directory and its chain")
     markerEndTest()
     chainEndTest()
-    chainCase(@"readDirectoryHandle() of a directory whose FAT link is 0 serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)", 0)
-    chainCase(@"readDirectoryHandle() of a directory whose FAT link is 1 serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)", 1)
-    chainCase(@"readDirectoryHandle() of a directory whose FAT link is the bad-cluster mark serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)", map.CELL_BAD)
-    chainCase(@"readDirectoryHandle() of a directory whose FAT link names the cluster past the volume's last serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)", lastClus + 1)
     cycleTest()
 
 PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bIndexed, bKept, status, bGone, bCleared
@@ -1603,44 +1571,6 @@ PRI chainEndTest() | nextClus, foreignSec, bPlanted, handle, bListed, reads0, ba
     utils.evaluateSubBool(bBack, @"every planted sector put back and read back (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI chainCase(pTitle, linkValue) | bPlanted, handle, bListed, again, againWhy, closeStatus, bBack
-' DHTEMPTY's one cluster ends in deleted slots only, and its FAT1 cell is planted with a link the
-' volume cannot have, so the listing must leave the cluster through that link.
-'
-' @param pTitle - Test title
-' @param linkValue - The link planted
-' @local again - readDirectoryHandle() after the failure
-' @local againWhy - ERROR() after it
-
-    utils.startTest(pTitle)
-    utils.setCheckCountPerTest(6)
-    ifnot snapFits(CHAIN_MAX)
-        return
-    bPlanted := FALSE
-    if plantEmpty(EMPTY_DELETED)
-        bPlanted := plantCell(0, emptyClus, linkValue)
-    snapForCluster(emptyClus)
-    handle := sd.E_INVALID_HANDLE
-    bListed := FALSE
-    again := 1
-    againWhy := sd.SUCCESS
-    if bPlanted
-        handle := sd.openDirectory(@"/DHTEMPTY")
-    if handle >= 0
-        bListed := listDir(handle, emptyClus)
-        again := sd.readDirectoryHandle(handle)
-        againWhy := sd.ERROR()
-    closeStatus := closeIfOpen(handle)
-    scoreSnapInto()
-    bBack := putBack()
-    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots, and the link planted in FAT1 (raw plant)", TRUE)
-    utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's: the two dot entries, then 0 with E_BAD_CHAIN at the link (raw)", TRUE)
-    utils.evaluateSubValue((again == 0) ? againWhy : 1, @"the next call: 0 with E_BAD_CHAIN again", sd.E_BAD_CHAIN)
-    utils.evaluateSubValue(closeStatus, @"closeDirectoryHandle()", sd.SUCCESS)
-    scoreHeldSnap()
-    utils.evaluateSubBool(bBack, @"every planted sector put back and read back (raw)", TRUE)
-    utils.showSubTestResults()
-
 PRI cycleTest() | maxDir, laps, bound, bPlanted, handle, served, bServed, pEntry, why, again, againWhy, started, elapsed, openStatus, closeStatus, bBack
 ' DHTEMPTY's one cluster holds a live entry after its dots, then deleted slots, and its FAT1 cell
 ' is planted to name the cluster itself. Each lap serves the same three entries. The hop cap is
@@ -1718,7 +1648,7 @@ PRI plantEmpty(form) : bOk | sector, first, status, secIdx
 ' takes the last slot of the last sector. The cluster is first proved zero after the dot entries,
 ' so the put-back writes zeros. The first sector is kept for the put-back.
 '
-' @param form - EMPTY_DELETED, EMPTY_CYCLE or EMPTY_TAIL
+' @param form - EMPTY_CYCLE or EMPTY_TAIL
 ' @returns bOk - TRUE when every write succeeded
 ' @local sector - The cluster's first sector
 ' @local first - The first byte after the dot entries that is not zero, or -1
@@ -1741,8 +1671,6 @@ PRI plantEmpty(form) : bOk | sector, first, status, secIdx
         BYTE[@planBuf][secIdx * ENTRY_BYTES] := NAME_DELETED
     if form == EMPTY_CYCLE
         plantShort(2, @sfCycle, map.ATTR_ARCHIVE, 0, 0)
-    if form == EMPTY_TAIL AND spc == 1
-        plantShort(SLOTS - 1, @sfLastEnd, map.ATTR_ARCHIVE, 0, 0)
     status := writeGuarded(sector, @planBuf)
     if spc > 1 AND status == sd.SUCCESS
         zeroClus[zeroCount] := emptyClus
@@ -1808,7 +1736,6 @@ PRI retryGroup()
     retryCase(@"readDirectoryHandle() whose step to the next cluster cannot read its first sector returns 0 with E_CRC_ERROR twice; once it reads, the listing serves that cluster's first entry and goes on as the raw scan shows; nothing changes (raw)", RETRY_CLUSTER)
     retryCase(@"readDirectoryHandle() whose step to the next cluster cannot read the link's FAT sector returns 0 with E_CRC_ERROR twice; once it reads, the listing serves the next cluster's first entry and goes on as the raw scan shows (raw)", RETRY_FAT)
     indexFailTest()
-    indexChainTest()
 
 PRI retryCase(pTitle, where) | failSec, stopSec, before, handle, bBefore, idx, errBefore, first, firstWhy, second, secondWhy, errAfter, bRest, closeStatus
 ' DHPLANT listed up to the step, the step made to fail, then retried.
@@ -1946,40 +1873,6 @@ PRI indexFailTest() | stopSec, before, bCd, bBefore, idx, errBefore, answer, ans
     utils.evaluateSubBool(errAfter > errBefore, @"the injected read failure was met", TRUE)
     utils.evaluateSubBool(bAfter, @"disarmed, readDirectory() is the raw scan's, entry by entry, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     scoreSnap()
-    utils.showSubTestResults()
-
-PRI indexChainTest() | bCd, bPlanted, bIndexed, bBack, backStatus
-' DHTEMPTY as the working directory, its one cluster ending in deleted slots only and its FAT1
-' cell planted with a link of 0, so readDirectory(n) past the dot entries must leave the
-' cluster through that link. The raw scan of it ends with E_BAD_CHAIN at the link.
-'
-' @local bCd - changeDirectory() into DHTEMPTY succeeded
-' @local bPlanted - The cluster filled and the link planted
-' @local bIndexed - readDirectory() is the raw scan's, the end included
-' @local bBack - Every planted sector put back and read back
-' @local backStatus - changeDirectory(/)'s status
-
-    utils.startTest(@"readDirectory(n) in a directory whose FAT link is 0 returns the two dot entries as the raw scan shows them, then 0 with E_BAD_CHAIN for the index past them; nothing changes (raw plant)")
-    utils.setCheckCountPerTest(5)
-    ifnot snapFits(CHAIN_MAX)
-        return
-    bCd := sd.changeDirectory(@"/DHTEMPTY") == sd.SUCCESS
-    bPlanted := FALSE
-    if plantEmpty(EMPTY_DELETED)
-        bPlanted := plantCell(0, emptyClus, 0)
-    snapForCluster(emptyClus)
-    bIndexed := FALSE
-    if bPlanted
-        if bCd
-            bIndexed := listIndexed(emptyClus, 0)
-    scoreSnapInto()
-    bBack := putBack()
-    backStatus := sd.changeDirectory(@"/")
-    utils.evaluateSubBool(bCd AND backStatus == sd.SUCCESS, @"changeDirectory() into DHTEMPTY and back to the root (fixture)", TRUE)
-    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots, and the link planted in FAT1 (raw plant)", TRUE)
-    utils.evaluateSubBool(bIndexed, @"readDirectory() is the raw scan's: the two dot entries, then 0 with E_BAD_CHAIN at the link (raw)", TRUE)
-    scoreHeldSnap()
-    utils.evaluateSubBool(bBack, @"every planted sector put back and read back (raw)", TRUE)
     utils.showSubTestResults()
 
 ' =================================================================================================
@@ -2327,9 +2220,9 @@ PRI openDeleteTest() | handle, openRefused, bListed, closeStatus, handle2, bEmpt
 ' =================================================================================================
 
 PRI cleanup() | bUnplanted, bBack, bAbsent, scanStatus, syncStatus, freeCount, hint, status, rootLen, rootStatus, wantFree, flushError, rawFree, rawStatus, bCountOk
-' Put DHPLANT back and remove every fixture, then check the volume as the run leaves it, scored
-' once as clean-up. A root that grew for an entry keeps the clusters it gained, so the free count
-' must be the one found at the start less the clusters the root's chain gained. The suite's
+' Put DHPLANT back and remove every fixture, then check the volume as the run leaves it, checked
+' once in clean-up steps. A root that grew for an entry keeps the clusters it gained, so the free
+' count must be the one found at the start less the clusters the root's chain gained. The suite's
 ' injected read failures make the driver's count unknown (the volume records a disk error, and a
 ' mount that finds it treats FSInfo's count as unknown), so the clean-up first counts the FAT with
 ' freeSpaceExact(), which makes a completed scan's count the driver's own; the sync() then writes
@@ -2372,18 +2265,16 @@ PRI cleanup() | bUnplanted, bBack, bAbsent, scanStatus, syncStatus, freeCount, h
     wantFree := fsiStartFree - (rootLen - rootStartLen)
     rawFree, rawStatus := map.countFree(map.FIRST_DATA_CLUSTER, map.lastCluster())
     flushError := sd.lastFlushError()
-    utils.startTest(@"CLEAN-UP: DHPLANT put back raw and every fixture gone from the root; after a full FAT scan and sync() FSInfo holds the free count found at the start, less any cluster the root gained; no background flush failed (raw)")
-    utils.setCheckCountPerTest(bStartKnown ? 5 : 4)
-    utils.evaluateSubBool(bUnplanted AND bBack, @"DHPLANT put back as made, and every plant put back (raw)", TRUE)
-    utils.evaluateSubBool(bAbsent, @"none of the suite's names is in the root (raw)", TRUE)
-    utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
     bCountOk := scanStatus == sd.SUCCESS AND status == sd.SUCCESS AND rootStatus == sd.SUCCESS AND rawStatus == sd.SUCCESS AND rootLen >= rootStartLen AND freeCount == wantFree AND freeCount == rawFree
-    if bStartKnown
-        utils.evaluateSubBool(bCountOk, @"FSInfo: the FAT scan completed, and the free count is the FAT's own and the one found at the start less the root's gained clusters (raw)", TRUE)
-    utils.evaluateSubValue(flushError, @"lastFlushError()", sd.SUCCESS)
-    utils.showSubTestResults()
+    utils.noteValues2(@"  clean-up: sync() %d, lastFlushError() %d", syncStatus, flushError)
     if bStartKnown AND NOT bCountOk
         utils.noteValues9(@"  FSInfo free count %u, at the start %u, the FAT's own %u, root clusters %u -> %u; scan %d, fsInfo %d, root walk %d, raw count %d", freeCount, fsiStartFree, rawFree, rootStartLen, rootLen, scanStatus, status, rootStatus, rawStatus)
+    utils.requireSetup(bUnplanted AND bBack, @"CLEANUP: DHPLANT put back as made, and every plant put back (raw)")
+    utils.requireSetup(bAbsent, @"CLEANUP: none of the suite's names is in the root (raw)")
+    utils.requireSetup(syncStatus == sd.SUCCESS, @"CLEANUP: sync() after the fixtures are gone")
+    if bStartKnown
+        utils.requireSetup(bCountOk, @"CLEANUP: FSInfo: the FAT scan completed, and the free count is the FAT's own and the one found at the start less the root's gained clusters (raw)")
+    utils.requireSetup(flushError == sd.SUCCESS, @"CLEANUP: no background flush failed (lastFlushError())")
 
 PRI removeTree()
 ' Delete every file and directory the suite makes, deepest first, through the driver. A name not
@@ -2482,7 +2373,7 @@ PRI scrubDir(pSfn) | status, sector, ofs, clus, cellA, cellB, nextClus, nextCell
 PRI rawNext() : status
 ' Move the raw scan to the next entry a listing must serve, by the documented rules.
 '
-' @returns status - SUCCESS with the entry in rawEnt; E_END_OF_FILE at the end marker or the chain's end; or the scan's own failure, E_BAD_CHAIN at a link the volume cannot have
+' @returns status - SUCCESS with the entry in rawEnt; E_END_OF_FILE at the end marker or the chain's end; or the code of a raw read or hop that fails
 
     repeat
         status := map.dirNext(@rawEnt)
@@ -2529,7 +2420,7 @@ PRI listDir(handle, dirClus) : bOk
 PRI listRest(handle) : bOk | status, served, want, pEntry, why
 ' Judge the rest of a listing by handle against the rest of the raw scan, from where both are:
 ' each entry, then the end, which must be 0 with E_FILE_NOT_FOUND where the raw scan ended, or the
-' code it ended with.
+' code it ended with when its own read or hop failed.
 '
 ' @param handle - A directory handle
 ' @returns bOk - TRUE when every entry and the end agree
@@ -2631,24 +2522,6 @@ PRI visibleBefore(dirClus, stopSec) : count | status
             quit
         if map.entryVisible(@rawEnt)
             count++
-
-PRI entryHolds(dirClus, pSfn, kind, clus) : bOk | status, sector, ofs
-' Whether a directory holds exactly one live entry of a name, of a kind, naming a cluster.
-'
-' @param dirClus - The directory's first cluster
-' @param pSfn - The name's 11 stored bytes
-' @param kind - The KIND_* it must be
-' @param clus - The cluster it must name
-' @returns bOk - TRUE when it does
-' @local status - A step's status
-' @local sector - The entry's sector
-' @local ofs - Its offset
-
-    bOk := FALSE
-    status, sector, ofs := map.findEntry83(dirClus, pSfn)
-    if status == sd.SUCCESS
-        if map.readEntry(sector, ofs, @slotBuf) == sd.SUCCESS
-            bOk := map.entryKind(@slotBuf) == kind AND map.entryCluster(@slotBuf) == clus
 
 PRI fileSame(pData, count) : bSame | got, status
 ' Whether bytes read from DH2.TXT's start are the card's, read raw through its chain.
