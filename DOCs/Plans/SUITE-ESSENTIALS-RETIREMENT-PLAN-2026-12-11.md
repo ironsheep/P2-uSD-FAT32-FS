@@ -1035,9 +1035,23 @@ Each line: the date, what changed, and its one cause code (`sprint-plan` §6).
   snapshot gate is a NOT RUN only on a measured row count, and a root whose chain cannot be walked is a failed
   check. Found by «#327»'s edit agents, the reading of their returns, and the audit pair. Section 9; «#327»,
   «#333».
+- **R9, 2026-12-12, cause 6 (owner ruling on how the sprint is run).** Stephen, shown the measured cost of the
+  first ten working hours (a third idle on builds, a fifth idle on agents, over half of what was written being
+  records): *"we need to get to a more efficient process, so let's make these process changes now"* and *"I'd
+  like your option one"*. No deliverable, verify case or visit changes. (a) Section 12's audit follows the kind
+  of change, by his ruling of 2026-11-21: a logic change gets the deep and adversarial pair once, and one confirm
+  read of its repairs; a wording-only change (titles, comments) gets one fresh reader; nothing gets a further
+  round; task text and plan revisions are checked by the author. Where a task's text says "audit pair" for a
+  wording-only edit, this line governs and the task's `CLOSED:` line says which reading ran. (b) After «#329»'s
+  two-suite pattern review, the suite edits of «#329»'s second phase and of «#330» to «#337» go out as one wave
+  on disjoint files. Each task is still verified, audited, committed and closed alone, in `seq` order, and its
+  commit holds only its own files. A pattern defect found after the wave is corrected in every suite that
+  carries it before that suite's task closes. (c) An agent's report is its reply, kept short, and is filed as
+  returned; a finding for a later task is noted once, and that task's text is corrected when it opens.
+  Sections 12 and 19; «#328» to «#337».
 
 R4 and R5 are corrections of fact, and R6 of what a number counts. R7 widens a test-side fix to its class. R8
-corrects section 9 from the gates' own bodies. R1 to R3 were decided by the author as engineering (how a verify case is
+corrects section 9 from the gates' own bodies. R9 is his ruling on method. R1 to R3 were decided by the author as engineering (how a verify case is
 proved), by one rule: a named case is
 proved on hardware under the seal where a route exists, and the cheapest such route is taken. R3's narrowing for
 the fsck suites is shown to Stephen at the hand-back of the task set.
