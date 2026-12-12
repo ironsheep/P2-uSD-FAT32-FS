@@ -140,9 +140,10 @@
 '' makes the driver read again what a raw plant changed. SD_RT_test_hooks_tests proves each of
 '' them.
 ''
-'' THE CARD. A FAT32 card with two FATs, a known FSInfo free count and FREE_NEEDED clusters
-'' free, on which each test's FAT window fits FAT_WIN_MAX sectors per FAT (each FAT's first
-'' sector, the sectors of the file's chain and of the clusters the allocator takes next: on a
+'' THE CARD. A FAT32 card with two FATs and FREE_NEEDED clusters free (the setup counts the FAT
+'' and publishes the count to FSInfo, so an unknown count is settled first), on which each
+'' test's FAT window fits FAT_WIN_MAX sectors per FAT (each FAT's first sector, the sectors of
+'' the file's chain and of the clusters the allocator takes next: on a
 '' card whose free cells are scattered across more sectors than that, the setup fails), whose
 '' snapshot fits SNAP_CAP sectors, and whose root has its free slots within DIR_COPY_MAX sectors
 '' of its end mark with a slot after the mark, so that no create grows the root. A freshly
@@ -1016,11 +1017,17 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
     hasMask, lacksMask := cards.needsMasks(cardIdx)
     utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
-PRI fixturesReady() : bOk | status, freeCount, hint, fsiStatus
-' Delete what an earlier run left, then take FSInfo's free count after a sync() as the count
-' the clean-up must come back to.
+PRI fixturesReady() : bOk | scanStatus, status, freeCount, hint, fsiStatus
+' Delete what an earlier run left, then settle the free count and take FSInfo's count after a
+' sync() as the count the clean-up must come back to. The count is settled every run: a card
+' may come to the suite with FSInfo's count unknown ($FFFF_FFFF, which fatgen103 p.21 says
+' "must be computed"), whatever left it so. freeSpaceExact() counts the FAT and makes that
+' count the driver's, and the sync() after it publishes it to FSInfo.
+' A count still unknown after that is a card or a driver the suite cannot judge against, so it
+' fails the setup by name.
 '
-' @returns bOk - TRUE when none of the suite's names is in the root, and FSInfo holds a known count with room for the suite's files
+' @returns bOk - TRUE when none of the suite's names is in the root, the FAT scan and the sync() succeeded, and FSInfo holds a known count with room for the suite's files
+' @local scanStatus - freeSpaceExact()'s status: SUCCESS when the whole FAT was counted
 ' @local status - sync()'s status
 ' @local freeCount - FSInfo's free count
 ' @local hint - FSInfo's next-free hint
@@ -1030,11 +1037,14 @@ PRI fixturesReady() : bOk | status, freeCount, hint, fsiStatus
     bOk := utils.requireSetup(bOk AND allAbsent(), @"SETUP: files an earlier run left are deleted, and none of the suite's names is in the root (raw)")
     ifnot bOk
         return
+    sd.freeSpaceExact()
+    scanStatus := sd.ERROR()
     status := sd.sync()
     freeCount, hint, fsiStatus := map.fsInfo()
-    ifnot status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED
-        utils.noteValues4(@"  setup read: sync %d, fsInfo status %d, free count %u ($FFFF_FFFF = unknown), hint %u", status, fsiStatus, freeCount, hint)
-    bOk := utils.requireSetup(status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED, @"SETUP: sync(), and FSInfo holds a known free count with room for the suite's files (raw)")
+    bOk := scanStatus == sd.SUCCESS AND status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED
+    ifnot bOk
+        utils.noteValues5(@"  setup read: FAT scan %d, sync %d, fsInfo status %d, free count %u ($FFFF_FFFF = unknown), hint %u", scanStatus, status, fsiStatus, freeCount, hint)
+    bOk := utils.requireSetup(bOk, @"SETUP: a FAT scan and sync(), and FSInfo holds a known free count with room for the suite's files (raw)")
     fsiStartFree := freeCount
     fsiStartHint := hint
 

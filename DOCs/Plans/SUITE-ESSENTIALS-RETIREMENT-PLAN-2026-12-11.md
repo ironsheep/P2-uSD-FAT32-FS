@@ -837,6 +837,33 @@ fixes its evidence may call for stay his pick, in that plan.
 | 8. card 11's `$08` to our stop (RC3) | the same suite | a recording window around 41's stop and around 42's first expiry probe, built the way crc_validation's is: one build symbol, one window a run, its arms in `check_compiles.sh` |
 | RC4 (low): which suite leaves card 3's FSInfo count unknown | the runner's `--audit-each` (`run_regression.sh:23`) | card 3's set A and set B runs take `--audit-each`, which audits the volume after every suite and names the one, at no extra build |
 
+**The same setup in four more suites (revision R7).** directory (`SD_RT_directory_tests.spin2:888`), seek
+(`SD_RT_seek_tests.spin2:510`) and read_write (`SD_RT_read_write_tests.spin2:740`) require a known FSInfo count
+after `sync()` alone, and test_hooks reads its starting count the same way (`SD_RT_test_hooks_tests.spin2:949-952`)
+and later requires a known count in a setup step (`:2317-2318`). The mount treats FSInfo's count as unknown when
+it is `$FFFF_FFFF` or above the volume's cluster count, and when FAT[1] says the last session did not end cleanly
+or recorded a disk error (`micro_sd_fat32_fs.spin2:15327-15341`); a scan settles each of these. (An FSInfo sector
+with a wrong signature also reads as unknown and no scan repairs it, `:15345-15348` and `:4628-4629`; there the
+settled setup fails by name, which is right.) seek and read_write plant FAT[1] clean before they mount, so only
+FSInfo's own value reaches them; directory and test_hooks mount the volume as found, so FAT[1]'s two bits reach
+them too. Each scan reads the whole FAT once, about 10 to 14 s on a 64 GB card
+(`tools/run_regression.sh:1899`) and about 27 s on the 8 GB card at 8 sectors per cluster (`:1892-1896`: 164 s
+over six scans), and either fits each suite's roster timeout as its comment estimates the suite (read_write about
+60 s of 180, seek about 60 s of 240, directory about 120 s and two items of about 5 s of 300, test_hooks 344 s at
+worst of 600), so no timeout moves. Each task brings its suite's roster comment to what the setup does: the
+sentence "No whole-FAT scan." in read_write's (`:1973`) and seek's (`:1992`) is replaced by one for the scan,
+directory's and test_hooks' gain that sentence, and each comment's estimate, and the ratio it states for its
+timeout where it states one, are restated with the scan in them. Each gets the settling «#326» gives file_write
+(`fixturesReady()`, `SD_RT_file_write_tests.spin2:1020`), in the task that already edits it:
+`sd.freeSpaceExact()`, its status read from `sd.ERROR()`, then `sd.sync()`, then the read, with the scan's
+SUCCESS joined into the condition, the label naming the scan, and the compared values printed when the step
+fails. The method's comment and `@local` lines, and the header's THE CARD paragraph where it states the
+requirement (directory `:120`, seek `:94`, read_write `:90`), say what the setup does. Nothing else in a setup
+changes: directory still requires FSInfo's count to equal the free cells of FAT1 counted raw. dirhandle,
+guard_limb and timestamp already count the FAT first. Verify: `compile_one.sh` on each; the step still fails by
+name when the scan fails or the count stays unknown (read in the branch); on hardware, the suites' setups pass on
+card 3 in «#346»'s set runs.
+
 **Integration.** The note lines and the window are diagnostics, not scored checks: no declared count moves. The
 recording build is its own binary; whether it fits the hub is named unknown 10. The reds' punch entry is
 `REWORK-FIRST-READS-C194-REDS` (section 13).
@@ -974,8 +1001,17 @@ Each line: the date, what changed, and its one cause code (`sprint-plan` §6).
   larger build (6 tests), and the roster builds the smaller (5; `SD_RT_smoke_tests.spin2:207-210`, and the roster
   logs print `tests=5`), so a roster run sums to one fewer than every total here. No row changes; sections 1 and
   8 say so, and «#339»'s line for set A. Found by «#322».
+- **R7, 2026-12-12, cause 2.** Section 19 corrected file_write's setup, which required a known FSInfo free count
+  without settling it, and did not look for the same setup elsewhere. Four more suites have it: directory, seek,
+  read_write and test_hooks. The search: every suite that compares a count with the unknown value
+  (`grep -c -E '(<>|==) (FSI_UNKNOWN|\$FFFF_FFFF)'` per `src/regression-tests/SD_RT_*.spin2`), each hit read
+  against whether `sd.freeSpaceExact()` runs before it; fatchain's and file_ops' hits are planted states. A card
+  that comes to one of the four with the count unknown fails its setup, so one suite's red would red the next.
+  They take the same settling in the tasks that already edit them, under the ruling that covers section 10
+  (*"Test things, we just grab and fix"*, Stephen 2026-12-11). Found by «#326»'s audit, and test_hooks by the
+  set audit of this revision. Section 19; «#327» (directory, seek), «#329» (read_write) and «#337» (test_hooks).
 
-R4 and R5 are corrections of fact, and R6 of what a number counts. R1 to R3 were decided by the author as engineering (how a verify case is
+R4 and R5 are corrections of fact, and R6 of what a number counts. R7 widens a test-side fix to its class. R1 to R3 were decided by the author as engineering (how a verify case is
 proved), by one rule: a named case is
 proved on hardware under the seal where a route exists, and the cheapest such route is taken. R3's narrowing for
 the fsck suites is shown to Stephen at the hand-back of the task set.
@@ -1323,6 +1359,7 @@ committed tree after «#344».
 | §17 | coherence read-backs, and the neighbour mutation of the suite (R2) | «#341»; run «#346», scored «#348» | 43, 48, 50 |
 | §18 | three CRC entries | «#342» | 44 |
 | §19 | three-cards test fixes and evidence builds | «#326» | 28 |
+| §19 (R7) | the free count settled in the setups of directory, seek, read_write and test_hooks | «#327», «#329», «#337» | 29, 31, 39 |
 | §19 | evidence runs | «#346», «#348» | 48, 50 |
 | Blast radius | in-tree documents | «#343» (and «#325») | 45 |
 | Blast radius | plan documents, punch list | «#347» | 49 |

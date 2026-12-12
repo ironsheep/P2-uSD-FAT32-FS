@@ -64,6 +64,8 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silent" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silentb" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34refused" \
+         "$ROOT/src/regression-tests/SD_RT_error_injection_tests.spin2#wxstop" \
+         "$ROOT/src/regression-tests/SD_RT_error_injection_tests.spin2#wxprobe" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#rec" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recwrong" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recpads" \
@@ -102,6 +104,10 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # its windows W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED, which no other target compiles;
     # their binaries go to a scratch directory as the vehicle's arms' do. Bus capture is built with NEIGHBOUR_56, so each
     # carries it; the recorder defines it unless MON_LANDED_PADS is exported, so no arm needs it to compile.
+    # "#wxstop" and "#wxprobe" are the error injection suite's recording build
+    # (src/regression-tests/SD_RT_error_injection_tests.spin2, -D WIRE_EXPIRY), one build for each of
+    # its windows WX_STALL_STOP and WX_FIRST_PROBE, which no other target compiles; each carries
+    # NEIGHBOUR_56 as the crc arms do, and their binaries go to a scratch directory.
     # "#rec", "#recwrong", "#recpads" and "#recone" are the builds of the bus monitor's instrument
     # (src/regression-tests/isp_bus_monitor.spin2, -D BUS_INSTRUMENT), which no globbed target compiles:
     # the globs reach no isp_* object, and a suite's plain entry compiles the monitor without its instrument,
@@ -204,6 +210,14 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#w34refused"}"
             DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED"
             SCRATCH_BIN="SD_RT_crc_validation_tests_w34refused" ;;
+        *"#wxstop")
+            f="${f%"#wxstop"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_STALL_STOP"
+            SCRATCH_BIN="SD_RT_error_injection_tests_wxstop" ;;
+        *"#wxprobe")
+            f="${f%"#wxprobe"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_FIRST_PROBE"
+            SCRATCH_BIN="SD_RT_error_injection_tests_wxprobe" ;;
         *"#rec")
             f="${f%"#rec"}"
             DEFS="-D BUS_INSTRUMENT"

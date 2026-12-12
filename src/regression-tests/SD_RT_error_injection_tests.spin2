@@ -61,8 +61,8 @@
 ''   - Multi-Block Streamer Stall Stops With A Clean CMD12 (a CMD18 whose first burst is expired
 ''     sends exactly one CMD12, which gets a clean R1, and the next multi-block read works)
 ''   - Single-Block Streamer Stall On A Read (a raw read whose burst the streamer
-''     cannot finish is bounded, is stopped with one CMD12 and ends E_TIMEOUT, and the next read
-''     works)
+''     cannot finish is bounded, is stopped with one CMD12 and ends E_TIMEOUT, or, when that stop
+''     is not confirmed, is recovered once and made again and ends SUCCESS; the next read works)
 ''   - Single-Block Read Handed A Byte That Is No Start Token (a raw read given up at a data
 ''     error token is ended with nothing sent and ends E_BAD_RESPONSE, and the next read works;
 ''     one that meets the line held low is waited out and ended)
@@ -123,6 +123,63 @@
 '' what it found, and remounts for the free-count check. That last session latches no
 '' failure, so its unmount leaves the hard-error bit as it finds it.
 ''
+'' THE RECORDING BUILD (-D WIRE_EXPIRY, with exactly one window symbol)
+''
+'' The suite runs as it does, with the bus recorder (isp_bus_monitor's instrument, BUS_INSTRUMENT, its
+'' capture cog on cog 7) armed at the start of the run and triggered where the window's test begins,
+'' to put that window's wire on a log. One window a run:
+''
+''   -D WX_STALL_STOP   the single-block read stall test: triggered as the test opens, the window's
+''                      stamp (mon.mark()) taken just before the stalled read, and the recorder frozen
+''                      as the read's CMD12 stop has been sent and its reply read (id XS, EVENT)
+''   -D WX_FIRST_PROBE  the expired-byte limb of the token-bytes test: triggered as the limb begins,
+''                      the stamp taken just before its first probe's armed read, and the recorder
+''                      frozen as the first CMD0 the driver sends after the stamp has been answered
+''                      or given up on (id XP, EVENT)
+''
+'' The freeze is made by an event and not by a time: the ring holds 245,760 samples, 1.5 ms of an
+'' active bus at 320 MHz, the recovery that follows each of these calls runs at the 400 kHz init
+'' clock (about 77 of its bytes fill the ring), and when it starts depends on the card. The wire
+'' poller (cog 3) waits for the stamp, then reads one driver record until it rises and freezes the
+'' recorder (mon.freeze() from a cog that is not the owner): getTestCmd12StopCount() for
+'' WX_STALL_STOP, and the CMD0 attempts getInitCmdReplies() counts for WX_FIRST_PROBE. A recovery's
+'' start-up adds to that count as each attempt ends, whatever ended it (its reply read, its wait run
+'' out, or its frame never sent); a full init sets it back to 0 first, so the poller follows the
+'' record down and freezes on the first rise above the lowest value it has read. The poller only
+'' reads hub memory, which a cog reads in its own slot, and adds no wait to the driver's path. The
+'' suite cog closes the window after the call (after the whole first probe, its read after included,
+'' for WX_FIRST_PROBE): it stands the poller down and freezes, and a freeze the poller made first is
+'' kept (BY_WATCHER). When the record never rises, the suite cog's freeze is the window's end, and
+'' the ring then holds the last of the call's traffic.
+''
+'' WHAT A WINDOW CAN MISS. The driver counts a stop after the busy wait that follows an R1 of $00,
+'' after the block and the busy wait that follow a start token ($FE) in the reply's place, and at
+'' once after any other reply or none: a card that answers the stalled read's stop $00 and then
+'' holds the line busy for longer than about 1.4 ms has pushed the stop's frame out of the ring by
+'' the freeze. The driver counts a CMD0 attempt as it ends: an attempt that draws no reply waits one
+'' second at the init clock, and the ring then holds the end of that wait and not the frame. The
+'' note the first probe prints (noteInitReplies()) gives the CMD0 attempts across the probe and the
+'' last attempt's reply; when the attempts are 1 that reply is the frozen attempt's, and it tells
+'' the two apart. The window is the limb's first probe only.
+''
+'' After the closing test the suite finishes the recording (mon.finish()) and the instrument prints
+'' the capture's REC CAPTURE, REC READING and REC HEALTH lines and dumps REC META and REC RING
+'' (tools/rec_extract.py); the label's own words (id, row, arm WIREX, hp, speed, rep, win, dt_us) are
+'' the suite's. A window whose stamp was never taken (its test was NOT RUN, or the run ended before
+'' it) prints win=NOT_REACHED and dumps nothing. A recording the instrument refuses prints
+'' win=REFUSED with the status and its text, and dumps nothing; the run is then unrecorded. An
+'' instrument call that returns a status other than 0 also prints a "wire recording:" line naming
+'' it, and a poller that did not stand down when asked prints a line too. The recording memory is
+'' the instrument's own DAT, so a build that does not fit the hub fails to compile. A run whose
+'' suite cog does not finish is adopted, finished and stopped by cog 0 as the observer gives up,
+'' after WIRE_OBSERVE_MS; when the window's stamp had been taken its capture is printed and dumped
+'' all the same, ending at the poller's freeze, or at the finish when the record never rose. The
+'' build adds no test and no check to a healthy run, and every other build is unchanged; a poller
+'' stack that reportWorkerStacks() finds damaged, or a cog 3 that is not free for the poller, is a
+'' scored failure. The build takes -D NEIGHBOUR_56 on the run line, as every recording does, and is
+'' refused with RT_USER_BUILD, with SD_PINS_EXTERNAL (the recorder watches the Edge socket's pins)
+'' and with any SD_TEST_CLK_ symbol.
+''
 '' =================================================================================================
 
 CON
@@ -150,6 +207,8 @@ CON
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
      ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     ' A WIRE_EXPIRY build adds the wire poller on cog 3 and the bus recorder on cog 7; neither
+     ' prints, so the mask is the same.
      DEBUG_COGS      = %0000_0011
 
      ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
@@ -357,11 +416,60 @@ CON
 #endif
 #endif
 
+' The recording build (see THE RECORDING BUILD above): WIRE_EXPIRY takes exactly one window
+' symbol, and each window symbol needs WIRE_EXPIRY.
+#ifdef WX_STALL_STOP
+#define WIRE_WINDOW
+#endif
+#ifdef WX_FIRST_PROBE
+#ifdef WIRE_WINDOW
+#error "WIRE_EXPIRY records one window a run: build one of WX_STALL_STOP and WX_FIRST_PROBE"
+#endif
+#define WIRE_WINDOW
+#endif
+#ifdef WIRE_WINDOW
+#ifndef WIRE_EXPIRY
+#error "WX_STALL_STOP and WX_FIRST_PROBE are the windows of the recording build: add -D WIRE_EXPIRY"
+#endif
+#else
+#ifdef WIRE_EXPIRY
+#error "WIRE_EXPIRY needs exactly one window: add -D WX_STALL_STOP or -D WX_FIRST_PROBE"
+#endif
+#endif
+#ifdef WIRE_EXPIRY
+#ifdef RT_USER_BUILD
+#error "WIRE_EXPIRY cannot build with RT_USER_BUILD: a recording is of the suite as it was run with the stack check, the default build"
+#endif
+#ifdef SD_TEST_CLK_200
+#define WIRE_TEST_CLK
+#elseifdef SD_TEST_CLK_201
+#define WIRE_TEST_CLK
+#elseifdef SD_TEST_CLK_250
+#define WIRE_TEST_CLK
+#elseifdef SD_TEST_CLK_251
+#define WIRE_TEST_CLK
+#elseifdef SD_TEST_CLK_300
+#define WIRE_TEST_CLK
+#elseifdef SD_TEST_CLK_301
+#define WIRE_TEST_CLK
+#elseifdef SD_TEST_CLK_340
+#define WIRE_TEST_CLK
+#endif
+#ifdef WIRE_TEST_CLK
+#error "WIRE_EXPIRY cannot build with an SD_TEST_CLK_ symbol: the recorded runs are read at 320 MHz"
+#endif
+#ifdef SD_PINS_EXTERNAL
+#error "WIRE_EXPIRY cannot build with SD_PINS_EXTERNAL: the bus recorder watches the Edge socket's pins"
+#endif
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+#endif
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
-    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free; a WIRE_EXPIRY build arms it
 
 DAT
 
@@ -550,6 +658,8 @@ healthStatus    LONG    0                       ' the status of the latest cardH
 exBadStops      LONG    0                       ' ended with no CMD12 stop sent
 exBadRaise      LONG    0                       ' ended, with the verdict forged, without the raise and its reason
 exBadRecover    LONG    0                       ' the read after it failed or returned another sector
+exInitNoted     LONG    0                       ' the start-up replies after the limb's first probe have been printed
+exInitTries     LONG    0                       ' getInitCmdReplies()' CMD0 attempts before that probe's armed read
 scratchReadStatus LONG  0
 
 ' Whether remountTrusted() left a volume mounted, for restoreSession(): a session ended and begun again
@@ -635,6 +745,59 @@ DAT { suite cog }
     suite_done      LONG    0
     startStatus     LONG    0                       ' what the suite's first call, initCardOnly(), returned, for the closing test's stop() expectation
 
+#ifdef WIRE_EXPIRY
+CON { recording build }
+
+  ' The recording's number in the transcript, the poller's stack, its requests, and the waits
+  WIRE_SEQ         = 1                          ' the run's one capture
+  WIRE_POLL_STACK_LONGS = 160
+  WIRE_POLL_IDLE   = 0                          ' wirePollReq: no window open; the poller waits
+  WIRE_POLL_GO     = 1                          ' ... the stamp is taken: freeze when the record rises
+  WIRE_POLL_STAND_DOWN = 2                      ' ... the suite cog closes the window: freeze nothing
+  WIRE_TAIL_MAX    = 96                         ' the label's own words, built by wireTail(), with their zero
+  WIRE_JOIN_MS     = 100                        ' the longest wait for the poller to stand down
+  WIRE_DONE_MS     = 1_000                      ' the longest wait for the recorder to finish after its freeze
+  WIRE_OBSERVE_MS  = 540_000                    ' the observer's budget in a recording build: short of the run line's -t (600 s), because cog 0 freezes and dumps when the budget ends
+  WIRE_DT_US       = 0                          ' an event window has no timed offset
+
+DAT { recording build }
+
+#ifdef WX_STALL_STOP
+wireId          BYTE    "XS", 0
+#else
+wireId          BYTE    "XP", 0
+#endif
+wireWin         BYTE    "EVENT", 0
+wireArm         BYTE    "WIREX", 0
+wireTxtDefault  BYTE    "default", 0
+wireTxtHigh     BYTE    "high", 0
+wireTailBuf     BYTE    0[WIRE_TAIL_MAX]        ' the label's own words, built by wireTail()
+
+                ALIGNL
+wireRegistered  LONG    0                       ' the poller's stack was registered with the framework
+wirePollCog     LONG    -1                      ' the cog the poller runs on, -1 when none was started
+wirePollReq     LONG    0                       ' WIRE_POLL_*: written by the suite cog, set back to WIRE_POLL_IDLE by the poller
+wirePollFrom    LONG    0                       ' the record's value as the stamp was taken
+wirePollFroze   LONG    0                       ' the poller froze the recorder
+wirePollLate    LONG    0                       ' the poller did not stand down within WIRE_JOIN_MS
+wireProbeOpen   LONG    0                       ' WX_FIRST_PROBE: the next probe is the window's
+wireArmStatus   LONG    0                       ' arm()'s status
+wireTriggered   LONG    0                       ' trigger() succeeded: the ring records from there
+wireReached     LONG    0                       ' the window's stamp was taken, or the suite cog's freeze closed it
+' The statuses of the calls made inside the window's test, printed by wireFinish() when not 0, so
+' that a print never lands inside the window
+wireTrigStatus  LONG    0                       ' trigger()'s
+wireMarkStatus  LONG    0                       ' mark()'s
+wirePollStatus  LONG    0                       ' the poller's freeze()'s
+wireFreezeStatus LONG   0                       ' the suite cog's freeze()'s
+wireFinishStarted LONG  0                       ' wireFinish() has begun, on either cog, and is not run again
+wireHp          LONG    0                       ' the SPI half-period at the stamp, then as the suite cog closed the window
+wireHigh        LONG    0                       ' high speed was active at the stamp, then as the suite cog closed the window
+
+' The poller's stack, with the guard long registered after it
+wire_poll_stack LONG    0[WIRE_POLL_STACK_LONGS + 1]
+#endif
+
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
 ''
@@ -654,10 +817,21 @@ PUB go() | suiteCog
     utils.declareListedChecks(43, TRAFFIC1_CHECKS, TRAFFIC1_CHECKS, 0, 0)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
-#ifdef RT_USER_BUILD
+#ifdef WIRE_EXPIRY
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, WIRE_OBSERVE_MS, @sd.workerStackState)
+#elseifdef RT_USER_BUILD
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
 #else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
+
+#ifdef WIRE_EXPIRY
+    ' A suite that did not finish (the observer gave up and stopped its cog) never reached its own
+    ' wireFinish(): cog 0 adopts the recording here, which the stopped suite cog owned, and the
+    ' recorder is frozen, dumped and stopped, and the poller stopped, so the log still holds the
+    ' capture. A finish that began on the suite cog and was cut off is not repeated.
+    if suite_done == 0 AND wireFinishStarted == 0
+        wireFinish(0)
 #endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
@@ -696,6 +870,9 @@ PRI runSuiteBody() | status, stopStatus, bCardLost, bWorkerRunning, bWorkerAtSto
 ' @local bWorkerAtStop - The worker's cog was running just before stop() was called
 ' @local expectStop - What stop() is documented to return in that case
 
+#ifdef WIRE_EXPIRY
+    wireStart()
+#endif
 #ifdef SD_INCLUDE_TEST_HOOKS
     utils.declareCardProbe(@sd.probeCardIdle)           ' the card is checked on the wire as each test opens
 #else
@@ -718,6 +895,9 @@ PRI runSuiteBody() | status, stopStatus, bCardLost, bWorkerRunning, bWorkerAtSto
         utils.evaluateSubValue(status, @"unmount(): SUCCESS with the worker running, E_NOT_MOUNTED with none", bWorkerRunning ? sd.SUCCESS : sd.E_NOT_MOUNTED)
         utils.evaluateSubValue(stopStatus, @"stop(): SUCCESS (E_NOT_MOUNTED only after a start refused E_DRIVER_BUSY with no worker running)", expectStop)
         utils.showSubTestResults()
+#ifdef WIRE_EXPIRY
+    wireFinish(1)
+#endif
     suite_done := 1
 
 PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, testSector, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, armSector, locksBefore, locksAfter, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired, bIntact, runState, bExtNameOk, bExtOurs, bTargetOk, stopClus
@@ -2241,7 +2421,7 @@ PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecove
     sd.clearTestErrors()
     testReadBurst(testSector)
 
-PRI testReadBurst(testSector) | status, stopsBefore
+PRI testReadBurst(testSector) | status, stopsBefore, proven, retried, lastReason, bSame, bMadeAgain
 ' The single-block read group: one test, run straight after the multi-block read stall. It only
 ' reads. The group of the read handed a byte that is no start token follows it
 ' (testReadTokenBytes()), under its own health check.
@@ -2255,9 +2435,28 @@ PRI testReadBurst(testSector) | status, stopsBefore
 ' the bound hangs the worker cog in this test: a harness timeout is that driver's signature, and
 ' a reported result is this one's.
 '
+' The armed read has two outcomes the driver documents (setTestForceStreamerStall()): E_TIMEOUT
+' when the end after the teardown is confirmed, and SUCCESS with one recovery proven when it is
+' not, because the card is then recovered and the read made again inside the call, which the
+' one-shot stall lets succeed. The second is accepted in one form only, the one a stop whose reply
+' did not confirm the end takes: one recovery proven, one operation retried, the last recovery
+' called for by CSRN_STOP_UNCONFIRMED, and the buffer holding the sector the control read returned
+' (the buffer is filled with another pattern before the armed read, and the control read's sector
+' is kept in compareBuffer). A SUCCESS with no recovery would be a burst the stall did not starve,
+' and one with two recoveries or another sector's bytes is a read that was not made again as the
+' driver says; each fails the check. So does the driver's other way to the same SUCCESS, which
+' this test does not accept: a stop that draws no reply is left to the status check, and a status
+' check that finds the card still sending calls for the recovery with CSRN_PHASE_UNKNOWN. The
+' stalled-read note line prints the reason, so a failure for that reason alone reads as such.
+'
 ' @param testSector - The suite's scratch sector
 ' @local status - A raw read's status
 ' @local stopsBefore - getTestCmd12StopCount() before the armed read
+' @local proven - getRecoveryCounts() proven count after the armed read (retried alongside)
+' @local retried - its retried count
+' @local lastReason - getLastRecovery()'s reason after the armed read
+' @local bSame - The armed read's buffer holds the sector the control read returned
+' @local bMadeAgain - The armed read returned SUCCESS made again after one recovery for an unconfirmed stop, with that sector
 
     utils.startTestGroup(@grpReadBurst)
 
@@ -2266,15 +2465,32 @@ PRI testReadBurst(testSector) | status, stopsBefore
         return
     utils.startTest(@ttlReadStall)
     utils.setCheckCountPerTest(CHECKS_STALL_READ_ONE)
+#ifdef WX_STALL_STOP
+    wireTrigger()                                                               ' the ring records from here: the window comes after
+#endif
     sd.clearTestErrors()
     status := sd.readSectorRaw(testSector, @readBuffer)
     utils.evaluateSubValue(status, @"control: normal raw read succeeds", sd.SUCCESS)
+    bytemove(@compareBuffer, @readBuffer, BUFFER_SIZE)                          ' the sector, for an armed read that is made again
+    dirtyFill(@readBuffer, BUFFER_SIZE)
     stopsBefore := sd.getTestCmd12StopCount()                                   ' never reset: the armed read's own stops are the difference
     markRecord()
     sd.setTestForceStreamerStall()
+#ifdef WX_STALL_STOP
+    wirePost()                                                                  ' the stamp: the stalled read starts here, and the poller freezes at its stop
+#endif
     status := sd.readSectorRaw(testSector, @readBuffer)
+#ifdef WX_STALL_STOP
+    wireFreeze()                                                                ' the window closes as the stalled read returns, if the poller has not closed it
+#endif
+    proven, _, retried := sd.getRecoveryCounts()
+    lastReason, _, _, _ := sd.getLastRecovery()
+    bSame := utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE)
     noteArmedRead(@"stalled read", status)
-    utils.evaluateSubValue(status, @"armed: stalled streamer yields E_TIMEOUT", sd.E_TIMEOUT)
+    if status == sd.SUCCESS AND NOT bSame
+        utils.note(@"  [stalled read] the armed read returned SUCCESS and its buffer does not hold the control read's sector")
+    bMadeAgain := status == sd.SUCCESS AND proven - markProven == 1 AND retried - markRetried == 1 AND lastReason == sd.CSRN_STOP_UNCONFIRMED AND bSame
+    utils.evaluateSubBool(status == sd.E_TIMEOUT OR bMadeAgain, @"armed: stalled streamer yields E_TIMEOUT, or, its stop unconfirmed, SUCCESS made again after one proven recovery and one retry for CSRN_STOP_UNCONFIRMED, with the control read's sector", true)
     utils.evaluateSubValue(sd.getTestCmd12StopCount() - stopsBefore, @"armed: the read given up in its burst was ended with exactly one CMD12 stop", 1)
     sd.clearTestErrors()
     status := sd.readSectorRaw(testSector, @readBuffer)
@@ -2372,9 +2588,14 @@ PRI expiryLimb(testSector) | tokenCases, crcCases, letThrough, lastFiring
     exBadStops := 0
     exBadRaise := 0
     exBadRecover := 0
+    exInitNoted := FALSE
     tokenCases := 0
     crcCases := 0
     letThrough := 0
+#ifdef WX_FIRST_PROBE
+    wireTrigger()                                                               ' the ring records from here: the window is the first probe's
+    wireProbeOpen := TRUE
+#endif
     repeat while letThrough < EXPIRY_TOKEN_SWEEP AND tokenCases < EXPIRY_TOKEN_CASES
         if readExpiryProbe(testSector, letThrough, FALSE) == 2
             tokenCases++
@@ -2397,7 +2618,7 @@ PRI expiryLimb(testSector) | tokenCases, crcCases, letThrough, lastFiring
     utils.evaluateSubValue(exBadRaise, @"... every such end with its verdict forged unconfirmed was recovered (proven +1) and the read made again (retried +1), reason CSRN_STOP_UNCONFIRMED or CSRN_PHASE_UNKNOWN (ends that were not)", 0)
     utils.evaluateSubValue(exBadRecover, @"... and the read after each returned the control read's sector (reads that did not)", 0)
 
-PRI readExpiryProbe(testSector, letThrough, bForce) : outcome | status, injections, provenBefore, provenAfter, retriedBefore, retriedAfter, lastReason, endBefore, endAfter, stopsBefore, stops, recoverStatus, tokenSeen, state, diag[8]
+PRI readExpiryProbe(testSector, letThrough, bForce) : outcome | status, injections, provenBefore, provenAfter, retriedBefore, retriedAfter, lastReason, endBefore, endAfter, stopsBefore, stops, recoverStatus, bMatch, tokenSeen, state, diag[8]
 ' One raw read of the scratch sector in which the (letThrough + 1)th byte transfer expires, then a read of the
 ' sector to see the card answers. What the expiry fell in is read from what the call did:
 '   0 - the expiry did not fire (letThrough is past every transfer the read makes)
@@ -2412,7 +2633,9 @@ PRI readExpiryProbe(testSector, letThrough, bForce) : outcome | status, injectio
 ' end that was recovered (the byte's kind is told by the unforced probe of the same count), and the
 ' probe adds to exBadRaise what it finds wrong in the recovery. Every probe that ended the card adds
 ' to exBadStops and exBadRecover what it finds wrong. compareBuffer holds the sector the control
-' read returned.
+' read returned. A read after a probe that fails or returns another sector is printed with the
+' probe it followed (the count let through, the forged verdict, the armed status and the outcome),
+' and the limb's first probe prints the driver's start-up records (noteInitReplies()). Notes only.
 '
 ' @param testSector - The suite's scratch sector
 ' @param letThrough - Byte transfers let through before the expiry
@@ -2427,6 +2650,7 @@ PRI readExpiryProbe(testSector, letThrough, bForce) : outcome | status, injectio
 ' @local stopsBefore - getTestCmd12StopCount() before it
 ' @local stops - CMD12 stops it sent
 ' @local recoverStatus - The read after it
+' @local bMatch - That read returned the sector the control read returned
 ' @local tokenSeen - The start token the armed read last took, read straight after it
 ' @local state - cardState()'s state after the armed read
 ' @local diag - debugGetReadSectorDiag()'s eight values
@@ -2438,13 +2662,22 @@ PRI readExpiryProbe(testSector, letThrough, bForce) : outcome | status, injectio
     stopsBefore := sd.getTestCmd12StopCount()
     dirtyFill(@readBuffer, BUFFER_SIZE)
     markRecord()
+    ifnot exInitNoted
+        _, exInitTries, _, _ := sd.getInitCmdReplies()                          ' the limb's first probe: the CMD0 attempts before it
     sd.setTestForceRxExpiry(8, letThrough)
     if bForce
         sd.setTestForceStopUnconfirmed(1)
+#ifdef WX_FIRST_PROBE
+    if wireProbeOpen
+        wirePost()                                                              ' the stamp: the first probe's armed read starts here, and the poller freezes as the first CMD0 after it is counted
+#endif
     status := sd.readSectorRaw(testSector, @readBuffer)
     state, _ := sd.cardState()
     if status == sd.E_CARD_NEEDS_POWER_CYCLE OR state <> sd.CST_READY             ' a probe that left the card in a state is told; the ones that ended it cleanly are many
         noteArmedRead(@"expired byte", status)
+    ifnot exInitNoted                                                           ' the limb's first probe: read before the read after it can start another recovery
+        exInitNoted := TRUE
+        noteInitReplies(letThrough)
     injections := sd.getTestErrorCount()
     sd.debugGetReadSectorDiag(@diag[0], @diag[1], @diag[2], @diag[3], @diag[4], @diag[5], @diag[6], @diag[7])
     tokenSeen := diag[2]                                                        ' read before the recovery read below reads again
@@ -2472,8 +2705,15 @@ PRI readExpiryProbe(testSector, letThrough, bForce) : outcome | status, injectio
         utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
         recoverStatus := sd.readSectorRaw(testSector, @readBuffer)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        if recoverStatus <> sd.SUCCESS OR NOT utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE)
+        bMatch := utils.bytesEqual(@readBuffer, @compareBuffer, BUFFER_SIZE)
+        if recoverStatus <> sd.SUCCESS OR NOT bMatch
             exBadRecover++
+            utils.noteValues6(@"  [read after an expired byte] probe with %u transfers let through, verdict forged %d: armed status %d, outcome %u; the read after it returned %d, the control read's sector %d", letThrough, bForce & 1, status, outcome, recoverStatus, bMatch & 1)
+#ifdef WX_FIRST_PROBE
+    if wireProbeOpen
+        wireProbeOpen := FALSE
+        wireFreeze()                                                            ' the window closes after the first probe and its read after, if the poller has not closed it
+#endif
 
 PRI readExpiryEnd(testSector) : last | lo, hi, mid
 ' The last n for which setTestForceRxExpiry(8, n) still fires on a raw read of the scratch sector,
@@ -2584,6 +2824,34 @@ PRI noteArmedRead(pTag, status) | state, reason, lastReason, stepId, recStatus, 
         sampleStatus, sample := sd.probeCardIdle()
         utils.noteValues3(@"  [%s] the card probe's line sample %w (probe status %d; $FF = released, $1FF = expired)", pTag, sample, sampleStatus)
     noteLastUnconfirmedStop(pTag)
+
+PRI noteInitReplies(letThrough) | cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cmd12Us, lastReason, stepId, recStatus, proven, failed
+' Print, on two lines, where the last recovery ended (getLastRecovery()) and the driver's start-up
+' reply records (getInitCmdReplies(), getInitCmd12Us()), after the limb's first expired-byte probe.
+' Whether that probe ran a start-up at all is read from the first line: the recoveries proven and
+' failed since the probe's markRecord(), and the CMD0 attempts made across it (the count after the
+' probe, less exInitTries). When those are 0, the last recovery and the second line are an earlier
+' start-up's.
+'
+' The driver keeps these records from one full init to the next, and a recovery's start-up adds to
+' them: the CMD0 attempt count is the count since the last full init, the replies word holds the
+' first four attempts since then, and the last reply and the CMD12 reply ahead of CMD0 with its
+' time are the latest start-up's. Those two show whether the card was still sending when the
+' start-up began; the recovery's step is the RIF_* step it ended at (RIF_NONE when it was proven).
+' The start-up's own error code has no getter. Notes only.
+'
+' @param letThrough - The byte transfers the probe let through before its expiry
+' @local cmd12R1 - The start-up's CMD12 reply, with the off-grid record above bit 7 (cmd0Tries, cmd0R1s and cmd0Last alongside)
+' @local cmd12Us - getInitCmd12Us(): how long that CMD12 took
+' @local lastReason - getLastRecovery()'s reason (stepId and recStatus alongside)
+' @local proven - getRecoveryCounts() proven count (failed alongside)
+
+    cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
+    cmd12Us := sd.getInitCmd12Us()
+    lastReason, stepId, recStatus, _ := sd.getLastRecovery()
+    proven, failed, _ := sd.getRecoveryCounts()
+    utils.noteValues7(@"  [first probe, %u let through] across it: recoveries proven %d, failed %d, CMD0 attempts %d; last recovery reason %u step %u status %d", letThrough, proven - markProven, failed - markFailed, cmd0Tries - exInitTries, lastReason, stepId, recStatus)
+    utils.noteValues5(@"  [start-up records] latest: CMD12 reply %x in %d us, last CMD0 reply %d; since the last full init: CMD0 attempts %u, first four replies %x", cmd12R1, cmd12Us, cmd0Last, cmd0Tries, cmd0R1s)
 
 PRI noteLastUnconfirmedStop(pTag) | count, r1, outcome, stops, cap[4], pre[2]
 ' Print the reply of the last CMD12 stop the driver judged unconfirmed (getLastUnconfirmedStop()):
@@ -5173,6 +5441,276 @@ PRI discoverDataSector(fileOffset) : sector | cluster, hop, clusterBytes
       return
     hop--
   sector := geoDataSector + (cluster - SPEC_FIRST_DATA_CLUSTER) * geoSecPerClus + ((fileOffset // clusterBytes) / BUFFER_SIZE)
+
+#ifdef WIRE_EXPIRY
+' ---- the recording build ---------------------------------------------------------------------------
+' Nothing below touches the bus or opens a test, and in a healthy run none of it scores a check; a
+' poller stack found damaged (reportWorkerStacks()) or a cog 3 not free for the poller is a scored
+' failure. The recording is the instrument's (isp_bus_monitor): the suite cog arms it at the start of
+' the run and is its owner, the window's test triggers it, the poller or the suite cog freezes it,
+' and the closing code finishes it, has the instrument print and dump it, and stops it.
+'
+' Arming at the start puts the capture cog on cog 7, and the poller on cog 3, before the driver
+' starts its worker, so the worker takes its cog with both already running. The trigger waits for the
+' window's test because the instrument compares the recording's system-counter stamps only while the
+' time from trigger() to the freeze is shorter than the counter's signed span (6.7 s at 320 MHz).
+
+PRI wireStart()
+' Runs on the suite cog before the first test: arm the recording, register the poller's stack, and
+' start the poller on the first helper cog, where it waits for wirePost(). A recording the
+' instrument refuses is not retried; the suite runs unrecorded and wireFinish() prints the refusal.
+' A cog that is not free is a scored failure of the guard; no poller runs then, and the suite cog
+' closes the window as its call returns.
+
+    wireArmStatus := mon.arm(mon.TRIG_CALLER, 0)
+    ifnot wireArmStatus
+        utils.prepWorkerStacks(@wire_poll_stack, 1, WIRE_POLL_STACK_LONGS)
+        wireRegistered := TRUE
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"wire poller")
+            wirePollCog := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, wirePollBody(), utils.workerStack(@wire_poll_stack, 0, WIRE_POLL_STACK_LONGS)))
+
+PRI wireTrigger()
+' Runs on the suite cog as the window's test, or its limb, begins: the ring records from here.
+
+    ifnot wireArmStatus
+        wireTrigStatus := mon.trigger()
+        wireTriggered := wireTrigStatus == 0
+
+PRI wirePost()
+' Runs on the suite cog just before the call under study: read the record the poller watches, post
+' the poller, and take the window's stamp (mon.mark()). The record is read before the post, so the
+' poller freezes only on a rise the call makes. What the label says of the bus is noted first, and
+' with the stamp taken the window counts as reached, so a call that never returns still leaves a
+' capture for the finish to print.
+
+    if wireTriggered
+        wireSnapshot()
+        wirePollFrom := wirePollValue()
+        if wirePollCog >= 0
+            wirePollReq := WIRE_POLL_GO
+        wireMarkStatus := mon.mark()
+        if wireMarkStatus == 0
+            wireReached := TRUE
+
+PRI wireFreeze()
+' The call under study has returned: stand the poller down, then freeze the recording from the suite
+' cog (mon.freeze()). A freeze the poller made first is kept as the window's end (BY_WATCHER);
+' otherwise this cog's freeze is the end (BY_CALLER).
+
+    ifnot wireTriggered
+        return
+    wireStandDown()
+    wireFreezeStatus := mon.freeze()
+    if wireFreezeStatus == 0
+        wireReached := TRUE
+        wireSnapshot()
+
+PRI wireStandDown() | startMs
+' Withdraw a post still outstanding and wait up to WIRE_JOIN_MS for the poller to set its request
+' back to WIRE_POLL_IDLE, so that a freeze it is making has finished before the suite cog freezes.
+' A poller that does not answer is noted at the finish.
+'
+' @local startMs - getms() as the wait began
+
+    if wirePollReq <> WIRE_POLL_IDLE
+        wirePollReq := WIRE_POLL_STAND_DOWN
+        startMs := getms()
+        repeat while wirePollReq <> WIRE_POLL_IDLE AND getms() - startMs < WIRE_JOIN_MS
+        if wirePollReq <> WIRE_POLL_IDLE
+            wirePollLate := TRUE
+
+PRI wirePollBody() | low, value, bRose
+' The poller, on the first helper cog. It prints nothing and never returns; wireFinish() stops it.
+' For each post it reads the driver's record until the record rises above the lowest value read
+' since the post (wirePollFrom at first), then freezes the recorder (a freeze from a cog that is not
+' the owner, which the instrument takes only while it records); a stand-down that comes first ends
+' the post with no freeze. A record the driver sets back (a full init zeroes its CMD0 attempts) is
+' followed down and is not the event. Either way the poller sets the request back to
+' WIRE_POLL_IDLE last, which is what the suite cog waits for. It reads hub memory only, in its own
+' hub slot, so the driver's cog runs as it would without it.
+'
+' @local low - the lowest value of the record read since the post
+' @local value - the record as last read
+' @local bRose - the record rose above low while the post stood
+
+    repeat
+        repeat while wirePollReq == WIRE_POLL_IDLE
+        if wirePollReq == WIRE_POLL_GO
+            low := wirePollFrom
+            bRose := FALSE
+            repeat while wirePollReq == WIRE_POLL_GO AND NOT bRose
+                value := wirePollValue()
+                bRose := value > low
+                low <#= value
+            if bRose AND wirePollReq == WIRE_POLL_GO
+                wirePollStatus := mon.freeze()
+                wirePollFroze := wirePollStatus == 0
+        wirePollReq := WIRE_POLL_IDLE
+
+PRI wirePollValue() : value
+' The driver record whose rise ends the window. For WX_STALL_STOP, the CMD12 stops sent
+' (getTestCmd12StopCount()): the driver counts a stop after the busy wait that follows an R1 of
+' $00, after the block and the busy wait that follow a start token ($FE) in the reply's place, and
+' at once after any other reply or none. For WX_FIRST_PROBE, the CMD0 attempts made since the last
+' full init (getInitCmdReplies()' cmd0Tries): the driver counts an attempt as it ends, whatever
+' ended it, a recovery's start-up adds to the count, and a full init sets it back to 0 first.
+'
+' @returns value - the record
+
+#ifdef WX_STALL_STOP
+    value := sd.getTestCmd12StopCount()
+#else
+    _, value, _, _ := sd.getInitCmdReplies()
+#endif
+
+PRI wireSnapshot()
+' What the label says of the bus, taken from the driver's hub variables as the stamp is taken and
+' again as the suite cog closes the window. A window the suite cog never closes keeps the stamp's.
+
+    wireHp := wireHpOf(sd.getSPIFrequency())
+    wireHigh := sd.isHighSpeedActive()
+
+PRI wireFinish(bSuiteDone) | status
+' Runs on the suite cog after the closing test, or on cog 0 when the observer stopped a suite that did
+' not finish, and runs once: a second call returns at once. The poller is stood down and stopped
+' first, so nothing freezes the recording while it is finished. Cog 0 then adopts the recording,
+' which the stopped suite cog owned. A recording the window's test never triggered is triggered
+' here, so finish() freezes it at once and the window reads as not reached. The recording is then
+' finished (mon.finish(): the recorder frozen if no window froze it, the readings worked out, and
+' cog 7 and its lock given back), the poller's stack judged, and the capture printed and dumped by
+' the instrument; or, where the recording was refused or the window was never reached, printed with
+' its reason and nothing dumped.
+'
+' stop() is called once on each path. A refused or cut-off recording is stopped before the poller's
+' stack is judged; a finished recording is stopped after it is printed.
+'
+' Every instrument call's status is held: one that is not 0 prints a line with the call, the status
+' and its text through utils.noteValues3(), which does not go through the instrument's output. The
+' calls made inside the window's test are reported here too. Nothing is scored.
+'
+' @param bSuiteDone - 1 when the suite cog runs it at the end of the body, 0 when cog 0 runs it
+' @local status - the first refusal: arm()'s, adopt()'s, trigger()'s or finish()'s; 0 for none
+
+    if wireFinishStarted
+        return
+    wireFinishStarted := TRUE
+    if wirePollCog >= 0
+        wireStandDown()
+        cogstop(wirePollCog)
+    wireHeld(wireArmStatus, @"arm()")
+    wireHeld(wireTrigStatus, @"trigger()")
+    wireHeld(wireMarkStatus, @"mark()")
+    wireHeld(wirePollStatus, @"the poller's freeze()")
+    wireHeld(wireFreezeStatus, @"freeze()")
+    if wirePollLate
+        utils.noteValue(@"  wire recording: the poller did not stand down within %u ms", WIRE_JOIN_MS)
+    status := wireArmStatus
+    if status == 0 AND bSuiteDone == 0
+        status := wireHeld(mon.adopt(), @"adopt()")
+    if status == 0 AND NOT wireTriggered
+        status := wireHeld(mon.trigger(), @"trigger() at the finish")
+    ifnot status
+        status := wireHeld(mon.finish(WIRE_DONE_MS), @"finish()")
+    wireHeld(mon.setOutput(@utils.note), @"setOutput()")
+    wireHeld(mon.setAnchors(@suite_stack, 0, 0), @"setAnchors()")
+    if status
+        wireHeld(mon.stop(), @"stop()")
+    if wireRegistered
+        utils.reportWorkerStacks(@wire_poll_stack, 1, WIRE_POLL_STACK_LONGS)
+    if status
+        wireHeld(mon.printNoCapture(WIRE_SEQ, status, wireTail(FALSE)), @"printNoCapture()")
+        return
+    if wireReached
+        wireHeld(mon.printLabel(WIRE_SEQ, wireTail(TRUE)), @"printLabel()")
+        utils.noteValue(@"  the suite's window, recorded: the poller froze it %d (0: the suite cog's freeze ended it, or the finish when the call did not return)", wirePollFroze & 1)
+        wireHeld(mon.printReading(WIRE_SEQ, -1), @"printReading()")
+        wireHeld(mon.printHealth(WIRE_SEQ), @"printHealth()")
+        wireHeld(mon.dump(WIRE_SEQ, bSuiteDone), @"dump()")
+    else
+        wireHeld(mon.printNoCapture(WIRE_SEQ, 0, wireTail(FALSE)), @"printNoCapture()")
+    wireHeld(mon.stop(), @"stop()")
+
+PRI wireHeld(status, pCall) : held
+' Report an instrument call's status when it is not 0, on a line of its own that does not go
+' through the instrument's output. Nothing is scored.
+'
+' @param status - the call's status
+' @param pCall - the call's name
+' @returns held - the same status
+
+    held := status
+    if status
+        utils.noteValues3(@"  wire recording: %s returned %d: %s", pCall, status, mon.errorText(status))
+
+PRI wireTail(bWin) : pTail | pOut
+' The label's own words, after the instrument's seq, clk and hp_init: "id=<id> row=<id> arm=WIREX
+' hp=<n> speed=<default|high> rep=1 win=EVENT dt_us=0", into wireTailBuf. A label the instrument
+' prints with no capture adds its own win= last, so that one is built without it.
+'
+' @param bWin - TRUE to include this build's win=
+' @returns pTail - wireTailBuf
+' @local pOut - where the next character goes
+
+    pOut := wireText(@wireTailBuf, @"id=")
+    pOut := wireText(pOut, @wireId)
+    pOut := wireText(pOut, @" row=")
+    pOut := wireText(pOut, @wireId)
+    pOut := wireText(pOut, @" arm=")
+    pOut := wireText(pOut, @wireArm)
+    pOut := wireText(pOut, @" hp=")
+    pOut := wireNumber(pOut, wireHp)
+    pOut := wireText(pOut, @" speed=")
+    pOut := wireText(pOut, wireHigh ? @wireTxtHigh : @wireTxtDefault)
+    pOut := wireText(pOut, @" rep=1")
+    if bWin
+        pOut := wireText(pOut, @" win=")
+        pOut := wireText(pOut, @wireWin)
+    pOut := wireText(pOut, @" dt_us=")
+    pOut := wireNumber(pOut, WIRE_DT_US)
+    pTail := @wireTailBuf
+
+PRI wireText(pOut, pText) : pEnd
+' Copy a zero-terminated text to pOut and terminate it there.
+'
+' @param pOut - where the text goes
+' @param pText - the text
+' @returns pEnd - the address of its terminating zero, where the next text goes
+
+    pEnd := pOut + strsize(pText)
+    bytemove(pOut, pText, strsize(pText))
+    BYTE[pEnd] := 0
+
+PRI wireNumber(pOut, value) : pEnd | divisor
+' Write a number as unsigned decimal, with no grouping, and terminate it.
+'
+' @param pOut - where the number goes
+' @param value - the number
+' @returns pEnd - the address of its terminating zero, where the next text goes
+' @local divisor - the place value of the digit being written
+
+    divisor := 1
+    repeat while value +/ divisor >= 10
+        divisor *= 10
+    pEnd := pOut
+    repeat
+        BYTE[pEnd++] := "0" + ((value +/ divisor) +// 10)
+        divisor /= 10
+        if divisor == 0
+            quit
+    BYTE[pEnd] := 0
+
+PRI wireHpOf(hz) : hp
+' The SPI half-period from the driver's frequency, rounded to the nearest whole clock: the driver
+' rounds the frequency up, so plain division would truncate 6.99 to 6 at 320 MHz.
+'
+' @param hz - the SPI frequency, in Hz
+' @returns hp - the half-period in system clocks, 0 for a frequency of 0 or less
+
+    hp := 0
+    if hz > 0
+        hp := (clkfreq + hz) / (hz * 2)
+
+#endif
 
 con { license }
 

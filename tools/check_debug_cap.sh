@@ -730,6 +730,13 @@ else
     # builds once, and a mute mutated build would read as a card fault, not a broken instrument.
     check_file diagnostic-tests/SD_pad_map.spin2 "" "-D PADMAP_MUTATE"
     check_file src/regression-tests/SD_RT_hs_integrity_tests.spin2 "" "-D HSI_MUTATE"
+    # The suites' recording builds, one arm a window: a mute recording build prints no capture, and
+    # the run that was made for the capture is lost.
+    check_file src/regression-tests/SD_RT_crc_validation_tests.spin2 \
+        "-D NEIGHBOUR_56 -D WIRE_34 -D W34_ZERO" "-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT" \
+        "-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT_B" "-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED"
+    check_file src/regression-tests/SD_RT_error_injection_tests.spin2 \
+        "-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_STALL_STOP" "-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_FIRST_PROBE"
     # The shipped benchmark: the catalog pass runs it on every card, in the standard and the
     # high-speed build, and a user runs READ_ONLY on a card that must not be written. A mute arm
     # would print no figure and look like a card that cannot run.

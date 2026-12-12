@@ -3796,7 +3796,7 @@ PRI rewriteHolds(sector, shift) : bHolds | writeStatus, readStatus
     ifnot bHolds
         utils.noteValues2(@"  [range rewritten] the write returned %d and the read %d, and the range does not hold the pattern", writeStatus, readStatus)
 
-PRI testStalledWriteEnd() | sector, bChecking, bPlanted, bOld, writeStatus, errCode, moved, failPath, stops, stopsBefore, endBefore, endAfter, drainBefore, drainAfter, stagedBefore, stagedAfter, drainResult, drainByte, state, reason, bNew, retriedBefore, retriedAfter
+PRI testStalledWriteEnd() | sector, bChecking, bPlanted, bOld, writeStatus, errCode, moved, failPath, stops, stopsBefore, endBefore, endAfter, drainBefore, drainAfter, stagedBefore, stagedAfter, drainResult, drainByte, state, reason, bNew, retriedBefore, retriedAfter, unconfBefore, provenBefore, failedBefore
 ' TEST 28: a multi-block write whose first streamer burst expires. The burst is starved
 ' (setTestForceStreamerStall()), so the card has had a block's clocks and waits for its CRC. The
 ' write ends the card with the end-of-card step for a multi-block write (PH_WRITE_MULTI): the
@@ -3836,6 +3836,7 @@ PRI testStalledWriteEnd() | sector, bChecking, bPlanted, bOld, writeStatus, errC
 ' @local reason - Its reason
 ' @local retriedBefore - getRecoveryCounts() retried count before the write (retriedAfter after)
 ' @local bNew - The range reads back as the second attempt wrote it
+' @local unconfBefore - stopRecordMark()'s counts before the write, for noteStopRecord() (provenBefore and failedBefore alongside)
 
     utils.startTest(@"A multi-block write whose first burst expired ends the card with a wrong CRC, and a CMD12 only where the drain's block was refused (the drain's byte of the data-response form, one end, state READY), is made again, and succeeds")
     utils.setCheckCountPerTest(18)
@@ -3851,6 +3852,7 @@ PRI testStalledWriteEnd() | sector, bChecking, bPlanted, bOld, writeStatus, errC
     stagedBefore, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
     _, _, retriedBefore := sd.getRecoveryCounts()
     stopsBefore := sd.getTestCmd12StopCount()
+    unconfBefore, provenBefore, failedBefore := stopRecordMark()
     sd.setTestForceStreamerStall()                                              ' the next burst, the write's first block
     writeStatus := sd.writeSectorsRaw(sector, 4, @write_buf)
     errCode := sd.ERROR()                                                       ' read BEFORE anything else touches the slot
@@ -3866,6 +3868,7 @@ PRI testStalledWriteEnd() | sector, bChecking, bPlanted, bOld, writeStatus, errC
     sd.clearTestErrors()
     utils.noteValues6(@"  [expired write burst] checking %d: status %d, count %u, ERROR() %d, failure path %u, CMD12 stops %u", bChecking & 1, writeStatus, moved, errCode, failPath, stops)
     utils.noteValues2(@"  [expired write burst] the drain stopped at %b with result %u", drainByte, drainResult)
+    noteStopRecord(unconfBefore, provenBefore, failedBefore)
 
     poisonSectors(@read_buf, OFF_MID, 4, SHIFT_FOLLOW)
     armGuards(BUF_READ)
@@ -3890,6 +3893,53 @@ PRI testStalledWriteEnd() | sector, bChecking, bPlanted, bOld, writeStatus, errC
     utils.evaluateSubBool(bNew, @"the range reads back as the second attempt wrote it, the complemented pattern in all four sectors", true)
     checkFences(OFF_MID, 4)
     utils.showSubTestResults()
+
+PRI stopRecordMark() : unconfStops, proven, failed
+' The counts noteStopRecord() prints as differences, read before the call it is to describe.
+'
+' @returns unconfStops - getLastUnconfirmedStop()'s count of stops not confirmed since start()
+' @returns proven - getRecoveryCounts() proven count
+' @returns failed - Its failed count
+
+    _, _, _, unconfStops := sd.getLastUnconfirmedStop(@cmd12_buf, @cmd12_pre_buf)
+    proven, failed, _ := sd.getRecoveryCounts()
+
+PRI noteStopRecord(unconfBefore, provenBefore, failedBefore) | stopR1, stopResult, capLen, unconfR1, unconfOutcome, unconfStops, recReason, recStep, recStatus, proven, failed
+' Print, on two lines, the driver's stop and recovery records after a call whose end may have
+' needed a recovery. The first line opens with the call's own counts: the stops not confirmed
+' and the recoveries proven and failed during it (the counts after the call, less
+' stopRecordMark()'s before it). The rest of that line is the driver's last-kept replies: what
+' the card answered the last CMD12 stop (getLastCMD12R1() and getLastCMD12Result()) and the last
+' CMD13 (getLastCMD13(): R1 in the high byte, status in the low). The driver keeps those only
+' when a stop or a status check is sent, so after a call that sent none they are an earlier
+' call's. The second line is the driver's last-kept records, which are this call's only where
+' the first line's count for them is above 0: the last stop whose reply did not confirm the end
+' (getLastUnconfirmedStop(): its bytes through R1, its R1 and its outcome) and the last recovery
+' (getLastRecovery(): the reason that called for it, the step it ended at and its status).
+' Together they show whether the stop's reply or the status check after it was what the end
+' could not confirm. Notes only: nothing is scored.
+'
+' @param unconfBefore - stopRecordMark()'s count of unconfirmed stops before the call
+' @param provenBefore - Its proven count
+' @param failedBefore - Its failed count
+' @local stopR1 - getLastCMD12R1()
+' @local stopResult - getLastCMD12Result()
+' @local capLen - getLastUnconfirmedStop()'s bytes through R1
+' @local unconfR1 - Its R1
+' @local unconfOutcome - Its outcome: 0 ok, 1 no R1, 2 R1 error bits, 3 busy timeout
+' @local unconfStops - The stops not confirmed since start()
+' @local recReason - getLastRecovery()'s reason (a CSRN_* value)
+' @local recStep - The RIF_* step it ended at
+' @local recStatus - Its status
+' @local proven - getRecoveryCounts() proven count after the call (failed alongside)
+
+    stopR1 := sd.getLastCMD12R1()
+    stopResult := sd.getLastCMD12Result()
+    capLen, unconfR1, unconfOutcome, unconfStops := sd.getLastUnconfirmedStop(@cmd12_buf, @cmd12_pre_buf)
+    recReason, recStep, recStatus, _ := sd.getLastRecovery()
+    proven, failed, _ := sd.getRecoveryCounts()
+    utils.noteValues6(@"  [stop record] during the write: stops not confirmed %d, recoveries proven %d, failed %d; last CMD12 R1 %b result %u; last CMD13 %w", unconfStops - unconfBefore, proven - provenBefore, failed - failedBefore, stopR1, stopResult, sd.getLastCMD13())
+    utils.noteValues6(@"  [stop record] last kept: unconfirmed stop bytes %u R1 %b outcome %u; recovery reason %u step %u status %d", capLen, unconfR1, unconfOutcome, recReason, recStep, recStatus)
 
 PRI testStalledWriteEndCheckingOff() | sector, bBefore, offStatus, bOff, bPlanted, writeStatus, moved, failPath, stops, stopsBefore, endBefore, endAfter, drainBefore, drainAfter, stagedBefore, stagedAfter, drainResult, drainByte, state, reason, restoreStatus, bRestored, bNew, retriedBefore, retriedAfter
 ' TEST 29: the same write, with the card's CRC checking turned off (setCommandCRCChecking(FALSE)),
