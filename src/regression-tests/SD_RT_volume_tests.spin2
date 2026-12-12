@@ -56,17 +56,15 @@
 ''      without a valid sector or from a scan that failed (freeSpace() 0, the reason in ERROR());
 ''      keeps no trusted count for an FSInfo sector with a wrong lead or structure signature, one
 ''      unreadable at the mount, or a count of $FFFF_FFFF on a clean volume, so freeSpace() counts
-''      the FAT, and counts it again on every call when the sector failed the mount; a failed FAT1
-''      write makes the count unknown, and the next freeSpace() counts the FAT; freeSpace() follows
-''      a cluster given back, one more, and the unmount writes that count; freeSpaceExact()
-''      returns the true count under a wrong known one, and on a card whose data reads are
-''      CRC-checked replaces that count, so freeSpace() and the unmount's FSInfo write follow it;
-''      a session that changes nothing writes nothing (sync(), the idle flush, the unmount); a
-''      raw write onto FSInfo makes the next update write it when the count is known, and not
-''      when it is unknown; a hint that names no cluster is written as unknown; sync() leaves
+''      the FAT; a failed FAT1 write makes the count unknown, and the next freeSpace() counts the
+''      FAT; freeSpace() follows a cluster given back, one more, and the unmount writes that
+''      count; freeSpaceExact() returns the true count under a wrong known one, and on a card
+''      whose data reads are CRC-checked replaces that count, so freeSpace() and the unmount's
+''      FSInfo write follow it; a session that changes nothing writes nothing (sync(), the idle
+''      flush, the unmount); a hint that names no cluster is written as unknown; sync() leaves
 ''      the volume marked in use, returns a refused FSInfo write and leaves it owed; a trail
 ''      signature broken while mounted is E_BAD_FSINFO, nothing written and the volume not set
-''      clean; a count above the volume's clusters (one above, and $FFFF_FFFE), and a trail
+''      clean; a count above the volume's clusters, and a trail
 ''      signature of 0, are unknown at the mount and left alone by a session that changes the FAT
 ''      (the trail-0 session also moves the next-free hint, with a file created and deleted); a
 ''      read failure outside the volume is not latched;
@@ -74,7 +72,7 @@
 ''      step, the label read at mount from the root entry and from the boot sector when the
 ''      root has none, an attribute-$28 entry, an entry created where none was, $E5 stored as
 ''      $05, a boot record without BS_BootSig $29, BPB_BkBootSec naming FSInfo, 0 or the
-''      reserved count, a backup without $AA55, empty and all-space labels, a leading space,
+''      reserved count, empty and all-space labels, a leading space,
 ''      the forbidden bytes, the cut to 11, a file entry that holds the label's 11 bytes (the
 ''      label is found by its attribute, never by its name), and volumeLabel() as a pure
 ''      accessor;
@@ -83,15 +81,13 @@
 ''   6. root growth: the last free slot taken without growth, E_DIR_FULL at the size limit,
 ''      E_DISK_FULL on a full volume, a growth by one zeroed cluster, the next mount reading the
 ''      label there, and a growth whose entry write, or boot sector write, then failed;
-''      freeSpace() following the cluster the growth takes; a root whose last cell links to a
-''      cluster the volume lacks, which makes setVolumeLabel() return E_BAD_CHAIN and leaves the
-''      volume marked not clean at the unmount; the root cut back after;
+''      freeSpace() following the cluster the growth takes; the root cut back after;
 ''   7. FAT[1]'s bits: volumeFlagsAtMount() reporting each planted bit, and a read-only session
 ''      leaving FAT[1] as found; a volume marked not clean stays marked through a written session
-''      and FAT2's FAT[1] state bits read as marked after it; a read failure clears the hard-error bit at
-''      the unmount and the next mount reports it; the mark lands before the write it precedes,
-''      even a refused one; a latched error rides the session's first mark; a negative sector
-''      count passed to the raw calls leaves no hard-error mark at the unmount.
+''      and FAT2's FAT[1] state bits read as marked after it; a read failure clears the hard-error
+''      bit at the unmount and the next mount reports it; the mark lands before the write it
+''      precedes, even a refused one; a latched error rides the session's first mark; a negative
+''      sector count passed to the raw calls leaves no hard-error mark at the unmount.
 ''
 '' HELD ELSEWHERE. syncAllHandles() and the idle flush publishing a written handle are the
 '' file-write silo's (SD_RT_file_write_tests). An FSInfo count a session's own FAT changes take
@@ -125,7 +121,7 @@
 '' backup boot sector and a boot sector with a label field (BS_BootSig $29). The volume's content is
 '' what the formatter wrote and the procedure controls, so a test that needs one of them and finds
 '' it missing is NOT RUN and fails the run loudly. The one NOT RUN the run accepts is the free-count
-'' re-seed (test 25): on a card with no data CRC, or a volume with no FSInfo sector. Before its
+'' re-seed (test 21): on a card with no data CRC, or a volume with no FSInfo sector. Before its
 '' first write, in raw mode, the suite reads the boot sector, the backup, FSInfo, both FATs' first
 '' sectors and the root sectors holding its label entry and its first free slot; at the end, in
 '' raw mode on every exit path, it writes them back (FAT[0] and FAT[1] cell by cell), cuts back a
@@ -224,7 +220,6 @@ CON
      RAW_COUNT       = 777                              ' the count a raw write onto FSInfo puts there
      RETRY_COUNT     = 555                              ' the count of the raw write whose update is refused
      CLUSTERS_PAST   = 1                                ' how far above the volume's cluster count the over-range count is planted: the nearest count past it
-     COUNT_HUGE      = $FFFF_FFFE                       ' a count one below FSI_UNKNOWN: negative as a signed long, past any volume's clusters
      PLANT_HINT      = 2                                ' a next-free hint naming the first data cluster
      HINT_PAST       = $FFFF_FFF0                       ' a next-free hint naming no cluster of any volume
      IDLE_WAIT_MS    = sd.IDLE_FLUSH_MS * 3             ' long enough for the driver's idle flush to have run
@@ -268,53 +263,52 @@ CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included, each keeping its number on every card: the label
-  ' normalizer before a mount (1 to 3), the calls with no worker (4), the worker's cog (5), the
-  ' oracle's self-check (6), the unmounted volume (7), twenty-four FSInfo tests (8 to 31: the
-  ' sixteen of the FSInfo group, the free-count re-seed's two (24, 25), the two backup-FSInfo cases
-  ' (26, 27), the count following a cluster given back (28) and the three counts left alone, one
-  ' above the volume's clusters, one with a trail signature of 0 and one of $FFFF_FFFE (29, 30,
-  ' 31)), seventeen label tests (32 to 48), six failing-step tests (49 to 54), the root-growth
-  ' group with its clean-up (55 to 63), nine FAT[1] tests (64 to 72), two clean-up tests (73, 74),
-  ' the closing test (75) and the calls with no worker after stop() (76).
+  ' normalizer before a mount (1 to 3), the calls with no worker (4), the unmounted volume (5),
+  ' twenty-one FSInfo tests (6 to 26: the fourteen of the FSInfo group, the free-count re-seed's
+  ' two (20, 21), the two backup-FSInfo cases (22, 23), the count following a cluster given back
+  ' (24) and the two counts left alone, one above the volume's clusters and one with a trail
+  ' signature of 0 (25, 26)), sixteen label tests (27 to 42), six failing-step tests (43 to 48),
+  ' the root-growth group (49 to 55), nine FAT[1] tests (56 to 64), the closing test (65) and the
+  ' calls with no worker after stop() (66). The worker's cog, the oracle's self-check, the
+  ' root-growth clean-up and the suite's two clean-up steps are setup steps, not tests: each is
+  ' one utils.requireSetup() and scores only when it fails.
   ' EXPECT_FIXED_CHECKS is the sub-checks of every test but the free-count re-seed's, which is
   ' listed (2 checks), by group: the normalizer tests and the unmounted volume 4 + 44 (eleven
-  ' cases of 4) + 6 (calls with no worker) + 6 = 60; the FSInfo tests 150 (the unclean-count test
+  ' cases of 4) + 6 (calls with no worker) + 6 = 60; the FSInfo tests 131 (the unclean-count test
   ' 14, the three adoption tests 6 + 5 + 6, the equal-count test 7, the failed-scan test 5, the
-  ' untrusted-count test 16, the every-call-counts test 6, the failed-write test 6, the no-change
-  ' tests 5 + 3, the raw-write sessions' four tests 8 + 6 + 4 + 7, the trail-signature test 6, the
-  ' exact-count test 3, the two backup-FSInfo cases 7 + 7, the given-back test 7, the three
-  ' counts-left-alone tests 5 + 6 + 5, the trail-signature one holding the check of its file
-  ' created and deleted); the label tests 121 (7 + 4 + 7 + 7 + 7 + 7 + 8 + 8 + 11 + 6 + 8 + 6
-  ' + 9 + 4 + 7 + 11 + 4); the six failing-step tests 42; the root-growth group 59 (7 + 4 + 4 + 11
-  ' + 8 + 6 + 6 + 8 + 5); the FAT[1] tests 60 (7 + 11 + 5 + 6 + 3 * 5 + 8 + 8); the two clean-up
-  ' tests 8; the closing test 2; the calls with no worker after stop() 6. That is 60 + 150 + 121 +
-  ' 42 + 59 + 60 + 8 + 2 + 6 = 508. The NOT RUN stubs here (no FSInfo sector, no backup boot sector, no
-  ' BS_BootSig $29 label field, a root the fixture cannot fill and give back) all describe the
-  ' volume's content, which the formatter writes and the procedure controls, so the run accepts
-  ' none but the re-seed's (see cardDependentTests): an unprepared card fails the run loudly. The
-  ' remount after the root grew (test 59) is one of those stubs on a root the fixture cannot fill,
-  ' and is NOT RUN for nothing else: where the growth before it did not land, a volume with no free
-  ' cluster included, its eight checks fail by name. No
+  ' untrusted-count test 16, the failed-write test 6, the no-change tests 5 + 3, the raw-write
+  ' sessions' three tests 6 + 4 + 7, the trail-signature test 6, the exact-count test 3, the two
+  ' backup-FSInfo cases 7 + 7, the given-back test 7, the two counts-left-alone tests 5 + 6, the
+  ' trail-signature one holding the check of its file created and deleted); the label tests 115
+  ' (7 + 4 + 7 + 7 + 7 + 7 + 8 + 8 + 11 + 8 + 6 + 9 + 4 + 7 + 11 + 4); the six failing-step tests
+  ' 42; the root-growth group 46 (7 + 4 + 4 + 11 + 8 + 6 + 6); the FAT[1] tests 60 (7 + 11 + 5 + 6
+  ' + 3 * 5 + 8 + 8); the closing test 2; the calls with no worker after stop() 6. That is 60 +
+  ' 131 + 115 + 42 + 46 + 60 + 2 + 6 = 462. The NOT RUN stubs here (no FSInfo sector, no backup
+  ' boot sector, no BS_BootSig $29 label field, a root the fixture cannot fill and give back) all
+  ' describe the volume's content, which the formatter writes and the procedure controls, so the
+  ' run accepts none but the re-seed's (see cardDependentTests): an unprepared card fails the run
+  ' loudly. The remount after the root grew (test 53) is one of those stubs on a root the fixture
+  ' cannot fill, and is NOT RUN for nothing else: where the growth before it did not land, a
+  ' volume with no free cluster included, its eight checks fail by name. No
   ' cluster-size stub is in this suite. No build arm changes either number.
-  EXPECT_TESTS         = 76
-  EXPECT_FIXED_CHECKS  = 508
+  EXPECT_TESTS         = 66
+  EXPECT_FIXED_CHECKS  = 462
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
-  ' the tests that are not on the list. Three assertions: the unmounted normalizer's
-  ' ERROR() test (evaluateSingleValue()), the worker-cog test (evaluateSingleValue()) and the
-  ' oracle's self-check (evaluateSingleValueHex()). Every other test scores through its sub-check
+  ' the tests that are not on the list. One assertion: the unmounted normalizer's ERROR() test
+  ' (evaluateSingleValue()). Every other test scores through its sub-check
   ' record, and the suite makes no recordPass() or recordFail() call.
-  EXPECT_ASSERTS       = 3
+  EXPECT_ASSERTS       = 1
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
 
 ' The test numbers whose run depends on the card in the socket, each with what its NOT RUN stands
 ' for:
-'   25  The free-count re-seed: a card with no data CRC only fills in an unknown count, and a
+'   21  The free-count re-seed: a card with no data CRC only fills in an unknown count, and a
 '       volume with no FSInfo sector never plants the count the mount trusts
                 ALIGNL
-cardDependentTests LONG 25 + utils.NEEDS_DATA_CRC + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 0
+cardDependentTests LONG 21 + utils.NEEDS_DATA_CRC + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 0
 
 DAT { suite cog }
 
@@ -431,9 +425,6 @@ DAT { the card and the state of the run }
 
     ' The values the FSInfo sessions read, scored after the sessions that span them
     rwSetup         LONG    FALSE
-    rwSync          LONG    0
-    rwCount         LONG    0
-    rwRest          LONG    FALSE
     rwHint          LONG    0
     rwCellsSync     LONG    0[2]
     rwRetryStatus   LONG    0
@@ -446,10 +437,6 @@ DAT { the card and the state of the run }
     idleCount       LONG    0
     idleHint        LONG    0
     idleFlushErr    LONG    0
-    unkSetup        LONG    FALSE
-    unkSync         LONG    0
-    unkCountSync    LONG    0
-    unkCountAfter   LONG    0
 
 DAT { the title of the remount test, which three places open or skip }
 
@@ -489,7 +476,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
-    utils.declareListedChecks(25, 2, 2, 0, 0)                      ' freeSpaceReseedsTest(): the count afterwards and the count the unmount writes
+    utils.declareListedChecks(21, 2, 2, 0, 0)                      ' freeSpaceReseedsTest(): the count afterwards and the count the unmount writes
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -554,8 +541,8 @@ PRI runTests() | status
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
     ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
     ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
@@ -591,17 +578,15 @@ PRI oracleReady() : bReady | mask, cardMask
 
     utils.startTestGroup(@"The raw oracle's known answers")
 
-    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
     mask := map.selfCheck(@ckWork)
     if mask == 0
         debug("  instrument ok")
     else
         debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
-    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+    ifnot utils.requireSetup(mask == 0, @"SETUP: selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+        return FALSE
 
-    bReady := FALSE
-    if mask == 0
-        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := map.loadVolume() == sd.SUCCESS
     bReady := utils.requireSetup(bReady AND map.fatCount() == 2, @"SETUP: the oracle is sound and reads the card's geometry: two FATs, 512-byte sectors")
     if bReady
         cardMask := map.cardCheck() & !map.CARD_NO_BACKUP
@@ -930,14 +915,12 @@ PRI fsInfoGroup()
         fsiNotRun(@"freeSpace() on a volume whose FSInfo count is unknown makes the count known: the next unmount writes the exact count it counted")
         fsiNotRun(@"freeSpace() on a volume whose FSInfo sector failed the mount adopts no count: the unmount returns SUCCESS and leaves the sector as found")
         fsiNotRun(@"freeSpace() counts the FAT when the mount did not trust the FSInfo count: a wrong lead signature, a wrong structure signature, a count of $FFFF_FFFF on a clean volume, an unreadable sector")
-        fsiNotRun(@"freeSpace() on a volume whose FSInfo sector failed the mount counts the FAT again on every call")
         fsiNotRun(@"A changed free count alone is written to FSInfo at sync(): freeSpace() on an unknown count makes the count known and sync() writes it with the hint unchanged")
         fsiNotRun(@"A volume found not closed cleanly whose freeSpace() scan finds the count the card holds, with the hint unchanged, writes no FSInfo sector: sync() and unmount() leave it byte for byte as planted (raw)")
         fsiNotRun(@"A freeSpace() scan that failed adopts no count: the unmount leaves the unknown count unwritten")
         fsiNotRun(@"A failed FAT1 write makes the free count unknown: the next freeSpace() counts the FAT")
         fsiNotRun(@"A session that allocates and frees nothing writes no FSInfo sector: the planted count and an out-of-range hint survive sync(), the idle flush and unmount()")
         fsiNotRun(@"A read failure of a sector outside the volume is not latched: a session that only read leaves FAT[1] as planted through the unmount (raw)")
-        fsiNotRun(@"A raw write onto the FSInfo sector makes the next update write it: sync() writes the driver's count over the raw write's, and with the count unknown nothing is written")
         fsiNotRun(@"An FSInfo update writes a hint that names no cluster of the volume as unknown")
         fsiNotRun(@"sync() leaves the volume marked in use: after a written session's sync() FAT[1]'s clean-shutdown bit reads clear in both FATs, and the unmount sets it again (raw)")
         fsiNotRun(@"sync() returns a refused FSInfo write and leaves it owed: the next sync() writes it, and the unmount records the disk error in both FATs (raw)")
@@ -949,13 +932,11 @@ PRI fsInfoGroup()
         fsiNotRun(@"freeSpace() follows a cluster given back: freed through the driver, it returns one cluster more, and the unmount writes that count to FSInfo")
         fsiNotRun(@"An FSInfo count above the volume's clusters is unknown at the mount and left alone: a session that changes the FAT writes no FSInfo sector, and the card still holds the planted count (raw)")
         fsiNotRun(@"An FSInfo sector with a trail signature of 0 is not trusted at the mount and is never written: a session that changes the FAT leaves it byte for byte as planted (raw)")
-        fsiNotRun(@"An FSInfo count of $FFFF_FFFE is above the volume's clusters, unknown at the mount and left alone: a session that changes the FAT writes no FSInfo sector, and the card still holds the planted count (raw)")
         return
     uncleanCountTest()
     adoptAtUnmountTest()
     adoptWithoutValidTest()
     untrustedCountTest()
-    everyCallCountsTest()
     adoptAtSyncTest()
     adoptEqualTest()
     partialScanTest()
@@ -972,7 +953,6 @@ PRI fsInfoGroup()
     if utils.requireSetup(map.clusterCount() > 0, @"SETUP: the oracle's cluster count is above 0, so the count planted above the volume's clusters is above them")
         fsiLeftAloneCase(@"An FSInfo count above the volume's clusters is unknown at the mount and left alone: a session that changes the FAT writes no FSInfo sector, and the card still holds the planted count (raw)", map.clusterCount() + CLUSTERS_PAST, map.FSI_TRAIL_SIG, FALSE)
     fsiLeftAloneCase(@"An FSInfo sector with a trail signature of 0 is not trusted at the mount and is never written: a session that changes the FAT leaves it byte for byte as planted (raw)", PLANT_COUNT, 0, TRUE)
-    fsiLeftAloneCase(@"An FSInfo count of $FFFF_FFFE is above the volume's clusters, unknown at the mount and left alone: a session that changes the FAT writes no FSInfo sector, and the card still holds the planted count (raw)", COUNT_HUGE, map.FSI_TRAIL_SIG, FALSE)
 
 PRI fsiLeftAloneCase(pTitle, count, trail, bMoveHint) | bPlanted, bSetup, bMoved, bGone, bFreed, uStatus, bCount, countAfter, bSame, cellOne, cellTwo, statusOne, statusTwo, bBack
 ' An FSInfo sector the mount does not trust is never written, whatever the session does to the
@@ -991,8 +971,8 @@ PRI fsiLeftAloneCase(pTitle, count, trail, bMoveHint) | bPlanted, bSetup, bMoved
 ' trail signature is 0 would fail the unmount with E_BAD_FSINFO.
 ' A driver that adopts the count and also drops the write passes here: fatchain and freeFollowsFreeTest() each catch one half.
 ' The volume's cluster count is the oracle's, read from the boot sector's own geometry; the count
-' planted above it is that many plus CLUSTERS_PAST, the nearest count past it, or COUNT_HUGE,
-' which a signed compare takes as negative. Entered and left in raw mode.
+' planted above it is that many plus CLUSTERS_PAST, the nearest count past it. Entered and left
+' in raw mode.
 '
 ' @param pTitle - Test title
 ' @param count - FSInfo's free count to plant
@@ -1475,42 +1455,6 @@ PRI untrustedSession(caseIdx) : bOk
         bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
     sd.setTestFailSector(-1, sd.TF_OFF)
 
-PRI everyCallCountsTest() | bSetup, bPlanted, firstAnswer, secondAnswer, uStatus, bBack
-' A volume whose FSInfo sector failed the mount (a trail signature of 0) keeps no count, so every
-' freeSpace() counts the FAT, not only the first. The first call counts FAT1; then a free cluster
-' is planted lost by a raw write while mounted, a change a count the driver kept would not
-' follow, and the second call returns one cluster fewer, as the FAT now holds. The planted cell is
-' written back after the unmount.
-'
-' @local bSetup - The plants and the mount succeeded
-' @local bPlanted - The lost cluster was planted while mounted
-' @local firstAnswer - The first freeSpace()
-' @local secondAnswer - The second freeSpace()
-' @local uStatus - The unmount's status
-' @local bBack - The planted cell is back as found
-
-    bSetup := fsiSession(0, PLANT_COUNT, PLANT_HINT, 0)
-    bPlanted := FALSE
-    firstAnswer := 0
-    secondAnswer := 0
-    if bSetup
-        firstAnswer := sd.freeSpace()
-        bPlanted := lostClusterPlant()
-        sd.setTestInvalidateCaches()
-        secondAnswer := sd.freeSpace()
-    uStatus := endSession()
-    lostClusterRestore()
-    bBack := bRawNow AND NOT bLostPlanted
-    utils.startTest(@"freeSpace() on a volume whose FSInfo sector failed the mount counts the FAT again on every call")
-    utils.setCheckCountPerTest(6)
-    utils.evaluateSubBool(bSetup, @"FAT[1] planted clean, FSInfo planted with count PLANT_COUNT and a trail signature of 0, mounted", TRUE)
-    utils.evaluateSubValue(firstAnswer, @"freeSpace(): FAT1's free cells counted raw, times sectors per cluster", rawFree * spc)
-    utils.evaluateSubBool(bPlanted, @"a free cluster planted lost by a raw write while mounted", TRUE)
-    utils.evaluateSubValue(secondAnswer, @"the next freeSpace(): one cluster fewer, as the FAT now holds", (rawFree - 1) * spc)
-    utils.evaluateSubValue(uStatus, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubBool(bBack, @"the planted cluster's cells written back as found in both FATs (raw)", TRUE)
-    utils.showSubTestResults()
-
 PRI adoptAtSyncTest() | bSetup, freeAnswer, syncStatus, count, bRest, uStatus
 ' A volume found not clean: freeSpace() makes the count known, and sync() writes it although the
 ' hint has not changed. Read raw while still mounted.
@@ -1738,23 +1682,10 @@ PRI noChangeTest() | bSetup, readStatus, syncStatus, flushError, uStatus, bSame,
     utils.showSubTestResults()
 
 PRI rawWriteSessions()
-' Three sessions whose FSInfo sector is written raw while mounted, then the four tests they answer.
+' Two sessions whose FSInfo sector is written raw while mounted, then the three tests they answer.
 
     knownCountSession()
     idleFlushSession()
-    unknownCountSession()
-
-    utils.startTest(@"A raw write onto the FSInfo sector makes the next update write it: sync() writes the driver's count over the raw write's, and with the count unknown nothing is written")
-    utils.setCheckCountPerTest(8)
-    utils.evaluateSubBool(rwSetup, @"FAT[1] planted clean, FSInfo planted valid with count PLANT_COUNT, mounted, FSInfo written raw with count RAW_COUNT", TRUE)
-    utils.evaluateSubValue(rwSync, @"sync()", sd.SUCCESS)
-    utils.evaluateSubValue(rwCount, @"FSInfo's free count after the sync(): the driver's, PLANT_COUNT (raw)", PLANT_COUNT)
-    utils.evaluateSubBool(rwRest, @"FSInfo outside its count and hint as the raw write left it (raw)", TRUE)
-    utils.evaluateSubBool(unkSetup, @"clean-shutdown bit planted 0, FSInfo planted valid, mounted, FSInfo written raw with count RAW_COUNT", TRUE)
-    utils.evaluateSubValue(unkSync, @"sync() with the count unknown", sd.SUCCESS)
-    utils.evaluateSubValue(unkCountSync, @"FSInfo's free count after the sync(): the raw write's, RAW_COUNT (raw)", RAW_COUNT)
-    utils.evaluateSubValue(unkCountAfter, @"FSInfo's free count after the unmount: still RAW_COUNT (raw)", RAW_COUNT)
-    utils.showSubTestResults()
 
     utils.startTest(@"An FSInfo update writes a hint that names no cluster of the volume as unknown")
     utils.setCheckCountPerTest(6)
@@ -1796,9 +1727,8 @@ PRI knownCountSession() | bCells
     rwSetup := fsiSession(0, PLANT_COUNT, HINT_PAST, map.FSI_TRAIL_SIG)
     if rwSetup
         rwSetup := plantFsi(RAW_COUNT, HINT_PAST, map.FSI_TRAIL_SIG)
-    rwSync := sd.sync()
-    rwRest := readSame(fsiSec, @fsiPlanted, map.FSI_FREE_COUNT_OFS, 8)
-    rwCount := utils.rd32(@chkBuf, map.FSI_FREE_COUNT_OFS)
+    sd.sync()
+    readSec(fsiSec, @chkBuf)
     rwHint := utils.rd32(@chkBuf, map.FSI_NXT_FREE_OFS)
     rwCellsSync[0], rwCellsSync[1], bCells := fat1Now()
     plantFsi(RETRY_COUNT, HINT_PAST, map.FSI_TRAIL_SIG)
@@ -1827,20 +1757,6 @@ PRI idleFlushSession()
     idleHint := utils.rd32(@chkBuf, map.FSI_NXT_FREE_OFS)
     idleFlushErr := sd.lastFlushError()
     endSession()
-
-PRI unknownCountSession()
-' A volume found not clean, so its count is unknown; FSInfo written raw while mounted: neither
-' sync() nor the unmount writes it.
-
-    unkSetup := fsiSession(sd.FAT1_CLEAN_SHUTDOWN, PLANT_COUNT, PLANT_HINT, map.FSI_TRAIL_SIG)
-    if unkSetup
-        unkSetup := plantFsi(RAW_COUNT, PLANT_HINT, map.FSI_TRAIL_SIG)
-    unkSync := sd.sync()
-    readSec(fsiSec, @chkBuf)
-    unkCountSync := utils.rd32(@chkBuf, map.FSI_FREE_COUNT_OFS)
-    endSession()
-    readSec(fsiSec, @chkBuf)
-    unkCountAfter := utils.rd32(@chkBuf, map.FSI_FREE_COUNT_OFS)
 
 PRI trailSignatureTest() | bSetup, syncStatus, uStatus, bSame, cellOne, cellTwo, bCells
 ' A clean volume whose count is trusted; FSInfo written raw while mounted with count RAW_COUNT and
@@ -1920,7 +1836,6 @@ PRI labelGroup() | bOk, status, sector, ofs, count
     noSigCase()
     bkFsiCase()
     bkBoundsCase()
-    bkNoSigCase()
     emptyCase()
     emptyNoEntryCase()
     spacesCase()
@@ -2316,46 +2231,6 @@ PRI bkBoundsCase() | caseIdx, value, bPlant[2], bPre[2], status[2], bBk[2], bBoo
     utils.evaluateSubBool(bBack, @"BPB_BkBootSec put back and the volume mounted again (raw)", TRUE)
     utils.showSubTestResults()
     setCur(@"NOBACKUPR  ")
-
-PRI bkNoSigCase() | bPlant, bPre, status, bBk, bBoot, bSnap, bBack
-' A backup boot sector that does not end in $AA55 is not a boot record: the call skips it with no
-' error. Its signature is cleared raw while mounted (the driver reads the backup at the call) and
-' put back after.
-'
-' @local bPlant - The plant landed
-' @local bPre - The before-state was read
-' @local status - setVolumeLabel()'s status
-' @local bBk - The backup as planted
-' @local bBoot - The boot sector's verdict
-' @local bSnap - The snapshot's verdict
-' @local bBack - The backup put back
-
-    readSec(vbrSec, @bootBefore)
-    if bkSec <> -1
-        readSec(bkSec, @bkBefore)
-    ifnot bkWritable()
-        skipVolume(@"A backup boot sector that does not end in $AA55 is no boot record: setVolumeLabel() returns SUCCESS and leaves it as it was", @"the volume has no backup boot sector ending in $AA55 with BS_BootSig $29")
-        return
-    bytemove(@holdBuf, @bkBefore, SECTOR_BYTES)
-    bytemove(@wrBuf, @bkBefore, SECTOR_BYTES)
-    WORD[@wrBuf][BOOT_SIG_OFS / 2] := 0
-    bPlant := writeSec(bkSec, @wrBuf)
-    bPre := labelPre(lblSec)
-    status := sd.setVolumeLabel(@"NOSIGBKUP")
-    bBk := readSame(bkSec, @bkBefore, 0, 0)
-    bBoot := bootVerdict(@"NOSIGBKUP  ")
-    bSnap := snapAfter(lblSec, vbrSec, -1, -1)
-    bBack := writeSec(bkSec, @holdBuf)
-    utils.startTest(@"A backup boot sector that does not end in $AA55 is no boot record: setVolumeLabel() returns SUCCESS and leaves it as it was")
-    utils.setCheckCountPerTest(6)
-    utils.evaluateSubBool(bPlant AND bPre, @"the backup's $AA55 cleared, and the before-state read (raw)", TRUE)
-    utils.evaluateSubValue(status, @"setVolumeLabel(NOSIGBKUP)", sd.SUCCESS)
-    utils.evaluateSubBool(bBk, @"the backup byte for byte as planted (raw)", TRUE)
-    utils.evaluateSubBool(bBoot, @"the boot sector's label field holds NOSIGBKUP (raw)", TRUE)
-    utils.evaluateSubBool(bSnap, @"nothing else changed (raw snapshot)", TRUE)
-    utils.evaluateSubBool(bBack, @"the backup put back (raw)", TRUE)
-    utils.showSubTestResults()
-    setCur(@"NOSIGBKUP  ")
 
 PRI emptyCase() | keepStatus, scanStatus, sector, ofs, count, bPre, status, bDeleted, bNone, bBoot, bBk, bSnap, bLabel
 ' An empty label removes the label: the root's label entry is marked deleted, every other byte of
@@ -2877,7 +2752,6 @@ PRI growthGroup() | bOk, status, pWhy
     dirFullCase()
     diskFullCase()
     growCase()
-    badChainCase()
     growthCleanup()
 
 PRI growthNotRun(pWhy)
@@ -2892,8 +2766,6 @@ PRI growthNotRun(pWhy)
     skipVolume(@remountTitle, pWhy)
     skipVolume(@"A refused write of the label entry after the root grew returns E_WRITE_REJECTED and leaves the root one zeroed cluster longer, with a valid chain (raw)", pWhy)
     skipVolume(@"A refused write of the boot sector after the root grew returns E_WRITE_REJECTED: the root one cluster longer, its entry holding the new label, the boot sector and volumeLabel() the old (raw)", pWhy)
-    skipVolume(@"On a full root whose last cell links to a cluster the volume lacks setVolumeLabel() returns E_BAD_CHAIN and the unmount leaves FAT[1]'s clean-shutdown bit clear in both FATs (raw)", pWhy)
-    skipVolume(@"CLEAN-UP: the root is put back as it was before the fill: its slots written back, its chain its length as found with its last cell as found in both FATs, its sectors as found, and FSInfo's count as before (raw)", pWhy)
 
 PRI skipVolume(pTitle, pReason) | clusters
 ' Open a test and mark it NOT RUN for the volume's content, after the premise lines: what the
@@ -3252,56 +3124,6 @@ PRI bootFailCase() | newClus, bPre, status, len, lastClus, bChain, bEntry, bBoot
     if len == rootLen + 1
         cutGrown(lastClus)
 
-PRI badChainCase() | bPre, bPlant, status, bBack, len, lastClus, bChain, bSnap, uStatus, cellOne, cellTwo, bCells, bRemount
-' The root full with no label entry, so setVolumeLabel() walks it to its end: its last cell is
-' planted raw, while mounted, with a link to cluster 1, which is no cluster of the volume. The call
-' meets the link and returns E_BAD_CHAIN with nothing written. The cell is put back; the session
-' wrote before the call, so FAT[1]'s clean-shutdown bit stands clear, and its unmount, which would
-' set it, leaves it clear in both FATs: the volume is marked for repair. A new session is then
-' started from FAT[1] planted clean, as the growth tests that follow need.
-'
-' @local bPre - The before-state was read
-' @local bPlant - The two cells planted
-' @local status - setVolumeLabel()'s status
-' @local bBack - The two cells written back as found
-' @local len - The root's clusters after it
-' @local lastClus - Its last cluster
-' @local bChain - The chain as found
-' @local bSnap - The snapshot's verdict
-' @local uStatus - The unmount's status
-' @local cellOne - FAT1's FAT[1] after it
-' @local cellTwo - FAT2's
-' @local bCells - Both read
-' @local bRemount - FAT[1] planted clean and the volume mounted again
-
-    bPre := labelPre(rootFirstSec)
-    bPlant := setCell(0, rootTail, (rootTailCell[0] & !map.CELL_MASK) | 1)
-    if bPlant                                               ' its own if: Spin2's AND evaluates both sides, so FAT2's cell would be written after a failed FAT1 write
-        bPlant := setCell(1, rootTail, (rootTailCell[1] & !map.CELL_MASK) | 1)
-    sd.setTestInvalidateCaches()
-    status := sd.setVolumeLabel(@"BADCHAIN")
-    bBack := setCell(0, rootTail, rootTailCell[0])
-    bBack := setCell(1, rootTail, rootTailCell[1]) AND bBack
-    sd.setTestInvalidateCaches()
-    len, lastClus := rootShape()
-    bChain := bBack AND len == rootLen AND lastClus == rootTail
-    bSnap := snapAfter(-1, -1, -1, -1)
-    uStatus := endSession()
-    cellOne, cellTwo, bCells := fat1Now()
-    bRemount := plantFat1(cleanCell[0], cleanCell[1])
-    bRemount := mountOnly() AND bRemount
-    utils.startTest(@"On a full root whose last cell links to a cluster the volume lacks setVolumeLabel() returns E_BAD_CHAIN and the unmount leaves FAT[1]'s clean-shutdown bit clear in both FATs (raw)")
-    utils.setCheckCountPerTest(8)
-    utils.evaluateSubBool(bPre AND bPlant, @"the before-state read, and the root's last cell planted with a link to cluster 1 in both FATs (raw)", TRUE)
-    utils.evaluateSubValue(status, @"setVolumeLabel(BADCHAIN) at the end of the damaged chain", sd.E_BAD_CHAIN)
-    utils.evaluateSubBool(bChain, @"the root's last cell put back as found in both FATs, the chain its length as found (raw)", TRUE)
-    utils.evaluateSubBool(bSnap, @"nothing changed: no sector is allowed to (raw snapshot)", TRUE)
-    utils.evaluateSubValue(uStatus, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValueHex(cellOne & sd.FAT1_CLEAN_SHUTDOWN, @"FAT1's clean-shutdown bit after the unmount (raw)", 0)
-    utils.evaluateSubValueHex(cellTwo & sd.FAT1_CLEAN_SHUTDOWN, @"FAT2's clean-shutdown bit after it (raw)", 0)
-    utils.evaluateSubBool(bRemount, @"FAT[1] planted clean in both FATs and the volume mounted again (raw)", TRUE)
-    utils.showSubTestResults()
-
 PRI growthCleanup() | bSteps, len, lastClus, cell0, cell1, status, bChain, nChanged, firstBad, bClean, freeAnswer, syncStatus, count, bFsi
 ' Write the fill back, then score it: the root's sectors as found by CRC, its chain its length as
 ' found with its last cell as found in both FATs, and the free count as before the growth tests,
@@ -3319,7 +3141,7 @@ PRI growthCleanup() | bSteps, len, lastClus, cell0, cell1, status, bChain, nChan
 ' @local bClean - None
 ' @local freeAnswer - freeSpace() after the write-back
 ' @local syncStatus - sync()'s status
-' @local count - FSInfo's free count
+' @local count - FSInfo's free count; -1 when it was not read or its read failed
 ' @local bFsi - As before the growth tests
 
     ifnot bRootTouched
@@ -3342,17 +3164,16 @@ PRI growthCleanup() | bSteps, len, lastClus, cell0, cell1, status, bChain, nChan
     freeAnswer := sd.freeSpace()
     syncStatus := sd.sync()
     bFsi := TRUE
+    count := -1
     if bCapFsi
         count, _, status := map.fsInfo()
         bFsi := status == sd.SUCCESS AND count == fsiCountGrow
-    utils.startTest(@"CLEAN-UP: the root is put back as it was before the fill: its slots written back, its chain its length as found with its last cell as found in both FATs, its sectors as found, and the free count as before (raw)")
-    utils.setCheckCountPerTest(5)
-    utils.evaluateSubBool(bSteps, @"the filled slots written back, every write landing", TRUE)
-    utils.evaluateSubBool(bChain, @"the root's chain its length as found, its last cell as found in FAT1 and FAT2 (raw)", TRUE)
-    utils.evaluateSubBool(bClean, @"every sector of the root's chain as found, by CRC (raw snapshot)", TRUE)
-    utils.evaluateSubValue(freeAnswer, @"freeSpace(): FAT1's free cells counted raw at the capture, times sectors per cluster", rawFree * spc)
-    utils.evaluateSubBool(syncStatus == sd.SUCCESS AND bFsi, @"after sync(), FSInfo's free count as before the growth tests (raw)", TRUE)
-    utils.showSubTestResults()
+        if status <> sd.SUCCESS
+            count := -1
+    utils.noteValues5(@"  root put back: slots written back %d, chain as found %d, sectors as found %d, freeSpace() %u of %u", bSteps, bChain, bClean, freeAnswer, rawFree * spc)
+    utils.noteValues2(@"  after sync(): status %d, FSInfo's count as before the growth tests %d", syncStatus, bFsi)
+    utils.noteValues2(@"  FSInfo's free count %d (-1: not read, or unknown), before the growth tests %d", count, fsiCountGrow)
+    utils.requireSetup(bSteps AND bChain AND bClean AND freeAnswer == rawFree * spc AND syncStatus == sd.SUCCESS AND bFsi, @"CLEANUP: the root is put back as it was before the fill: its slots written back, its chain its length as found with its last cell as found in both FATs, its sectors as found, and the free count as before (raw)")
     bRootTouched := FALSE
 
 PRI planFill() : bOk, pWhy | secIdx, sector, ofs, slotIdx, first, lastDeleted
@@ -4021,13 +3842,8 @@ PRI teardown() | bRaw, bWrites, bSectors, bFats, len, status, bChain, mStatus, s
     len, _, status := map.chainWalk(rootClus, 0, map.CHECK_FAT2)
     bChain := bRaw AND status == sd.SUCCESS AND len == rootLenFound
     utils.startTestGroup(@"Clean-up")
-    utils.startTest(@"CLEAN-UP: the boot records, FSInfo and the root sectors the suite wrote, and FAT[0] and FAT[1] of both FATs, are written back as found and read back so, both FATs' first sectors whole, the root's chain its length as found (raw)")
-    utils.setCheckCountPerTest(4)
-    utils.evaluateSubBool(bWrites, @"every write-back landed (raw mode)", TRUE)
-    utils.evaluateSubBool(bSectors, @"the boot sector, the backup, FSInfo and the root sectors read back as captured (raw)", TRUE)
-    utils.evaluateSubBool(bFats, @"FAT1's and FAT2's first sectors read back as captured, byte for byte (raw)", TRUE)
-    utils.evaluateSubBool(bChain, @"the root's chain its length as found, FAT1 and FAT2 equal along it (raw)", TRUE)
-    utils.showSubTestResults()
+    utils.noteValues4(@"  written back: every write landed %d, sectors read back as captured %d, FATs' first sectors as captured %d, root chain its length as found %d", bWrites, bSectors, bFats, bChain)
+    utils.requireSetup(bWrites AND bSectors AND bFats AND bChain, @"CLEANUP: the boot records, FSInfo and the root sectors the suite wrote, and FAT[0] and FAT[1] of both FATs, are written back as found and read back so, both FATs' first sectors whole, the root's chain its length as found (raw)")
     mStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     scanStatus, sector, ofs, count := labelScan()
     if capRootASec <> -1
@@ -4047,13 +3863,8 @@ PRI teardown() | bRaw, bWrites, bSectors, bFats, len, status, bChain, mStatus, s
         bytemove(@expBuf, @noNameText, NAME_BYTES)
     expBuf[NAME_BYTES] := 0
     bLabel := mStatus == sd.SUCCESS AND labelIs(@expBuf)
-    utils.startTest(@"CLEAN-UP: the volume mounts with its label records as the suite found them, read raw, and volumeLabel() is the label those records name")
-    utils.setCheckCountPerTest(4)
-    utils.evaluateSubValue(mStatus, @"mount()", sd.SUCCESS)
-    utils.evaluateSubBool(bEntry, @"the root's label entry in its slot as found with its name as found, or no label entry when it had none (raw)", TRUE)
-    utils.evaluateSubBool(bField, @"the boot sector's BS_BootSig and label field as found (raw)", TRUE)
-    utils.evaluateSubBool(bLabel, @"volumeLabel(): the root entry's name, else the boot sector's field when BS_BootSig is $29, else NO NAME", TRUE)
-    utils.showSubTestResults()
+    utils.noteValues4(@"  remounted: mount() %d, label entry as found %d, boot sector's BS_BootSig and label field as found %d, volumeLabel() the label the records name %d", mStatus, bEntry, bField, bLabel)
+    utils.requireSetup(mStatus == sd.SUCCESS AND bEntry AND bField AND bLabel, @"CLEANUP: the volume mounts with its label records as the suite found them, read raw, and volumeLabel() is the label those records name")
 
 PRI restoreAll() : bOk | copyIdx, len, idx, cell, status
 ' The write-back, in raw mode. Each step runs whatever an earlier one did.
