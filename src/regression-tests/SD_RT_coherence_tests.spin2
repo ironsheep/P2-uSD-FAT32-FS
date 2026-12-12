@@ -157,23 +157,22 @@ CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(), counted path by path from the source:
   ' EXPECT_TESTS is every test the suite opens, and EXPECT_FIXED_CHECKS the sub-checks of those
-  ' tests. No test is card-dependent, so the list below is empty.
+  ' tests. No test is card-dependent, so the list below is empty. The worker-cog check and the
+  ' oracle's self-check are setup steps (utils.requireSetup()), which count as no test.
   '
-  '   worker cog (0 checks) + oracle self-check (0) + create variant (7) + delete variant (5)
-  '   + rename variant (6) + four raw rewrites (4 each, 16) + held read handle (6) + reopen after a
-  '   raw write (6) + raw FAT link (6) + closing (2) = 13 tests, 54 checks
+  '   create variant (7) + delete variant (5) + rename variant (6) + four raw rewrites (4 each, 16)
+  '   + held read handle (6) + reopen after a raw write (6) + raw FAT link (6) + closing (2)
+  '   = 11 tests, 54 checks
   '
   ' A test or a check added or removed changes the run's count and fails the run until the number
   ' here is counted again from a transcript.
-  EXPECT_TESTS         = 13
+  EXPECT_TESTS         = 11
   EXPECT_FIXED_CHECKS  = 54
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores
-  ' of the tests that are not card-dependent. The worker-cog test and the oracle's self-check
-  ' score by assertion (one evaluateSingleValue() and one evaluateSingleValueHex()); every other
-  ' test scores through its sub-check record, and the suite makes no recordPass() or recordFail()
-  ' call.
-  EXPECT_ASSERTS       = 2
+  ' of the tests that are not card-dependent. Every test scores through its sub-check record, and
+  ' the suite makes no evaluateSingleValue(), recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
@@ -310,6 +309,8 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 
 PRI runTests() | status
 '' Main entry point for the cache-coherence tests
+''
+'' @local status - The mount's, then readCIDRaw()'s status
 
     debug(" ")
     debug("==============================================")
@@ -322,8 +323,8 @@ PRI runTests() | status
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
     ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
     ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
@@ -348,8 +349,8 @@ PRI runTests() | status
 
 PRI oracleReady() : bReady | mask, cardMask
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
-' geometry and of the card's own records. Every test after this one is NOT RUN when it fails, and the
-' declared run fails.
+' geometry and of the card's own records, each a setup step. A step that fails is a failing test of
+' its own, no test of the groups runs, and the declared run fails.
 '
 ' @returns bReady - TRUE when the self-check holds, the geometry loaded and the card's records agree
 ' @local mask - selfCheck()'s failing check groups
@@ -357,17 +358,15 @@ PRI oracleReady() : bReady | mask, cardMask
 
     utils.startTestGroup(@"The raw oracle's known answers")
 
-    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
     mask := map.selfCheck(@ckWork)
     if mask == 0
         debug[utils.CH_TRACE]("  instrument ok")
     else
         debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
-    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+    ifnot utils.requireSetup(mask == 0, @"SETUP: selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+        return FALSE
 
-    bReady := FALSE
-    if mask == 0
-        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := map.loadVolume() == sd.SUCCESS
     bReady := utils.requireSetup(bReady, @"SETUP: the oracle is sound and reads the card's geometry: 512-byte sectors, FAT32")
     if bReady
         cardMask := map.cardCheck() & !(map.CARD_NO_BACKUP | map.CARD_FSINFO)
@@ -941,7 +940,7 @@ PRI removeFixture(pName) | status
     status := sd.deleteFile(pName)
     if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
         debug("    fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
-    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"CLEAN-UP: a fixture file is removable")
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"CLEANUP: a fixture file is removable")
 
 PRI cleanupItems()
 ' Remove every fixture this suite owns, in the test directory and in the root. Safe to call before
@@ -967,7 +966,7 @@ PRI cleanupItems()
 PRI toRoot()
 ' Return the working directory to the root; a failure is scored by name.
 
-    utils.requireSetup(sd.changeDirectory(@rootPath) == sd.SUCCESS, @"CLEAN-UP: the working directory returns to the root")
+    utils.requireSetup(sd.changeDirectory(@rootPath) == sd.SUCCESS, @"CLEANUP: the working directory returns to the root")
 
 con { license }
 

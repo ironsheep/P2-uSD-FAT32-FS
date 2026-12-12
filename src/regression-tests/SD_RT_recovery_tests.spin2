@@ -218,28 +218,28 @@ bothContent     BYTE    "BEFOREAFTER", 0                ' what the file holds on
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens, a NOT RUN one included: the worker's cog (1), the seek after a failed read (2),
-  ' the failed close (3), the remount after a failed read (4), disk full (5), the fourteen tests of
-  ' the card-state group (6 to 19), the FAT[1] clean-up (20) and the closing test (21).
+  ' suite opens, a NOT RUN one included: the seek after a failed read (1), the failed close (2),
+  ' the remount after a failed read (3), disk full (4), the fourteen tests of the card-state group
+  ' (5 to 18) and the closing test (19). The worker's cog and the FAT[1] clean-up are setup steps,
+  ' not tests.
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: the failed close
   ' (14), disk full (16), the card-state group (5 + 7 + 5 + 8 + 8 + 5 + 3 + 4 + 3 + 4 + 6 + 4 + 7 + 5 = 74)
-  ' and the closing test (2). Tests 2 and 4 need a card whose data CRC is validated, so they are
-  ' card-dependent, and declareListedChecks() gives their 11 and 14 checks in go(). The worker's cog
-  ' and the FAT[1] clean-up score by a single assertion and no checks. No build flag changes either
-  ' number. The numbers are a count of the source, to be confirmed by the first transcript of a run.
-  EXPECT_TESTS         = 21
+  ' and the closing test (2). Tests 1 and 3 need a card whose data CRC is validated, so they are
+  ' card-dependent, and declareListedChecks() gives their 11 and 14 checks in go(). No build flag
+  ' changes either number. The numbers are a count of the source, to be confirmed by the first
+  ' transcript of a run.
+  EXPECT_TESTS         = 19
   EXPECT_FIXED_CHECKS  = 14 + 16 + 74 + 2
 
-  ' What the suite declares to utils.declareScores() in go(), counted from the source: the single
-  ' evaluate*() calls are the worker's cog (1) and the FAT[1] clean-up (1). The suite makes no
-  ' recordPass() or recordFail() call.
-  SCORES_ASSERTS       = 2
+  ' What the suite declares to utils.declareScores() in go(), counted from the source: no single
+  ' evaluate*() call is made, and the suite makes no recordPass() or recordFail() call.
+  SCORES_ASSERTS       = 0
 
 DAT { suite declaration }
 
-' The test numbers whose run depends on the card in the socket: 2 and 4 (a card whose data CRC is not validated)
+' The test numbers whose run depends on the card in the socket: 1 and 3 (a card whose data CRC is not validated)
                 ALIGNL
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 4 + utils.NEEDS_DATA_CRC, 0
+cardDependentTests LONG 1 + utils.NEEDS_DATA_CRC, 3 + utils.NEEDS_DATA_CRC, 0
 
 CON { suite cog }
 
@@ -273,8 +273,8 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
-    utils.declareListedChecks(2, 11, 11, 0, 0)          ' the seek after a failed read, when the card validates its data CRC
-    utils.declareListedChecks(4, 14, 14, 0, 0)          ' the remount after a failed read, likewise
+    utils.declareListedChecks(1, 11, 11, 0, 0)          ' the seek after a failed read, when the card validates its data CRC
+    utils.declareListedChecks(3, 14, 14, 0, 0)          ' the remount after a failed read, likewise
     utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -396,8 +396,8 @@ PRI runTests() | result, bDummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, 
         utils.noteValues4(@"       init replies: cmd12=%d cmd0Tries=%u cmd0R1s=%x cmd0Last=%d", cmd12R1, cmd0Tries, cmd0R1s, cmd0Last)
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
 #ifdef RT_CID_GATE
     ifnot cardMayBeWritten()
@@ -995,7 +995,7 @@ PRI rawFileSector(pName83) : status | entSec, entOfs, size, clus, got
         utils.checkGuard(@readBuffer2_guard, @"readBuffer2 guard")
 
 PRI cleanUpFat1() | bRestored
-' Unmount, put FAT[1] back in each FAT as map.saveFat1() found it, in raw mode, score it, and
+' Unmount, put FAT[1] back in each FAT as map.saveFat1() found it, in raw mode, check it, and
 ' mount the volume again. Does nothing when FAT[1] was not kept.
 '
 ' @local bRestored - Both read back as found
@@ -1005,8 +1005,7 @@ PRI cleanUpFat1() | bRestored
         bRestored := FALSE
         if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
             bRestored := map.restoreFat1()
-        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the file found it, and reads back so (raw)")
-        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+        utils.requireSetup(bRestored, @"CLEANUP: FAT[1] is written back in both FATs as the file found it, and reads back so (raw)")
         sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
 PRI dfNumber(idx)

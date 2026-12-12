@@ -1898,7 +1898,7 @@ SUITES+=(
     # The tier-2 recovery suite, estimated. The last survey run measured 8 s on the 8 GB, before it
     # took a whole-FAT freeSpaceExact() in the disk-full test (about 10 to 14 s on a 64 GB card) and
     # the raw FAT compares over at most DF_CAP_MAX clusters (at most 3,072 raw reads, about 4 s).
-    # Seven tests, two remounts, one exhaustive read failure: about 30 s; 120 s is four times that.
+    # Two remounts and one exhaustive read failure: about 30 s; 120 s is four times that.
     "SD_RT_recovery_tests.spin2:120"
     # The tier-2 mount-interaction suite, estimated. The last survey run measured 55 s on the 8 GB
     # with ten tests; four have since left it (the SPI-ceiling probe, the FSInfo cases). About ten
@@ -1970,12 +1970,14 @@ SUITES+=(
     # two waits of up to one wrap, 80.5 s, plus the restart's settle 18.4 s) 99 s: 160 s; three times is 480 s. It follows
     # file_write, whose calls it uses as fixtures.
     "SD_RT_idle_worker_tests.spin2:480"
-    # The file-read silo, estimated, not yet measured. No whole-FAT scan. About 45 CRC snapshots,
+    # The file-read silo, estimated, not yet measured. The setup counts the whole FAT once, to settle
+    # the volume's free count: about 10 to 14 s on a 64 GB card, about 27 s on the 8 GB card at 8
+    # sectors per cluster. About 45 CRC snapshots,
     # each a sync() and FSInfo, the FATs' first sectors, the root and up to a three-cluster file
     # read twice: at 64 sectors per cluster about 400 raw reads each, at 128 about 800, so 18,000
     # to 36,000 raw reads, 20 to 40 s. The fixtures (up to 128 KB + 1 written once), the raw
     # comparison of every read, the oracle's self-check and the clean-up's directory scans: 20 s.
-    # About 60 s at 128 sectors per cluster; 180 s is three times that.
+    # About 60 s at 128 sectors per cluster, and 75 s with the count; 180 s is more than twice that.
     "SD_RT_read_write_tests.spin2:180"
     # The FAT-maintenance silo, estimated, not yet measured. No whole-FAT scan (one raw count only
     # when an earlier run's FSInfo plant is found). About 25 mount cycles at up to 1.5 s each: 40 s.

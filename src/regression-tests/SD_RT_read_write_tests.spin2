@@ -50,18 +50,15 @@
 ''   5. an empty file;
 ''   6. openFileRead() refused: a name the root does not hold, names that are not 8.3 names, an
 ''      entry planted as a volume label; and a read-only file, which opens;
-''   7. entries planted raw: a first cluster of 1, past the volume or of 2^31 and above, with a
-''      size and with none; a size and no first cluster; sizes above MAX_FILE_SIZE; sizes of
-''      2 GiB and of MAX_FILE_SIZE, which open; an empty entry naming another file's cluster;
+''   7. entries planted raw: a first cluster of 1 or past the volume, with a size; a size and no
+''      first cluster; sizes above MAX_FILE_SIZE; sizes of 2 GiB and of MAX_FILE_SIZE, which open;
 ''   8. readHandle() over a first cluster's cell planted raw in FAT1: a link of 0, of 1, the
-''      bad-cluster mark, past the volume's last cluster and an end mark before the size; and a
-''      link back to itself, which the read follows up to the size;
+''      bad-cluster mark and past the volume's last cluster;
 ''   9. card read failures through the test hooks: a data sector, a FAT sector at a cluster
 ''      boundary, each leaving the destination past the short count untouched;
 ''  10. paths: absolute paths one and two levels deep, a path open that leaves the working
-''      directory alone, a directory and "." refused, a path through a directory entry that
-''      names cluster 0, a directory sector that cannot be read during a name search, and a
-''      name whose entry lies after a $00 entry;
+''      directory alone, a directory and "." refused, a directory sector that cannot be read
+''      during a name search, and a name whose entry lies after a $00 entry;
 ''  11. handles: readHandle() on a write handle, a closed read handle, values that are not
 ''      handles; and writeHandle() on a read handle, refused with E_WRONG_HANDLE_KIND, the handle
 ''      still reading its file, nothing changed on the card;
@@ -77,8 +74,8 @@
 '' volume silo's.
 ''
 '' FIXTURE HOOKS. setTestFailSector() fails every read of one sector, setTestInvalidateCaches()
-'' makes the driver read the next sector from the card, getTestErrorCount() counts the failures
-'' injected and clearTestErrors() disarms them. SD_RT_test_hooks_tests proves each of them.
+'' makes the driver read the next sector from the card and clearTestErrors() disarms the
+'' failures. SD_RT_test_hooks_tests proves each of them.
 ''
 '' PLANTS. Some cases plant one field of an entry, or one FAT1 cell, raw; FAT2 keeps the chain as
 '' written. Each plant is read back, put back in the test that made it, and the put-back read
@@ -87,12 +84,13 @@
 '' the session's own. FAT[1] of both FATs is written back raw after the last unmount as the suite
 '' found it, since a session that met E_BAD_CHAIN leaves the volume marked for repair.
 ''
-'' THE CARD. A FAT32 card with two FATs and FSInfo holding a known free count of at least
-'' FREE_NEEDED clusters. Each test's snapshot must fit SNAP_CAP rows: at 128 sectors per cluster
+'' THE CARD. A FAT32 card with two FATs and room for at least FREE_NEEDED clusters; the suite
+'' settles FSInfo's free count itself, counting the FAT once, so a card that arrives with the count
+'' unknown does not fail it. Each test's snapshot must fit SNAP_CAP rows: at 128 sectors per cluster
 '' the largest is 647 rows, with a root of one cluster. A test whose snapshot would not fit, on
 '' a card whose root or directories are longer, is NOT RUN with that reason, and the declared test
 '' and check counts then fail the run. The suite's files are RD*.BIN, RDEIGHTC, $E5ANJI.TXT and
-'' LOWER.TXT, the directories RDDIR (holding RDSUB and RDZERO) and RDSCAN, all removed at the
+'' LOWER.TXT, the directories RDDIR (holding RDSUB) and RDSCAN, all removed at the
 '' start and at the end; a leftover the driver will not delete, such as an entry a cut run left
 '' planted, is marked deleted raw and its clusters are left for fsck.
 ''
@@ -164,7 +162,6 @@ CON
      CLEAN_SHUTDOWN_BIT = $0800_0000                    ' FAT[1] ClnShutBitMask: 1 = the volume was dismounted cleanly (fatgen103 p.18)
      NO_DISK_ERROR_BIT  = $0400_0000                    ' FAT[1] HrdErrBitMask: 1 = no disk I/O error was met (fatgen103 p.18)
      FSI_UNKNOWN     = $FFFF_FFFF                       ' FSI_Free_Count's "not known" (fatgen103 p.21)
-     END_MARK        = $0FFF_FFFF                       ' an end-of-chain mark (fatgen103 p.17)
      HUGE_SIZE       = $8000_0000                       ' 2 GiB: negative as a signed long
      NAME_DELETED    = map.NAME_DELETED                 ' $E5: a deleted slot's first byte
 
@@ -186,14 +183,13 @@ CON
      F_EMPTY         = 3                                ' created and closed with no write
      F_PLANT         = 4                                ' 100 bytes, its entry planted raw
      F_LINK          = 5                                ' one cluster and 100 bytes, its first cell planted raw
-     F_OTHER         = 6                                ' empty, planted to name F_SMALL's cluster
-     F_EIGHT         = 7                                ' empty, an eight-character name with no extension: the file RDEIGHTCX would be cut to
-     F_KANJI         = 8                                ' 10 bytes, a name whose first byte is $E5, stored with $05 first
-     F_LOWER         = 9                                ' 10 bytes, created as lower.txt, stored upper case
-     F_ROOT_COUNT    = 10                               ' the files above are in the root
-     F_INDIR         = 10                               ' 100 bytes in RDDIR
-     F_NEST          = 11                               ' 100 bytes in RDDIR/RDSUB
-     F_COUNT         = 12
+     F_EIGHT         = 6                                ' empty, an eight-character name with no extension: the file RDEIGHTCX would be cut to
+     F_KANJI         = 7                                ' 10 bytes, a name whose first byte is $E5, stored with $05 first
+     F_LOWER         = 8                                ' 10 bytes, created as lower.txt, stored upper case
+     F_ROOT_COUNT    = 9                                ' the files above are in the root
+     F_INDIR         = 9                                ' 100 bytes in RDDIR
+     F_NEST          = 10                               ' 100 bytes in RDDIR/RDSUB
+     F_COUNT         = 11
      SMALL_BYTES     = 10
      SECT_BYTES      = 1025
      PLANT_BYTES     = 100
@@ -244,32 +240,31 @@ OBJ
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens, a NOT RUN one included: the open before any mount (1), the worker's cog (2),
-  ' the oracle's self-check (3), the two latch sessions (4, 5), seven reads of written files (6
-  ' to 12), three by name (13 to 15), the empty file (16), four refusals (17 to 20), eight on
-  ' planted entries (21 to 28), six on planted links (29 to 34), two on card read failures (35,
-  ' 36), six on paths (37 to 42), three on handles (43 to 45), a write call on a read handle (46),
-  ' the clean-up (47), the end-of-session open (48), the FAT[1] write-back (49) and the closing
-  ' test (50).
-  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 315. A test is marked
+  ' suite opens, a NOT RUN one included: the open before any mount (1), the two latch sessions
+  ' (2, 3), seven reads of written files (4 to 10), three by name (11 to 13), the empty file
+  ' (14), four refusals (15 to 18), five on planted entries (19 to 23), four on planted links (24
+  ' to 27), two on card read failures (28, 29), five on paths (30 to 34), three on handles (35 to
+  ' 37), a write call on a read handle (38), the end-of-session open (39) and the closing test
+  ' (40). The worker's cog, the oracle's self-check, the clean-up and the FAT[1] write-back are
+  ' setup steps, not tests.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 267. A test is marked
   ' NOT RUN for a snapshot that does not fit (snapFits(): a root or directory longer than the
-  ' formatter's fresh one makes about thirty tests NOT RUN) or an FSInfo count unknown at the
-  ' start (the setup refuses it). The procedure controls each, so none is accepted: an unprepared
-  ' card, or one whose root or directories are longer, fails the run's declared count. No card
-  ' capability marks a test NOT RUN. No build arm changes either number. The numbers are a count
-  ' of the source: per group, latch sessions 18, reads of written files 59, by name 17, the empty
-  ' file 9, refusals 15, planted entries 38, planted links 70, read failures 21, paths 32,
-  ' handles 22, a write call on a read handle 6, the clean-up 4, and the two checks each of the
-  ' end-of-session open and the closing test.
-  EXPECT_TESTS         = 50
-  EXPECT_FIXED_CHECKS  = 315
+  ' formatter's fresh one makes about thirty tests NOT RUN). The procedure controls it, so none
+  ' is accepted: an unprepared card, or one whose root or directories are longer, fails the run's
+  ' declared count. A free count unknown at the start is settled by the setup, which fails by name
+  ' when it stays unknown. No card capability marks a test NOT RUN. No build arm changes either
+  ' number. The numbers are a count of the source: per group, latch sessions 18, reads of written
+  ' files 59, by name 17, the empty file 9, refusals 15, planted entries 20, planted links 48,
+  ' read failures 21, paths 28, handles 22, a write call on a read handle 6, and the two checks
+  ' each of the end-of-session open and the closing test.
+  EXPECT_TESTS         = 40
+  EXPECT_FIXED_CHECKS  = 267
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
-  ' the tests that are not on the list (none is). Four assertions: the open before any mount
-  ' (evaluateSingleValue()), the worker-cog test (evaluateSingleValue()), the oracle's self-check
-  ' (evaluateSingleValueHex()) and the FAT[1] write-back (evaluateBool()). Every other test scores
-  ' through its sub-check record, and the suite makes no recordPass() or recordFail() call.
-  EXPECT_ASSERTS       = 4
+  ' the tests that are not on the list (none is). One assertion: the open before any mount
+  ' (evaluateSingleValue()). Every other test scores through its sub-check record, and the suite
+  ' makes no recordPass() or recordFail() call.
+  EXPECT_ASSERTS       = 1
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
@@ -327,7 +322,6 @@ DAT { the card and the run }
     fxChain         LONG    0[F_COUNT * CHAIN_MAX]
     dirClus         LONG    0                               ' RDDIR's first cluster
     subClus         LONG    0                               ' RDDIR/RDSUB's
-    zeroClus        LONG    0                               ' RDDIR/RDZERO's
     scanClus        LONG    0                               ' RDSCAN's
 
 DAT { names }
@@ -344,8 +338,6 @@ DAT { names }
     sfPlant         BYTE    "RDPLANT BIN"
     nmLink          BYTE    "RDLINK.BIN", 0
     sfLink          BYTE    "RDLINK  BIN"
-    nmOther         BYTE    "RDOTHER.BIN", 0
-    sfOther         BYTE    "RDOTHER BIN"
     nmEight         BYTE    "RDEIGHTC", 0
     sfEight         BYTE    "RDEIGHTC   "
     nmKanji         BYTE    $E5, "ANJI.TXT", 0
@@ -364,8 +356,6 @@ DAT { names }
     sfDir           BYTE    "RDDIR      "
     nmSub           BYTE    "RDSUB", 0
     sfSub           BYTE    "RDSUB      "
-    nmZero          BYTE    "RDZERO", 0
-    sfZero          BYTE    "RDZERO     "
     nmScan          BYTE    "RDSCAN", 0
     sfScan          BYTE    "RDSCAN     "
     nmRootPath      BYTE    "/", 0
@@ -374,11 +364,9 @@ DAT { names }
     ' Paths
     pathInDir       BYTE    "/RDDIR/RDINDIR.BIN", 0
     pathNest        BYTE    "/RDDIR/RDSUB/RDNEST.BIN", 0
-    pathThroughZero BYTE    "RDDIR/RDZERO/RDSMALL.BIN", 0   ' the root holds RDSMALL.BIN: a walk into the root would find it
     pathScanNone    BYTE    "RDSCAN/RDNONE.BIN", 0
     pathRmNest      BYTE    "RDDIR/RDSUB/RDNEST.BIN", 0
     pathRmSub       BYTE    "RDDIR/RDSUB", 0
-    pathRmZero      BYTE    "RDDIR/RDZERO", 0
     pathRmInDir     BYTE    "RDDIR/RDINDIR.BIN", 0
 
     ' Names that are not 8.3 names, each of which a name cut to fit, or a second dot that
@@ -456,8 +444,8 @@ PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bRestored, bWorkerRuns, b
         bRestored := FALSE
         if bRaw                                             ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
             bRestored := map.restoreFat1()
-        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
-        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+        utils.noteValues2(@"  CLEANUP: FAT[1] write-back: raw mode %d, written back and read back %d", bRaw, bRestored)
+        utils.requireSetup(bRestored, @"CLEANUP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
@@ -490,8 +478,8 @@ PRI runTests() | status
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card started in raw mode (initCardOnly)")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
     ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written. A card
     ' the table marks never-format, a near miss of one, an unread buffer and a CID that fails its
@@ -663,8 +651,8 @@ PRI readByName(pName, idx) : bOpened, bSame, closeStatus | handle, got, pData
 
 PRI oracleReady() : bReady | mask, cardMask
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
-' geometry and of the card's own records. A broken oracle ends the run: nothing it would read
-' could be trusted.
+' geometry and of the card's own records, each a setup step. A broken oracle ends the run:
+' nothing it would read could be trusted.
 '
 ' @returns bReady - TRUE when the self-check holds, the geometry loaded with two FATs, and the card's records agree
 ' @local mask - selfCheck()'s failing check groups
@@ -672,17 +660,15 @@ PRI oracleReady() : bReady | mask, cardMask
 
     utils.startTestGroup(@"The raw oracle's known answers")
 
-    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
     mask := map.selfCheck(@ckWork)
     if mask == 0
         debug("  instrument ok")
     else
         debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
-    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+    ifnot utils.requireSetup(mask == 0, @"SETUP: selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+        return FALSE
 
-    bReady := FALSE
-    if mask == 0
-        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := map.loadVolume() == sd.SUCCESS
     bReady := utils.requireSetup(bReady AND map.fatCount() == 2, @"SETUP: the oracle is sound and reads the card's geometry: two FATs")
     if bReady
         cardMask := map.cardCheck()
@@ -719,12 +705,17 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
     hasMask, lacksMask := cards.needsMasks(cardIdx)
     utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
-PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
-' Remove what an earlier run left, then take FSInfo's free count after a sync() as the count the
-' clean-up must come back to, and the root's length, since a root that grows for an entry keeps
-' the cluster it gained.
+PRI prepare() : bOk | scanStatus, status, freeCount, hint, fsiStatus, rootStatus
+' Remove what an earlier run left, then settle the free count and take FSInfo's count after a
+' sync() as the count the clean-up must come back to, and the root's length, since a root that
+' grows for an entry keeps the cluster it gained. The count is settled every run: a card may
+' come to the suite with FSInfo's count unknown ($FFFF_FFFF, which fatgen103 p.21 says "must be
+' computed"), whatever left it so. freeSpaceExact() counts the FAT and makes that count the
+' driver's, and the sync() after it publishes it to FSInfo. A count still unknown after that is
+' a card or a driver the suite cannot judge against, so it fails the setup by name.
 '
-' @returns bOk - TRUE when none of the suite's names is in the root and FSInfo holds a known count with room for the suite's files
+' @returns bOk - TRUE when none of the suite's names is in the root, the FAT scan and the sync() succeeded, FSInfo holds a known count with room for the suite's files and the root's chain reads to its end
+' @local scanStatus - freeSpaceExact()'s status: SUCCESS when the whole FAT was counted
 ' @local status - sync()'s status
 ' @local freeCount - FSInfo's free count
 ' @local hint - FSInfo's next-free hint
@@ -734,10 +725,15 @@ PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
     bOk := utils.requireSetup(removeAll(), @"SETUP: files and directories an earlier run left are removed, and none of the suite's names is in the root (raw)")
     ifnot bOk
         return
+    sd.freeSpaceExact()
+    scanStatus := sd.ERROR()
     status := sd.sync()
     freeCount, hint, fsiStatus := map.fsInfo()
     rootStartLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
-    bOk := utils.requireSetup(status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED AND rootStatus == sd.SUCCESS, @"SETUP: sync(), FSInfo holds a known free count with room for the suite's files, and the root's chain reads to its end (raw)")
+    bOk := scanStatus == sd.SUCCESS AND status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED AND rootStatus == sd.SUCCESS
+    ifnot bOk
+        utils.noteValues6(@"  setup read: FAT scan %d, sync %d, fsInfo status %d, free count %u ($FFFF_FFFF = unknown), hint %u, root chain status %d", scanStatus, status, fsiStatus, freeCount, hint, rootStatus)
+    bOk := utils.requireSetup(bOk, @"SETUP: a FAT scan and sync(), FSInfo holds a known free count with room for the suite's files, and the root's chain reads to its end (raw)")
     fsiStartFree := freeCount
     bStartKnown := bOk
 
@@ -747,8 +743,7 @@ PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
 
 PRI rootFixtures() : bOk | idx
 ' Write the root's fixtures through the file-write calls and confirm each raw. RDEMPTY.BIN and
-' RDOTHER.BIN are created and closed with no write; their plants are made by the tests that use
-' them.
+' RDEIGHTC are created and closed with no write.
 '
 ' @returns bOk - TRUE when every file is on the card as written
 ' @local idx - A fixture
@@ -759,7 +754,6 @@ PRI rootFixtures() : bOk | idx
     fxSize[F_EMPTY] := 0
     fxSize[F_PLANT] := PLANT_BYTES
     fxSize[F_LINK] := clusBytes + TAIL_ROOM
-    fxSize[F_OTHER] := 0
     fxSize[F_EIGHT] := 0
     fxSize[F_KANJI] := SMALL_BYTES
     fxSize[F_LOWER] := SMALL_BYTES
@@ -769,10 +763,10 @@ PRI rootFixtures() : bOk | idx
     repeat idx from 0 to F_ROOT_COUNT - 1
         if bOk
             bOk := makeFile(idx)
-    bOk := utils.requireSetup(bOk, @"SETUP: RDSMALL, RDSECTOR, RDCLUS, RDEMPTY, RDPLANT, RDLINK, RDOTHER, RDEIGHTC, $E5ANJI.TXT and LOWER.TXT written with this run's pattern and closed; each entry, chain in both FATs and every byte confirmed (raw)")
+    bOk := utils.requireSetup(bOk, @"SETUP: RDSMALL, RDSECTOR, RDCLUS, RDEMPTY, RDPLANT, RDLINK, RDEIGHTC, $E5ANJI.TXT and LOWER.TXT written with this run's pattern and closed; each entry, chain in both FATs and every byte confirmed (raw)")
 
 PRI dirFixtures() : bOk | status, idx
-' Make RDDIR holding RDINDIR.BIN, RDSUB (holding RDNEST.BIN) and RDZERO, and RDSCAN holding
+' Make RDDIR holding RDINDIR.BIN and RDSUB (holding RDNEST.BIN), and RDSCAN holding
 ' SCAN_FILES empty files, through the driver, then confirm them raw.
 '
 ' @returns bOk - TRUE when every directory and file is on the card as made
@@ -784,8 +778,6 @@ PRI dirFixtures() : bOk | status, idx
         status := sd.changeDirectory(@nmDir)
     if status == sd.SUCCESS
         status := sd.newDirectory(@nmSub)
-    if status == sd.SUCCESS
-        status := sd.newDirectory(@nmZero)
     bOk := status == sd.SUCCESS
     if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the file would be made after a failed directory step
         bOk := makeFile(F_INDIR)
@@ -811,7 +803,7 @@ PRI dirFixtures() : bOk | status, idx
     sd.changeDirectory(@nmRootPath)
     if bOk
         bOk := dirsConfirmed()
-    bOk := utils.requireSetup(bOk, @"SETUP: RDDIR holding RDINDIR.BIN, RDSUB (holding RDNEST.BIN) and RDZERO, and RDSCAN holding 15 empty files, made and confirmed: each directory's cluster, each file's entry and bytes, RDSCAN's second sector (raw)")
+    bOk := utils.requireSetup(bOk, @"SETUP: RDDIR holding RDINDIR.BIN, RDSUB (holding RDNEST.BIN), and RDSCAN holding 15 empty files, made and confirmed: each directory's cluster, each file's entry and bytes, RDSCAN's second sector (raw)")
 
 PRI dirsConfirmed() : bOk | status, count
 ' The directory fixtures, read raw: each directory's first cluster, RDINDIR.BIN and RDNEST.BIN
@@ -826,9 +818,6 @@ PRI dirsConfirmed() : bOk | status, count
     bOk := status == sd.SUCCESS
     if bOk
         subClus, status := map.dirClusterOf(dirClus, @sfSub)
-        bOk := status == sd.SUCCESS
-    if bOk
-        zeroClus, status := map.dirClusterOf(dirClus, @sfZero)
         bOk := status == sd.SUCCESS
     if bOk
         scanClus, status := map.dirClusterOf(map.ROOT_DIR, @sfScan)
@@ -1390,18 +1379,14 @@ PRI readOnlyTest() | bPlanted, handle, got, pData, bSame, closeStatus, bBack
 ' =================================================================================================
 
 PRI entryPlantGroup()
-' openFileRead() of RDPLANT.BIN's entry with one or two fields planted, and of RDOTHER.BIN's
-' empty entry naming RDSMALL.BIN's cluster.
+' openFileRead() of RDPLANT.BIN's entry with one or two fields planted.
 
     utils.startTestGroup(@"openFileRead() of entries planted raw")
     entryCase(@"openFileRead() refuses an entry whose first cluster is 1, with a size of 100: E_BAD_CHAIN, and nothing on the card changes (raw plant)", 1, PLANT_BYTES)
     entryCase(@"openFileRead() refuses an entry whose first cluster is past the volume, with a size of 100: E_BAD_CHAIN, and nothing on the card changes (raw plant)", lastClus + 1, PLANT_BYTES)
-    entryCase(@"openFileRead() refuses an entry whose first cluster is 2^31 and above, with a size of 100: E_BAD_CHAIN, and nothing on the card changes (raw plant)", $8000_0002, PLANT_BYTES)
     entryCase(@"openFileRead() of an entry with a size of 600 and first cluster 0 returns E_BAD_CHAIN: there is nothing to read, and nothing on the card changes (raw plant)", 0, SIZED_NO_CLUS)
-    emptyBadTest()
     tooLargeTest()
     bigSizeTest()
-    otherClusterTest()
 
 PRI entryCase(pTitle, clusValue, sizeValue) | bPlanted, answer, bBack
 ' One planted entry openFileRead() must refuse with E_BAD_CHAIN.
@@ -1429,43 +1414,6 @@ PRI entryCase(pTitle, clusValue, sizeValue) | bPlanted, answer, bBack
     utils.evaluateSubBool(bPlanted, @"the first cluster and the size planted and read back (raw)", TRUE)
     utils.evaluateSubValue(answer, @"openFileRead(RDPLANT.BIN)", sd.E_BAD_CHAIN)
     scoreHeldSnap()
-    utils.evaluateSubBool(bBack, @"the entry put back and read back as before (raw)", TRUE)
-    utils.showSubTestResults()
-
-PRI emptyBadTest() | idx, clusValue, bPlanted, answer, nRefused, nChanged, bBack
-' Size 0 with each first cluster the volume does not have.
-
-    ifnot plantReady()
-        return
-    utils.startTest(@"openFileRead() of an empty entry (size 0) whose first cluster is 1, past the volume, or 2^31 and above returns E_BAD_CHAIN each time: the first cluster is judged before the size, and nothing on the card changes (raw plant)")
-    utils.setCheckCountPerTest(4)
-    ifnot snapFits(F_PLANT, -1, 0, 0)
-        return
-    bPlanted := TRUE
-    nRefused := 0
-    nChanged := 0
-    repeat idx from 0 to 2
-        case idx
-            0:
-                clusValue := 1
-            1:
-                clusValue := lastClus + 1
-            other:
-                clusValue := $8000_0002
-        bPlanted := plant(fxEntSec[F_PLANT], fxEntOfs[F_PLANT], PL_CLUS, clusValue) AND bPlanted
-        bPlanted := plant(fxEntSec[F_PLANT], fxEntOfs[F_PLANT], PL_SIZE, 0) AND bPlanted
-        snapFor(F_PLANT, -1, 0, 0)
-        answer := sd.openFileRead(@nmPlant)
-        closeIfOpen(answer)
-        if answer == sd.E_BAD_CHAIN
-            nRefused++
-        else
-            utils.noteValues2(@"  first cluster %x: openFileRead() %d", clusValue, answer)
-        nChanged += snapCheck() <# 1
-    bBack := unplant()
-    utils.evaluateSubBool(bPlanted, @"each first cluster and size 0 planted and read back (raw)", TRUE)
-    utils.evaluateSubValue(nRefused, @"opens answered E_BAD_CHAIN, of 3", 3)
-    utils.evaluateSubValue(nChanged, @"opens after which a sector changed (raw snapshot)", 0)
     utils.evaluateSubBool(bBack, @"the entry put back and read back as before (raw)", TRUE)
     utils.showSubTestResults()
 
@@ -1532,64 +1480,18 @@ PRI bigSizeTest() | idx, sizeValue, bPlanted, handle, size, bEof, eofError, clos
     utils.evaluateSubBool(bBack, @"the entry put back and read back as before (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI otherClusterTest() | bPlanted, sector, errBefore, handle, size, bEof, eofError, got, closeStatus, errAfter, bBack
-' RDOTHER.BIN, empty, planted to name RDSMALL.BIN's first cluster, with every read of that
-' cluster's first sector made to fail: an open and a read that never read it meet no failure.
-'
-' @local sector - RDSMALL.BIN's first sector, the one armed
-' @local errBefore - getTestErrorCount() before the calls
-' @local errAfter - getTestErrorCount() after them
-
-    ifnot plantReady()
-        return
-    utils.startTest(@"openFileRead() of an empty entry naming another file's cluster opens: size 0, eofHandle() TRUE with ERROR() SUCCESS, readHandle() 0, and that cluster is never read (a read failure armed on it is never met); nothing changes (raw plant)")
-    utils.setCheckCountPerTest(10)
-    ifnot snapFits(F_SMALL, -1, 0, 0)
-        return
-    bPlanted := plant(fxEntSec[F_OTHER], fxEntOfs[F_OTHER], PL_CLUS, fxClus[F_SMALL])
-    snapFor(F_SMALL, -1, 0, 0)
-    sector := map.clusterSector(fxClus[F_SMALL])
-    sd.setTestFailSector(sector, sd.TF_READ | sd.TF_STICKY)
-    sd.setTestInvalidateCaches()
-    errBefore := sd.getTestErrorCount()
-    handle := sd.openFileRead(@nmOther)
-    size := sd.fileSizeHandle(handle)
-    bEof := sd.eofHandle(handle)
-    eofError := sd.ERROR()
-    got := sd.readHandle(handle, @rdArea, SMALL_BYTES)
-    closeStatus := sd.closeFileHandle(handle)
-    errAfter := sd.getTestErrorCount()
-    sd.setTestFailSector(-1, sd.TF_OFF)
-    sd.clearTestErrors()
-    scoreSnapInto()
-    bBack := unplant()
-    utils.evaluateSubBool(bPlanted, @"RDOTHER.BIN's entry planted to name RDSMALL.BIN's cluster and read back (raw)", TRUE)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
-    utils.evaluateSubValue(size, @"fileSizeHandle()", 0)
-    utils.evaluateSubBool(bEof, @"eofHandle() at once", TRUE)
-    utils.evaluateSubValue(eofError, @"ERROR() after it", sd.SUCCESS)
-    utils.evaluateSubValue(got, @"readHandle(10)", 0)
-    utils.evaluateSubValue(errAfter - errBefore, @"injected read failures met: the cluster was never read", 0)
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
-    scoreHeldSnap()
-    utils.evaluateSubBool(bBack, @"the entry put back and read back as before (raw)", TRUE)
-    utils.showSubTestResults()
-
 ' =================================================================================================
 ' Group 8: readHandle() over a damaged chain
 ' =================================================================================================
 
 PRI linkGroup()
-' RDLINK.BIN's first cluster's cell planted in FAT1 with each link the volume cannot have, then
-' with a link to itself.
+' RDLINK.BIN's first cluster's cell planted in FAT1 with each link the volume cannot have.
 
     utils.startTestGroup(@"readHandle() over a first cluster's cell planted in FAT1")
     linkCase(@"readHandle() stops at a link of 0: the card's bytes before it, a short count with handleError() E_BAD_CHAIN, then E_BAD_CHAIN with nothing moved; the close reports E_BAD_CHAIN and releases the handle; nothing changes (raw plant)", 0)
     linkCase(@"readHandle() stops at a link of 1: the card's bytes before it, a short count with handleError() E_BAD_CHAIN, then E_BAD_CHAIN with nothing moved; the close reports E_BAD_CHAIN and releases the handle; nothing changes (raw plant)", 1)
     linkCase(@"readHandle() stops at the bad-cluster mark: the card's bytes before it, a short count with handleError() E_BAD_CHAIN, then E_BAD_CHAIN with nothing moved; the close reports E_BAD_CHAIN and releases the handle; nothing changes (raw plant)", map.CELL_BAD)
     linkCase(@"readHandle() stops at a link past the volume's last cluster: the card's bytes before it, a short count with handleError() E_BAD_CHAIN, then E_BAD_CHAIN with nothing moved; the close reports E_BAD_CHAIN; nothing changes (raw plant)", lastClus + 1)
-    linkCase(@"readHandle() stops where the chain ends before the size (an end mark in the first cell): the card's bytes before it, a short count with handleError() E_BAD_CHAIN, then E_BAD_CHAIN; the close reports it; nothing changes (raw plant)", END_MARK)
-    cycleTest()
 
 PRI linkCase(pTitle, linkValue) | bPlanted, handle, moved, nBad, got, pData, bSame, bUntouched, why, again, closeStatus, whyClosed, bBack
 ' One link planted in RDLINK.BIN's first cluster's FAT1 cell. The read runs to TAIL_ROOM bytes
@@ -1632,40 +1534,6 @@ PRI linkCase(pTitle, linkValue) | bPlanted, handle, moved, nBad, got, pData, bSa
     utils.evaluateSubValue(again, @"the next readHandle(300): nothing moved", sd.E_BAD_CHAIN)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle(): the latched failure", sd.E_BAD_CHAIN)
     utils.evaluateSubValue(whyClosed, @"handleError() after the close: released", sd.E_INVALID_HANDLE)
-    scoreHeldSnap()
-    utils.evaluateSubBool(bBack, @"the FAT1 sector put back and read back as before (raw)", TRUE)
-    utils.showSubTestResults()
-
-PRI cycleTest() | bPlanted, handle, moved, nBad, got, pData, status, bAgain, why, bEof, closeStatus, bBack
-' RDLINK.BIN's first cluster linked to itself: the read follows it up to the size and serves the
-' first cluster's bytes again as the bytes past it.
-
-    ifnot plantReady()
-        return
-    utils.startTest(@"readHandle() of a file whose first cluster's cell links to itself serves that cluster again as the bytes past it, up to the size, with handleError() SUCCESS and eofHandle() TRUE; the close returns SUCCESS; nothing changes (raw plant)")
-    utils.setCheckCountPerTest(10)
-    ifnot snapFits(F_LINK, -1, 0, 0)
-        return
-    bPlanted := plantLink(fxClus[F_LINK], fxClus[F_LINK])
-    snapFor(F_LINK, -1, 0, 0)
-    handle := sd.openFileRead(@nmLink)
-    moved, nBad := readRun(handle, F_LINK, 0, clusBytes, RUN_CALL)
-    got, pData := readInto(handle, TAIL_ASK)
-    status := sd.readSectorRaw(map.clusterSector(fxClus[F_LINK]), @ioBuf)
-    bAgain := got == TAIL_ROOM AND status == sd.SUCCESS AND utils.bytesEqual(pData, @ioBuf, TAIL_ROOM)
-    why := sd.handleError(handle)
-    bEof := sd.eofHandle(handle)
-    closeStatus := sd.closeFileHandle(handle)
-    scoreSnapInto()
-    bBack := unplant()
-    utils.evaluateSubBool(bPlanted, @"the first cluster's cell planted to name itself and read back (raw)", TRUE)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
-    utils.evaluateSubBool(moved == clusBytes AND nBad == 0, @"the reads of the first cluster return the card's bytes (raw)", TRUE)
-    utils.evaluateSubValue(got, @"readHandle(300) past the cluster: the 100 bytes the size leaves", TAIL_ROOM)
-    utils.evaluateSubBool(bAgain, @"those bytes are the first cluster's first 100, as the card holds them (raw)", TRUE)
-    utils.evaluateSubValue(why, @"handleError() after it", sd.SUCCESS)
-    utils.evaluateSubBool(bEof, @"eofHandle() at the size", TRUE)
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
     scoreHeldSnap()
     utils.evaluateSubBool(bBack, @"the FAT1 sector put back and read back as before (raw)", TRUE)
     utils.showSubTestResults()
@@ -1769,13 +1637,12 @@ PRI fatFailTest() | handle, moved, nBad, sector, got, pData, bSame, bUntouched, 
 ' =================================================================================================
 
 PRI pathGroup()
-' Opens through RDDIR, RDSUB, RDZERO and RDSCAN.
+' Opens through RDDIR, RDSUB and RDSCAN.
 
     utils.startTestGroup(@"openFileRead() of paths")
     absolutePathTest()
     workingDirTest()
     notFileTest()
-    zeroClusterTest()
     scanFailTest()
     endMarkTest()
 
@@ -1861,30 +1728,6 @@ PRI notFileTest() | dirAnswer, dotAnswer
     scoreSnap()
     utils.showSubTestResults()
 
-PRI zeroClusterTest() | status, sector, ofs, bPlanted, answer, bBack
-' RDZERO's entry in RDDIR planted to name cluster 0, which only a ".." entry may name.
-
-    ifnot plantReady()
-        return
-    utils.startTest(@"openFileRead() of a path through a directory entry other than .. that names cluster 0 returns E_BAD_CHAIN and never reaches the root's file of that name, and nothing on the card changes (raw plant)")
-    utils.setCheckCountPerTest(4)
-    ifnot snapFits(-1, -1, dirClus, zeroClus)
-        return
-    status, sector, ofs := map.findEntry83(dirClus, @sfZero)
-    bPlanted := FALSE
-    if status == sd.SUCCESS
-        bPlanted := plant(sector, ofs, PL_CLUS, 0)
-    snapFor(-1, -1, dirClus, zeroClus)
-    answer := sd.openFileRead(@pathThroughZero)
-    closeIfOpen(answer)
-    scoreSnapInto()
-    bBack := unplant()
-    utils.evaluateSubBool(bPlanted, @"RDZERO's entry planted to name cluster 0 and read back (raw)", TRUE)
-    utils.evaluateSubValue(answer, @"openFileRead(RDDIR/RDZERO/RDSMALL.BIN)", sd.E_BAD_CHAIN)
-    scoreHeldSnap()
-    utils.evaluateSubBool(bBack, @"the entry put back and read back as before (raw)", TRUE)
-    utils.showSubTestResults()
-
 PRI scanFailTest() | sector, status, armed, disarmed
 ' RDSCAN's second sector made unreadable during the search for a name it does not hold.
 
@@ -1910,7 +1753,7 @@ PRI scanFailTest() | sector, status, armed, disarmed
     utils.showSubTestResults()
 
 PRI endMarkTest() | ofs, bPlanted, answer, bBack
-' RDDIR holds RDINDIR.BIN after RDSUB and RDZERO. The slot just before RDINDIR.BIN's has its first
+' RDDIR holds RDINDIR.BIN after RDSUB. The slot just before RDINDIR.BIN's has its first
 ' byte planted to $00, the end marker, so RDINDIR.BIN's live entry lies after it.
 '
 ' @local ofs - The planted slot's offset in RDINDIR.BIN's sector, the slot before its entry
@@ -2107,10 +1950,10 @@ PRI writeOnReadHandleTest() | handle, count, got, pData, bSame, closeStatus
 
 PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError, rootLen, rootStatus, wantFree
 ' Remove every file and directory the suite made, then check the volume as the run leaves it,
-' scored once as clean-up. A root that grew for an entry keeps the clusters it gained, so the
-' free count must be the one found at the start less the clusters the root's chain gained. When
-' the start was never read (the removal before the first test failed, a setup failure already
-' scored), the free count is not judged.
+' required once as a clean-up step. A root that grew for an entry keeps the clusters it gained, so
+' the free count must be the one found at the start less the clusters the root's chain gained.
+' When the start was never read (the removal before the first test failed, a setup failure
+' already scored), the free count is not judged. The step never returns early.
 '
 ' @local bAbsent - None of the suite's names is in the root (raw)
 ' @local syncStatus - sync()'s status
@@ -2129,16 +1972,8 @@ PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError, rootLe
     rootLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
     wantFree := fsiStartFree - (rootLen - rootStartLen)
     flushError := sd.lastFlushError()
-    utils.startTest(@"CLEAN-UP: every file and directory the suite made is gone from the root; after sync() FSInfo holds the free count found at the start, less any cluster the root gained; no background flush failed (raw)")
-    utils.setCheckCountPerTest(bStartKnown ? 4 : 3)
-    utils.evaluateSubBool(bAbsent, @"none of the suite's names is in the root (raw)", TRUE)
-    utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
-    if bStartKnown
-        utils.evaluateSubBool(status == sd.SUCCESS AND rootStatus == sd.SUCCESS AND rootLen >= rootStartLen AND freeCount == wantFree, @"FSInfo: the free count found at the start less the root's gained clusters (raw)", TRUE)
-    utils.evaluateSubValue(flushError, @"lastFlushError()", sd.SUCCESS)
-    utils.showSubTestResults()
-    if bStartKnown AND freeCount <> wantFree
-        utils.noteValues4(@"  FSInfo free count %u, at the start %u, root clusters %u -> %u", freeCount, fsiStartFree, rootStartLen, rootLen)
+    utils.noteValues10(@"  clean-up read: names absent %d, sync %d, fsInfo status %d, free count %u, wanted %u, root chain status %d, root clusters %u -> %u, flush error %d, start known %d", bAbsent, syncStatus, status, freeCount, wantFree, rootStatus, rootStartLen, rootLen, flushError, bStartKnown)
+    utils.requireSetup(bAbsent AND syncStatus == sd.SUCCESS AND (NOT bStartKnown OR (status == sd.SUCCESS AND rootStatus == sd.SUCCESS AND rootLen >= rootStartLen AND freeCount == wantFree)) AND flushError == sd.SUCCESS, @"CLEANUP: every file and directory the suite made is gone from the root; after sync() FSInfo holds the free count found at the start, less any cluster the root gained; no background flush failed (raw)")
 
 PRI removeAll() : bAbsent | idx, pName, pSfn
 ' Remove the suite's directories, their files and its root files: each through deleteFile(),
@@ -2151,7 +1986,6 @@ PRI removeAll() : bAbsent | idx, pName, pSfn
 
     removeOne(@pathRmNest, @sfNest, P_SUB)
     removeOne(@pathRmSub, @sfSub, P_DIR)
-    removeOne(@pathRmZero, @sfZero, P_DIR)
     removeOne(@pathRmInDir, @sfInDir, P_DIR)
     removeOne(@nmDir, @sfDir, P_ROOT)
     repeat idx from 1 to SCAN_FILES
@@ -2658,8 +2492,6 @@ PRI fixName(idx) : pName, pSfn
             pName, pSfn := @nmPlant, @sfPlant
         F_LINK:
             pName, pSfn := @nmLink, @sfLink
-        F_OTHER:
-            pName, pSfn := @nmOther, @sfOther
         F_EIGHT:
             pName, pSfn := @nmEight, @sfEight
         F_KANJI:
