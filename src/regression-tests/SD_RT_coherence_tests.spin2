@@ -586,13 +586,8 @@ PRI rawRewriteCase(pTitle, mode) | entrySec, entryOfs, entBase, nbrSec, nbrBase,
                 writeStatus := sd.writeSectorsRaw(entrySec - 1, 2, @cohSector)
             other:
                 writeStatus := sd.writeSectorsRaw(entrySec, 1, @cohSector)
-        bNeighbour := TRUE
-        if mode >= RW_MULTI2 AND writeStatus == sd.SUCCESS
-            bNeighbour := sd.readSectorRaw(nbrSec, @cohNeighbour) == sd.SUCCESS AND utils.bytesEqual(@cohNeighbour, @cohSector + nbrBase, SECTOR_BYTES)
-        utils.evaluateSubBool(writeStatus == sd.SUCCESS AND bNeighbour, @"the raw write of the renamed entry's sector succeeds, and the other sector of a two-block write reads back as it was", true)
-
-        ' The file layer must see the rewritten directory contents. The old name is no longer
-        ' in the directory, so it is not found.
+        ' The file layer must see the rewritten directory contents. The old name is not in the
+        ' directory, so it is not found.
         hNew := sd.openFileRead(@cohFileB)
         hStale := sd.openFileRead(@cohFileA)
         closeNew := sd.E_INVALID_HANDLE
@@ -601,6 +596,13 @@ PRI rawRewriteCase(pTitle, mode) | entrySec, entryOfs, entBase, nbrSec, nbrBase,
             closeStale := sd.closeFileHandle(hStale)
         if hNew >= 0
             closeNew := sd.closeFileHandle(hNew)
+
+        ' The other sector of a two-block write is read back after those opens, so no raw read
+        ' sits between the write and the calls that judge what the file layer sees.
+        bNeighbour := TRUE
+        if mode >= RW_MULTI2 AND writeStatus == sd.SUCCESS
+            bNeighbour := sd.readSectorRaw(nbrSec, @cohNeighbour) == sd.SUCCESS AND utils.bytesEqual(@cohNeighbour, @cohSector + nbrBase, SECTOR_BYTES)
+        utils.evaluateSubBool(writeStatus == sd.SUCCESS AND bNeighbour, @"the raw write of the renamed entry's sector succeeds, and the other sector of a two-block write reads back as it was", true)
         debug("  [cache coherence] sector ", udec_(entrySec), ", priming open=", sdec_(hPrime), " new name open=", sdec_(hNew), " old name open=", sdec_(hStale))
         utils.evaluateSubBool(hNew >= 0 AND closeNew == sd.SUCCESS, @"the new name opens and closes (cache re-read after the raw write)", true)
         utils.evaluateSubBool(hStale == sd.E_FILE_NOT_FOUND AND closeStale == sd.SUCCESS, @"the old name is gone: opening it returns E_FILE_NOT_FOUND", true)
@@ -737,7 +739,7 @@ PRI reopenCase() | got, sectorLba, status, idx, writeStatus, bFixture
 
     removeFixture(@cohFileD)
 
-PRI fatLinkCase() | clusBytes, otherPos, clusF, clusG, clusF2, fatSector, cellIdx, cell, status, got, writeStatus, restoreStatus, bFixture, bRestored, bSame
+PRI fatLinkCase() | clusBytes, otherPos, clusF, clusG, clusF2, fatSector, cellIdx, cell, status, got, writeStatus, restoreStatus, bFixture, bRestored, bSame, bBack
 ' A file of two clusters is read across its link (which leaves the FAT sector holding the link in the
 ' driver's FAT cache). The FAT sector is rewritten raw with that link pointing at the first cluster of a
 ' second file, which holds a different pattern. A file opened after the write and read from its second
@@ -768,6 +770,7 @@ PRI fatLinkCase() | clusBytes, otherPos, clusF, clusG, clusF2, fatSector, cellId
 ' @local bFixture - The fixture is in place
 ' @local bRestored - The saved FAT sector is back on the card and reads as saved
 ' @local bSame - The FAT sector read back equals the saved one
+' @local bBack - The file's second cluster reads as written, with the link put back
 
     removeFixture(@cohFileF)
     removeFixture(@cohFileG)
@@ -821,14 +824,17 @@ PRI fatLinkCase() | clusBytes, otherPos, clusF, clusG, clusF2, fatSector, cellId
     utils.evaluateSubBool(utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, otherPos), @"... and it is the second file's first sector, found by the new link", TRUE)
 
     restoreStatus := sd.writeSectorRaw(fatSector, @cohFatSaved)
+    got := readAt(@cohFileF, clusBytes, SECTOR_BYTES, @cohRead)
+    bBack := got == SECTOR_BYTES AND utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, clusBytes)
+
+    ' The restored FAT sector is read back after the read above: a raw read replaces the driver's
+    ' data buffer, so the file's read is judged by what it read before the raw read is made.
     bSame := FALSE
     if restoreStatus == sd.SUCCESS
         bSame := sd.readSectorRaw(fatSector, @cohRead) == sd.SUCCESS AND utils.bytesEqual(@cohRead, @cohFatSaved, SECTOR_BYTES)
     bRestored := bSame
     utils.evaluateSubBool(bRestored, @"the saved FAT sector is written back and reads back as saved (raw)", TRUE)
-
-    got := readAt(@cohFileF, clusBytes, SECTOR_BYTES, @cohRead)
-    utils.evaluateSubBool(got == SECTOR_BYTES AND utils.verifyBufferNonce(@cohRead, SECTOR_BYTES, clusBytes), @"with the link put back, the first file's second cluster reads as written again", TRUE)
+    utils.evaluateSubBool(bBack, @"with the link put back, the first file's second cluster reads as written again", TRUE)
     utils.checkGuard(@cohRead_guard, @"cohRead guard")
     utils.showSubTestResults()
 
