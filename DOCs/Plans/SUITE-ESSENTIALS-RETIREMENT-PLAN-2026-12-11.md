@@ -307,7 +307,8 @@ arms moved onto it. It is taken under *"Test things, we just grab and fix"* (202
 its own audit pair.
 
 **Target.** Both `.expect` files state their totals, failed test and scored-nothing test relative to the declared
-count, and their comments describe the 74-test mount suite. If the static depth of the mount suite's root falls below 134, the measured figure is re-taken on the
+count, and their comments describe the 74-test mount suite. `stack_neg`'s offsets are recomputed when the suite
+is cut, because one test after its probe becomes an unscored step (revision R4). If the static depth of the mount suite's root falls below 134, the measured figure is re-taken on the
 bench with `--stack-report` in the sprint's visit; the constant is changed only to a measured value.
 
 **Verify.** Normal: `tools/run_apparatus.sh` green at the new framework digest (hardware); at the desk,
@@ -886,7 +887,14 @@ Each line: the date, what changed, and its one cause code (`sprint-plan` §6).
   size gates stay a desk reading, which narrows that edge for three suites; the reason is in section 9. Found at
   task generation. Sections 9 and 12.
 
-All three were decided by the author as engineering (how a verify case is proved), by one rule: a named case is
+- **R4, 2026-12-11, cause 2.** Section 7 said both mount arms, once stated relative to the declared count, need
+  only their comments changed when the suite is cut. That holds for `cogmap_neg` and not for `stack_neg`, whose
+  values follow the scored tests on each side of its probe (`SD_RT_mount_tests.spin2:1343-1346`): section 4 turns
+  test 109, which runs after the probe, into an unscored step, so every `stack_neg` offset moves by one (opened
+  declared-1 becomes declared, Pass declared-3 becomes declared-2, and the two test numbers with them). «#330»
+  recomputes the four values; nothing else changes. Found by the task-set audit. Section 7.
+
+All four were decided by the author as engineering (how a verify case is proved), by one rule: a named case is
 proved on hardware under the seal where a route exists, and the cheapest such route is taken. R3's narrowing for
 the fsck suites is shown to Stephen at the hand-back of the task set.
 
@@ -1141,8 +1149,12 @@ the author only).
 ## Task set (generated 2026-12-11)
 
 Twenty-seven tasks, «#322» to «#348», tag `suite-essentials`, created in this order so creation order is the
-order (`seq` 24 to 50 in the medium band; none carries a priority or a dependency). The older open tasks sit in
-higher priority bands, so `todo_next` offers them first: this sprint's tasks are started by id, in `seq` order.
+order (`seq` 24 to 50; none carries a dependency). **Priority: the whole set is in the top band (critical), and
+nothing else is**, so the board itself offers the sprint's next task and the tag-filtered list is the sprint
+(Stephen, 2026-12-11: *"you could put them in a different priority group and then order them within that group,
+and they'd be ahead of the older tasks"*). The reason is recorded here once and not as a `priority:` line in each
+body, a stated departure from `plan-to-tasks` §2. The two tasks that were in that band moved to the next one:
+«#319», which follows this sprint and now leads it, and the paused «#300».
 The full record of the generation passes (order, rework, environment split, green-ordering, dispatch shape, the
 anchors re-opened) is filed in `DOCs/Analysis/study-320-returns/plan-research/TASK-SET-DRAFT.md`, where the tasks
 are `T1` to `T27` and `T<k>` is «#(321+k)». What execution needs from it:
@@ -1168,6 +1180,25 @@ are `T1` to `T27` and `T<k>` is «#(321+k)». What execution needs from it:
   values before its checks, the visit runs the unchanged and the seeded driver, and «#348» keeps or drops the
   test. A choice proved wrong there costs a plan revision and another visit.
 
+**Set audit (a fresh `task-audit` agent, 2026-12-11): no blocking finding, 3 SHOULD-FIX, 9 MINOR;** every one of
+about 130 sampled anchors was right, the arithmetic chain reproduces (A 350, B 693 or 695 with the hold, C 413),
+no task retires `error_injection` 41 or 42, edits the driver or writes a README count. Resolved:
+
+- *«#343» cited a commit «#345» makes later:* «#345» now keeps its own record row and «#343» names the file as
+  «#345»'s. Its "16 of the 29" is corrected to 15.
+- *`stack_neg`'s offsets move when the suite is cut:* confirmed in the tree; revision R4, and «#330» recomputes.
+- *The stale-number search in «#329» to «#337» was the first half of section 5's pattern:* «#344» now makes the
+  one complete sweep, with both halves, over every edited suite on the final numbering (numbers move again in
+  «#338» to «#340», so the sweep belongs after them).
+- *Minor, answered here and not by rewriting a body:* «#335»'s "set B 695" is the figure after «#340» adds its
+  test, and at «#335»'s own close set B is 694. The four new mutations are named by their tasks in the manifest
+  and «#346» reads the names there. «#336» makes guard_limb's first test a step, so section 4's edge applies to
+  it too (`declareCardProbe()` before the second test; the checker's `probe` rule reads guard_limb). «#328»'s
+  hs_integrity fixed-check sum is restated nowhere outside the suite. «#325»'s `find` also lists
+  `.release/README.md` itself; the suite README still has no twin. «#348»'s stack constant is a measured value,
+  not a check's logic, so it takes no fixture. Line anchors cited for «#339» and «#341» move when earlier tasks
+  edit those suites; each is also named by function or test.
+
 | Plan § | Deliverable | Task | seq |
 | ------ | ----------- | ---- | --- |
 | §1 | the list verified against today's suites | «#322» | 24 |
@@ -1177,10 +1208,11 @@ are `T1` to `T27` and `T<k>` is «#(321+k)». What execution needs from it:
 | §4 | setup steps: the convention, naming the proof of its failing side | «#325» | 27 |
 | §4 | setup steps: 85 conversions, each read for its `requireSetup()` call and label | «#329» to «#337» | 31-39 |
 | §4 | failing side: the existing pair `RT_apparatus_require_setup` (R2), run and scored | «#346», «#348» | 48, 50 |
-| §5 | declarations and counts | «#329» to «#340» (each for its suites); «#327» (fixed checks) | 29, 31-42 |
+| §5 | declarations and counts | «#329» to «#340» (each for its suites); «#327» and «#328» (fixed checks) | 29-42 |
+| §5 | the stale-number sweep, the full pattern on the final numbering | «#344» | 46 |
 | §6 | manifest entries | «#328» to «#341» | 30-43 |
 | §7 | relative totals (tools half) | «#323» | 25 |
-| §7 | mount arms' comments, static stack depth (suite half) | «#330» | 32 |
+| §7 | mount arms' comments, `stack_neg`'s offsets recomputed (R4), static stack depth (suite half) | «#330» | 32 |
 | §7 | measured stack depth, if below | «#346» (row), «#348» (constant) | 48, 50 |
 | §8.1-8.3, 8.5 | `--set`, the set verdict, the sheet judge, the roster comment | «#324» | 26 |
 | §8.4 | catalog md5 table | «#345» | 47 |
