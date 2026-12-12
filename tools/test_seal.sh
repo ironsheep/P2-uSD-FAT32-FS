@@ -108,6 +108,13 @@
 #   run_regression.sh --manifest  a seal holding every binary the run needs passes the check before the card (the run
 #                  goes on to the card gate, which the stub terminal cannot answer: exit 20), a seal lacking one is
 #                  refused (exit 1) with the missing binary named, no --manifest-md5 is refused (exit 1)
+#   run_regression.sh --set  a --set A run passes the check before the card against a seal made from the whole roster
+#                  with --include-format, its banner naming the selection every suite of set A and holding no format or
+#                  fsck suite, and is refused against a seal made from --set B, a set A suite named; --set A with
+#                  --layer or --only, --set D and --set C without --include-format are each refused (exit 1) with the
+#                  rule named, against --set A accepted; a suite added to the roster and to no run set refuses a run
+#                  with and without --set, against the same runner without it (the stub tree holds a placeholder for
+#                  every suite of the real tree)
 #
 # Exit: 0 every check passed | 1 a check failed | 2 the scratch project could not be made
 #
@@ -133,6 +140,12 @@ cp "$REAL_ROOT/.claude/baton-flip.conf" "$P/.claude/baton-flip.conf" || exit 2  
 for k in src/UTILS/SD_card_identify src/UTILS/SD_FAT32_audit src/UTILS/SD_format_card \
          src/regression-tests/SD_RT_defrag_tests src/regression-tests/SD_RT_mount_tests diagnostic-tests/SD_card_census; do
     echo "' placeholder for $k" > "$P/$k.spin2"
+done
+# a placeholder for every suite of the real tree, so any selection of the copied runner (a run set, the whole roster with
+# --include-format) can be sealed; the mount suite is copied whole below
+for k in "$REAL_ROOT"/src/regression-tests/SD_RT_*_tests.spin2; do
+    k="${k##*/}"
+    [ -e "$P/src/regression-tests/$k" ] || echo "' placeholder for src/regression-tests/${k%.spin2}" > "$P/src/regression-tests/$k"
 done
 # a program that holds the formatter's object, without being the formatter
 printf "' placeholder\n    fmt : \"isp_format_utility\"\n" > "$P/src/UTILS/SD_format_probe.spin2"
@@ -593,6 +606,58 @@ cp "$W/manifest.full" "$SEAL/manifest.tsv"
 expect_eq "a seal lacking a suite is refused before the card (exit 1)" "$R1" 1
 expect_has "the refusal names the missing suite" "$OUT" "src/regression-tests/SD_RT_defrag_tests.spin2: no row"
 pair "run_regression --manifest: a missing suite against every suite" "$R1" "$R2"
+
+# --- run_regression.sh --set: what a seal covers, and the refusals -----------------------------------------------
+# A seal holds what the invocation it was made from downloads: one made from the whole roster with --include-format
+# holds every run set's suites, and one made from --set B holds none of set A's.
+RSEAL="$T/logs/seal/roster"; BSEAL="$T/logs/seal/setb"
+OUT="$(cd "$T" && ./run_regression.sh --include-format --seal "$RSEAL" --seal-card 00000F14 2>&1)"; R1=$?
+expect_eq "run_regression --seal seals the whole roster with --include-format" "$R1" 0
+[ "$R1" -eq 0 ] || printf '%s\n' "$OUT" | tail -12 | sed 's/^/    run_regression: /'
+OUT="$(cd "$T" && ./run_regression.sh --set B --seal "$BSEAL" --seal-card 00000F14 2>&1)"; R1=$?
+expect_eq "run_regression --seal seals set B" "$R1" 0
+[ "$R1" -eq 0 ] || printf '%s\n' "$OUT" | tail -12 | sed 's/^/    run_regression: /'
+expect_eq "the set B seal holds no set A suite" "$(grep -c 'SD_RT_smoke_tests' "$BSEAL/manifest.tsv" 2>/dev/null)" 0
+OUT="$(cd "$T" && ./run_regression.sh --set A --include-format --manifest "$RSEAL/manifest.tsv" \
+    --manifest-md5 "$(_seal_md5 "$RSEAL/manifest.tsv")" 2>&1)"; R2=$?
+expect_eq "a --set A run against a whole-roster seal passes to the card gate (exit 20: the stub terminal answers nothing)" "$R2" 20
+expect_has "its check before the card passed" "$OUT" "Sealed binaries: every suite and vehicle of this run is in the manifest"
+expect_has "its banner calls the selection every suite of set A" "$OUT" "every suite of set A, under no build arm"
+expect_has "and says the selection holds no format or fsck suite, though --include-format is given" "$OUT" "Format+fsck: none in this selection"
+OUT="$(cd "$T" && ./run_regression.sh --set A --manifest "$BSEAL/manifest.tsv" --manifest-md5 "$(_seal_md5 "$BSEAL/manifest.tsv")" 2>&1)"; R1=$?
+expect_eq "a --set A run against a seal made from --set B is refused before the card (exit 1)" "$R1" 1
+expect_has "the refusal names a set A suite the seal lacks" "$OUT" "src/regression-tests/SD_RT_smoke_tests.spin2: no row"
+pair "run_regression --manifest: --set A against a set B seal and against a whole-roster seal" "$R1" "$R2"
+# each refusal of --set, read by --seal-check, which meets every refusal a --seal of the invocation meets and builds
+# nothing; its control is --set A, accepted
+OUT="$(cd "$T" && ./run_regression.sh --set A --seal-check --seal-card 00000F14 2>&1)"; R2=$?
+expect_eq "run_regression --set A --seal-check is accepted" "$R2" 0
+set_refused() {   # set_refused <title> <what the refusal says> <options...>
+    local title="$1" says="$2" out rc
+    shift 2
+    out="$(cd "$T" && ./run_regression.sh "$@" --seal-check --seal-card 00000F14 2>&1)"; rc=$?
+    expect_eq "run_regression $title is refused (exit 1)" "$rc" 1
+    expect_has "run_regression $title: the refusal names the rule" "$out" "$says"
+    pair "run_regression $title against --set A" "$rc" "$R2"
+}
+set_refused "--set A --layer L0" "--set and --layer cannot be combined" --set A --layer L0
+set_refused "--set A --only mount" "--set and --only cannot be combined" --set A --only mount
+set_refused "--set D" "--set takes A, B or C" --set D
+set_refused "--set C without --include-format" "--set C holds the format and fsck suites, which erase the card" --set C
+# a suite added to the roster and to no run set refuses every run, with --set or without it
+cp "$T/run_regression.sh" "$W/rr.orig"
+awk '{ print } /^SUITES=\(/ && !done { print "    \"SD_RT_noset_tests.spin2:60\""; done = 1 }' "$W/rr.orig" > "$T/run_regression.sh"
+OUT="$(cd "$T" && ./run_regression.sh --seal-check --seal-card 00000F14 2>&1)"; R1=$?
+OUT2="$(cd "$T" && ./run_regression.sh --set A --seal-check --seal-card 00000F14 2>&1)"; R3=$?
+gitc checkout -q -- tools/run_regression.sh
+(cd "$T" && ./run_regression.sh --seal-check --seal-card 00000F14 >/dev/null 2>&1); R4=$?
+expect_eq "a suite in the roster and in no run set refuses a run (exit 1)" "$R1" 1
+expect_has "that refusal says the run sets do not hold every roster suite" "$OUT" "the run sets do not hold every roster suite exactly once"
+expect_has "and names the suite" "$OUT" "SD_RT_noset_tests.spin2"
+expect_eq "it refuses a --set A run too (exit 1)" "$R3" 1
+expect_has "with the same refusal" "$OUT2" "the run sets do not hold every roster suite exactly once"
+expect_eq "the same runner without that suite is accepted" "$R4" 0
+pair "run_regression: a suite in no run set against none" "$R1" "$R4"
 
 # --- run_regression.sh --manifest: a restore replay ------------------------------------------------------------
 # The suite times out owing one sector. The replay's card gate is a sealed download, so it must run before the plan (a

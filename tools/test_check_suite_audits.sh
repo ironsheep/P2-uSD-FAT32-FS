@@ -26,7 +26,11 @@
 #               the --only list is read quoted, with trailing punctuation, twice on a line and across a backslash
 #               continuation, and a list that is not a name refuses the sheet; a line with no --only (--flags, a bare
 #               sweep, --include-format) is judged as the whole roster, and --compile-only, --reformat-only and --help
-#               are not
+#               are not; a --set line is judged as that run set's suites from the runner's _run_set_suites() (a set A
+#               suite not CLEAN refuses a --set A line, a set B one does not; set C with --include-format is its
+#               opt-in suites), and the sheet is refused for --set with --only, --layer or --flags, no set, a set
+#               other than A, B or C, set C without --include-format, a runner with no run sets, and a set list
+#               naming no roster suite
 #   look-alikes a PSN the look-alike table gives a mark must be on a line that holds the mark (any case, bare or with $ and
 #               underscore); a card whose mark is not recorded refuses the sheet; a fence, a command line, a path, a longer
 #               word and a line below the first DONE block are not read; an unreadable plan or a plan with no table is exit 2
@@ -756,6 +760,170 @@ printf '#### Block S -- SURVEY RUN (evidence only)\n`./run_regression.sh --inclu
 run_gate "$P1" --sheet "$W/sheet_survey_sweep.md"
 expect_eq    "sweep: a sweep inside a survey block is evidence and does not fail the sheet" "$RC" "0"
 expect_line  "sweep: its suites are listed SURVEY" "$OUT" SURVEY "SD_RT_fff_tests" "NEVER: no audit on record"
+
+# a --set line stands for the suites of that run set, read from the runner's _run_set_suites(): the stub roster gains
+# the function, in the runner's form, with the lists each case gives
+write_sets() {   # write_sets <A list> <B list> <C list>: the kept stub roster, then _run_set_suites() with those lists
+    {
+        cat "$W/roster_kept.sh"
+        echo '_run_set_suites() {   # _run_set_suites <A|B|C> -> the set'"'"'s suites, short names, comma list'
+        echo '    case "$1" in'
+        echo "        A)  echo \"$1\" ;;"
+        echo "        B)  echo \"$2\" ;;"
+        echo "        C)  echo \"$3\" ;;"
+        echo '        *)  echo "" ;;'
+        echo '    esac'
+        echo '}'
+    } > "$P1/tools/run_regression.sh"
+}
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf 'step 1: `./run_regression.sh --set A`\n' > "$W/sheet_set_a.md"
+run_gate "$P1" --sheet "$W/sheet_set_a.md"
+expect_eq    "set: a --set A line whose suites are all CLEAN passes, though set B holds suites not CLEAN" "$RC" "0"
+expect_has   "set: it names set A's five suites and the framework" "$OUT" "names 6 suite"
+expect_lacks "set: set B's NEVER suite is not judged on it" "$OUT" "SD_RT_fff_tests"
+expect_lacks "set: nor set B's PARTIAL suite" "$OUT" "SD_RT_ddd_tests"
+printf 'step 1: `./run_regression.sh --set A --compile-only`\n' > "$W/sheet_set_compile.md"
+run_gate "$P1" --sheet "$W/sheet_set_compile.md"
+expect_eq    "set: a --set line with --compile-only runs no suite and is not judged" "$RC" "0"
+expect_has   "set: and the sheet names none" "$OUT" "names no regression suite"
+write_sets "aaa,fff" "bbb,ccc,ddd,eee,ggg,hhh" "zzz"
+run_gate "$P1" --sheet "$W/sheet_set_a.md"
+expect_eq    "set: a --set A line is refused when a set A suite is not CLEAN" "$RC" "1"
+expect_line  "set: that suite is listed" "$OUT" NEVER "SD_RT_fff_tests" "no audit on record"
+expect_lacks "set: and set B's PARTIAL suite is not judged" "$OUT" "SD_RT_ddd_tests"
+expect_has   "set: it names set A's two suites and the framework" "$OUT" "names 3 suite"
+# every --set line the runner refuses is refused here, the line shown with the rule it breaks
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+set_refused() {   # set_refused <title> <the options after run_regression.sh> <what the refusal says>
+    printf 'step 1: `./run_regression.sh %s`\n' "$2" > "$W/sheet_set_refused.md"
+    run_gate "$P1" --sheet "$W/sheet_set_refused.md"
+    expect_eq    "set: $1 refuses the sheet" "$RC" "1"
+    expect_has   "set: $1, and says why" "$OUT" "$3"
+}
+set_refused "--set with --only" "--set A --only aaa" "--set with --only, which the runner refuses"
+set_refused "--set with --layer" "--set A --layer L0" "--set with --layer, which the runner refuses"
+set_refused "--set with --flags" "--set A --flags core" "--set with --flags, which the runner refuses"
+set_refused "a set that is not A, B or C" "--set D" "--set [D] is not a run set (A, B or C)"
+set_refused "--set with no set" "--set" "--set names no run set"
+set_refused "--set C without --include-format" "--set C" "--set C without --include-format, which the runner refuses"
+write_sets "aaa,qqq" "bbb,ccc,ddd,eee,fff,ggg,hhh" "zzz"
+set_refused "a set list naming no roster suite" "--set A" "run set A of tools/run_regression.sh names [qqq], which is no roster suite"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+set_refused "--set=A, a form the runner does not take" "--set=A" "--set=A is a form the runner refuses: write --set A"
+# the runner runs _run_set_suites(), and the gate reads its text: a list the two could read differently is no list.
+# A second string on the set's line is joined to the first by the runner; a second definition replaces the first.
+write_sets 'aaa,bbb,ccc,ggg,hhh" ",fff' "ddd,eee" "zzz"
+set_refused "a set line holding a second string" "--set A" "--set A needs the run sets, and tools/run_regression.sh states no list for set A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+{
+    echo '_run_set_suites() {'
+    echo '    case "$1" in'
+    echo '        A)  echo "aaa,bbb,ccc,ggg,hhh,fff" ;;'
+    echo '        B)  echo "ddd,eee" ;;'
+    echo '        C)  echo "zzz" ;;'
+    echo '    esac'
+    echo '}'
+} >> "$P1/tools/run_regression.sh"
+set_refused "a runner that defines its run sets twice" "--set A" "--set A needs the run sets, and tools/run_regression.sh states no list for set A"
+# the set's line is taken only from a function that is nothing but the case and its arms, defined once: in each
+# runner below bash would not echo the list set A's line states, or (the last two) the list is not names and
+# commas alone, and each is given the lines of its function
+write_set_fn() {   # write_set_fn <line>...: the kept stub roster, then these lines
+    { cat "$W/roster_kept.sh"; printf '%s\n' "$@"; } > "$P1/tools/run_regression.sh"
+}
+NO_LIST_A="--set A needs the run sets, and tools/run_regression.sh states no list for set A"
+SET_A_LINE='        A)  echo "aaa,bbb,ccc,ggg,hhh" ;;'
+write_set_fn '_run_set_suites() {' '    case "$1" in' '        B|A)  echo "ddd,eee,fff" ;;' "$SET_A_LINE" \
+    '        C)  echo "zzz" ;;' '    esac' '}'
+set_refused "a set line behind an earlier arm that also takes the set" "--set A" "$NO_LIST_A"
+write_set_fn '_run_set_suites() {' '    case "$1" in' '        *)  echo "ddd,eee,fff" ;;' "$SET_A_LINE" '    esac' '}'
+set_refused "a set line behind a catch-all arm" "--set A" "$NO_LIST_A"
+write_set_fn '_run_set_suites() {' '    return 0' '    case "$1" in' "$SET_A_LINE" '    esac' '}'
+set_refused "a set line the function returns before" "--set A" "$NO_LIST_A"
+write_set_fn '_run_set_suites() {' '    if false; then' '    case "$1" in' "$SET_A_LINE" '    esac' '    fi' \
+    '    echo "ddd,eee,fff"' '}'
+set_refused "a set line inside a block that does not run" "--set A" "$NO_LIST_A"
+write_set_fn '_run_set_suites() { echo "ddd,eee,fff"; }' 'case "$SET_SEL" in' "$SET_A_LINE" 'esac'
+set_refused "a one-line definition with a set line after it" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' 'function _run_set_suites {' '    echo "ddd,eee,fff"' '}' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition written with the function keyword" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' '_run_set_suites ( ) { echo "ddd,eee,fff"; }' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition with a blank inside its parentheses" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' 'true; _run_set_suites() { echo "ddd,eee,fff"; }' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition after another command on its line" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' 'function _run_set_suites ( )' '{' '    echo "ddd,eee,fff"' '}' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition with the function keyword, parentheses and its brace on the next line" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' '_run_set_suites() # the lists' '{' '    echo "ddd,eee,fff"' '}' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition with a comment after its name and the brace on the next line" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' '_run_set_suites() ( echo "ddd,eee,fff" )' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition whose body is a subshell" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' 'function _run_set_suites case "$1" in A) echo "ddd,eee,fff" ;; esac' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition with the function keyword and a case for its body" "--set A" "$NO_LIST_A"
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' 'true; _run_set_suites() ( echo "ddd,eee,fff" )' >> "$P1/tools/run_regression.sh"
+set_refused "a second definition with a subshell body after another command" "--set A" "$NO_LIST_A"
+write_set_fn '_run_set_suites() {#the lists' '    case "$1" in' "$SET_A_LINE" '    esac' '}'
+set_refused "an opening line bash does not take (no blank before the comment)" "--set A" "$NO_LIST_A"
+# a line that names the function in a comment, in a message or in a call is no definition, and the set is still read
+write_sets "aaa,bbb,ccc,ggg,hhh" "ddd,eee,fff" "zzz"
+printf '%s\n' '# the lists are _run_set_suites()' '    # _run_set_suites() {' \
+    'echo "listed in the _run_set_suites function of this script"' \
+    'if [[ ",$(_run_set_suites "$s")," == *",x,"* ]]; then true; fi' >> "$P1/tools/run_regression.sh"
+run_gate "$P1" --sheet "$W/sheet_set_a.md"
+expect_eq    "set: a comment or a message naming the function is no second definition" "$RC" "0"
+expect_has   "set: and set A's five suites and the framework are named" "$OUT" "names 6 suite"
+# the real runner: the gate reads each of its three lists, and reads what the runner's own function echoes
+for rs in A B C; do
+    REAL_READ="$(ROSTER="$HERE/run_regression.sh"; eval "$(sed -n '/^roster_set() {/,/^}/p' "$HERE/check_suite_audits.sh")"; roster_set "$rs")"
+    REAL_RUN="$(eval "$(sed -n '/^_run_set_suites() {/,/^}/p' "$HERE/run_regression.sh")"; _run_set_suites "$rs")"
+    expect_has "set: the real runner states a list for set $rs" "$REAL_RUN" ","
+    expect_eq  "set: and the gate reads set $rs as the runner echoes it" "$REAL_READ" "$REAL_RUN"
+done
+write_set_fn '_run_set_suites() {' '    case "$1" in' '        A)  echo "aaa,\142bb,ccc,ggg,hhh" ;;' \
+    '        B)  echo "ddd,eee,fff" ;;' '    esac' '}'
+set_refused "a set list holding a backslash" "--set A" "$NO_LIST_A"
+write_set_fn '_run_set_suites() {' '    case "$1" in' '        A)  echo "aaa, bbb,ccc,ggg,hhh" ;;' \
+    '        B)  echo "ddd,eee,fff" ;;' '    esac' '}'
+set_refused "a set list holding a blank" "--set A" "$NO_LIST_A"
+cp "$W/roster_kept.sh" "$P1/tools/run_regression.sh"
+set_refused "a runner with no run sets" "--set A" "--set A needs the run sets, and tools/run_regression.sh states no list for set A"
+# set C holds the suites the --include-format block adds: with the option they are judged, and no other suite is
+{
+    while IFS= read -r rl; do
+        case "$rl" in
+            'TOTAL_SUITES='*)
+                echo 'if [[ "$INCLUDE_FORMAT" == true ]]; then'
+                echo '    SUITES+=("SD_RT_format_tests.spin2:600")'
+                echo '    SUITES+=("SD_RT_zzz_tests.spin2:60")'
+                echo 'fi'
+                ;;
+        esac
+        printf '%s\n' "$rl"
+    done < "$W/roster_kept.sh"
+    echo '_run_set_suites() {'
+    echo '    case "$1" in'
+    echo '        A)  echo "aaa,bbb,ccc,ggg,hhh" ;;'
+    echo '        B)  echo "ddd,eee,fff" ;;'
+    echo '        C)  echo "format,zzz" ;;'
+    echo '    esac'
+    echo '}'
+} > "$P1/tools/run_regression.sh"
+printf 'step 1: `./run_regression.sh --set C --include-format`\n' > "$W/sheet_set_c.md"
+run_gate "$P1" --sheet "$W/sheet_set_c.md"
+expect_eq    "set: a --set C --include-format line is judged on set C" "$RC" "1"
+expect_line  "set: its format suite" "$OUT" NEVER "SD_RT_format_tests" "file not found"
+expect_line  "set: and its other suite" "$OUT" NEVER "SD_RT_zzz_tests" "file not found"
+expect_has   "set: set C's two suites and the framework" "$OUT" "names 3 suite"
+expect_lacks "set: no set A suite is judged on it" "$OUT" "SD_RT_aaa_tests"
+cp "$W/roster_kept.sh" "$P1/tools/run_regression.sh"
 
 # only the visit being sent is judged: a finished or withdrawn block below it is not
 printf 'run SD_RT_aaa_tests.spin2\n\n# DONE — an earlier crossing\nrun SD_RT_fff_tests.spin2\n' > "$W/sheet_done.md"

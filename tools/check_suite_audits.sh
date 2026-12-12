@@ -28,7 +28,14 @@
 #                                              runner reads it: a trailing backslash joins the next line, every
 #                                              --only on it is judged (the runner takes the last), quotes and trailing
 #                                              punctuation are stripped, and a list element that is not a plain name
-#                                              refuses the sheet (exit 1, the line shown). A line with no --only,
+#                                              refuses the sheet (exit 1, the line shown). A line with --set A, B
+#                                              or C is judged as that run set's suites, the list on the set's line
+#                                              of the runner's _run_set_suites(); a --set line the runner refuses
+#                                              (with --only, --layer or --flags, written --set=<x>, another set name,
+#                                              set C without --include-format), a set the runner states no list for
+#                                              in the one form read here (roster_set), and a list
+#                                              naming no roster suite refuse the sheet (exit 1, the line shown). A
+#                                              line with no --only and no --set,
 #                                              other than --compile-only, --reformat-only and --help, is judged as
 #                                              the runner's whole roster (its SUITES array, plus the SUITES+= lines
 #                                              of its --include-format block), so a full-sweep sheet needs every roster suite
@@ -131,7 +138,7 @@
 #       judges every --sheet rule and prints every refusal: a rule that refuses does not end the gate. Each rule's own
 #       output (as without --all, on stderr) is closed by one line on stdout, "RULE <name>: OK|REFUSED|CANNOT-JUDGE|
 #       NEEDS-SEAL", in this order: retrospective, look-alikes, debug-data, smoke, sealed-lines, framework-proof,
-#       only-lists (a run_regression.sh --only list that cannot be read), survey, placement (SEALED SOURCES),
+#       only-lists (a run_regression.sh --only list or --set that cannot be read), survey, placement (SEALED SOURCES),
 #       undeclared, audit-state (the listing and its RESULT line). The last line is "ALL: <n> rule(s) refused, <n>
 #       could not judge, <n> judged at the seal". Exit 1 when any rule refused, else 2 when any could not judge, else 0.
 #       Without --all the gate ends at its first refusal, with the output and the exit it has always had.
@@ -411,6 +418,49 @@ roster_optin() {
     awk '/^[[:space:]]*if \[\[ "\$INCLUDE_FORMAT" == true \]\]; then/ { on = 1; next } on && /^fi([[:space:]]|$)/ { on = 0 } on' "$ROSTER" \
         | grep -E '^[[:space:]]*SUITES\+=\(?"[A-Za-z0-9_]+\.spin2:[0-9]+"' \
         | sed -E 's/^[[:space:]]*SUITES\+=\(?"([A-Za-z0-9_]+)\.spin2:[0-9]+".*/\1/'
+}
+
+# roster_set <A|B|C> -> the run set's suites as run_regression.sh states them: the double-quoted list on the set's line
+# of its _run_set_suites() function, short names, comma separated, as written. The runner runs that function and this
+# reads its text, so a list is taken only when the text leaves the function one reading. From its opening line to its
+# closing brace the function is exactly:
+#     _run_set_suites() {                               a blank and a comment may follow the brace
+#         case "$1" in
+#             <A|B|C>)  echo "<names and commas>" ;;    one line a set, each set at most once
+#             *)  echo "" ;;                            optional, and last
+#         esac
+#     }
+# and no other line of the file, comment lines apart, could define it. Bash defines a function as  name ( )  or as
+# function name , so a line counts as a definition when the name is followed (blanks apart) by a parenthesis, a
+# brace, a backslash, a # or the end of the line, or when the word function stands before the name, whatever comes
+# after; the runner therefore never writes () after the name in a message. Any other line in the function, an arm
+# that names two sets or a pattern, a list holding anything but names and commas, or a second such line gives
+# nothing for every set, and a --set line is then refused.
+# This is a check of text, not of what bash does with the whole file. Not seen here: the word function and the name
+# on two lines joined by a backslash, a definition made through eval, the function removed with unset -f, and echo
+# redefined. The runner's own check on every run, that the lists it runs hold each roster suite exactly once, is
+# what stands against those.
+roster_set() {
+    awk -v want="$1" '
+        /^[ \t]*#/ { if (on) bad = 1; next }
+        /_run_set_suites[ \t]*[({\\#]/ || /_run_set_suites[ \t]*$/ || /function[ \t]+_run_set_suites/ {
+            defs++
+            if ($0 ~ /^_run_set_suites\(\)[ \t]*[{]([ \t]+#.*)?[ \t]*$/) { on = 1; stage = 0 } else bad = 1
+            next
+        }
+        !on { next }
+        /^}[ \t]*$/ { on = 0; if (stage != 3) bad = 1; next }
+        stage == 0 { if ($0 ~ /^[ \t]*case[ \t]+"[$]1"[ \t]+in[ \t]*$/) stage = 1; else bad = 1; next }
+        stage == 1 && /^[ \t]*[ABC][)][ \t]*echo[ \t]+"[A-Za-z0-9_,]*"[ \t]*;;[ \t]*$/ {
+            arm = $0; sub(/^[ \t]*/, "", arm); name = substr(arm, 1, 1)
+            if (seen[name]++) bad = 1
+            if (name == want) { list = arm; sub(/^[^"]*"/, "", list); sub(/".*$/, "", list) }
+            next
+        }
+        stage == 1 && /^[ \t]*[*][)][ \t]*echo[ \t]+""[ \t]*;;[ \t]*$/ { stage = 2; next }
+        (stage == 1 || stage == 2) && /^[ \t]*esac[ \t]*$/ { stage = 3; next }
+        { bad = 1 }
+        END { if (defs == 1 && !bad && !on && list != "") print list }' "$ROSTER"
 }
 
 # roster_files -> the repo-relative files the ledger's #roster lines name, one per line, in ledger order
@@ -1154,9 +1204,18 @@ mode_sheet() {
     # --only that runs suites (anything but --compile-only, --reformat-only and --help) stands for the runner's whole
     # roster: every suite of its SUITES array, plus the suites its --include-format block adds (roster_optin) with that option. An invocation is the
     # runner's name written as a path (./ or tools/), after bash or sh, at the start of a line, or followed by an option.
+    # A command line with --set <A|B|C> stands instead for that run set's suites, read from the runner's _run_set_suites()
+    # (roster_set): every --set on the line is judged, as every --only is. The sheet is refused (exit 1) for every --set
+    # line the runner refuses by its options alone: --set with --only, --layer or --flags, no set or one other than A, B
+    # or C, and set C without --include-format. It is refused too when the runner states no list for the set, or the
+    # list holds a name that is not a roster suite (its SUITES array or --include-format block): the set would not be
+    # what the runner runs.
     sweep_optin=$(roster_optin 2>/dev/null | tr '\n' ' ' || true)
     sweep_base=$(roster_suites 2>/dev/null | sed 's/\.spin2$//' | awk -v optin=" $sweep_optin" 'index(optin, " " $0 " ") == 0' | tr '\n' ' ' || true)
-    marked=$(printf '%s\n' "$text" | awk -v base="$sweep_base" -v optin="$sweep_optin" '
+    set_a=$(roster_set A 2>/dev/null || true)
+    set_b=$(roster_set B 2>/dev/null || true)
+    set_c=$(roster_set C 2>/dev/null || true)
+    marked=$(printf '%s\n' "$text" | awk -v base="$sweep_base" -v optin="$sweep_optin" -v seta="$set_a" -v setb="$set_b" -v setc="$set_c" '
         function trimsp(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
         function isq(c) { return (c == "\"" || c == "\047") }
         function stripq(s,   c) {
@@ -1169,8 +1228,8 @@ mode_sheet() {
             }
             return s
         }
-        function judge(line,   rest, consumed, before, seg, cut, p, isinv, tk, nt, j, t, arg, qc, k, closed, cl, n, el, i, e, incf, skip, hasonly, extra) {
-            extra = ""; BADMSG = ""; hasonly = 0; incf = 0; skip = 0
+        function judge(line,   rest, consumed, before, seg, cut, p, isinv, tk, nt, j, t, arg, qc, k, closed, cl, n, el, i, e, incf, skip, hasonly, extra, hasset, setnames, haslayer, hasflags, sn, s, sl, se, m) {
+            extra = ""; BADMSG = ""; hasonly = 0; incf = 0; skip = 0; hasset = 0; setnames = ""; haslayer = 0; hasflags = 0
             rest = line
             while (match(rest, /run_regression\.sh/)) {
                 consumed = length(line) - length(rest)
@@ -1188,11 +1247,23 @@ mode_sheet() {
                 if (before ~ /(\.\/|\/)$/ || before ~ /(^|[ \t`(])(bash|sh)([ \t]+(--|--?[A-Za-z][A-Za-z0-9_-]*|[-+]o[ \t]+[A-Za-z]+))*[ \t]+$/ || before ~ /^[ \t`$>]*$/) isinv = 1
                 for (j = 1; j <= nt; j++) if (tk[j] ~ /^--?[A-Za-z]/) isinv = 1
                 if (!isinv) continue
-                hasonly = 0; incf = 0; skip = 0
+                hasonly = 0; incf = 0; skip = 0; hasset = 0; setnames = ""; haslayer = 0; hasflags = 0
                 for (j = 1; j <= nt; j++) {
                     t = tk[j]
                     if (t == "") continue
                     if (t == "--include-format") incf = 1
+                    else if (t == "--layer" || substr(t, 1, 8) == "--layer=") haslayer = 1
+                    else if (t == "--flags" || substr(t, 1, 8) == "--flags=") hasflags = 1
+                    else if (t == "--set" || substr(t, 1, 6) == "--set=") {
+                        hasset = 1
+                        if (t != "--set") { BADMSG = t " is a form the runner refuses: write --set " stripq(substr(t, 7)); return "" }
+                        arg = ""
+                        for (j = j + 1; j <= nt; j++) if (tk[j] != "") { arg = tk[j]; break }
+                        arg = stripq(arg)
+                        if (arg == "" || substr(arg, 1, 1) == "-") { BADMSG = "--set names no run set"; return "" }
+                        if (arg !~ /^[ABC]$/) { BADMSG = "--set [" arg "] is not a run set (A, B or C)"; return "" }
+                        setnames = setnames " " arg
+                    }
                     else if (t == "--compile-only" || t == "--reformat-only" || t == "--help" || t == "-h") skip = 1
                     else if (t == "--only" || substr(t, 1, 7) == "--only=") {
                         hasonly = 1
@@ -1220,7 +1291,26 @@ mode_sheet() {
                         }
                     }
                 }
-                if (!hasonly && !skip) {
+                if (hasset) {
+                    if (hasonly) { BADMSG = "--set with --only, which the runner refuses: give one selection"; return "" }
+                    if (haslayer) { BADMSG = "--set with --layer, which the runner refuses: give one selection"; return "" }
+                    if (hasflags) { BADMSG = "--set with --flags, which the runner refuses: a flag build chooses its own suites"; return "" }
+                    n = split(setnames, sn, " ")
+                    for (i = 1; i <= n; i++) {
+                        s = sn[i]
+                        if (s == "C" && !incf) { BADMSG = "--set C without --include-format, which the runner refuses: set C holds the format and fsck suites, which erase the card"; return "" }
+                        sl = (s == "A") ? seta : ((s == "B") ? setb : setc)
+                        if (trimsp(sl) == "") { BADMSG = "--set " s " needs the run sets, and tools/run_regression.sh states no list for set " s; return "" }
+                        m = split(sl, se, ",")
+                        for (k = 1; k <= m; k++) {
+                            e = trimsp(se[k])
+                            if (e !~ /^[A-Za-z0-9_]+$/) { BADMSG = "run set " s " of tools/run_regression.sh holds [" e "], which is not a suite name"; return "" }
+                            if (index(" " base " " optin " ", " SD_RT_" e "_tests ") == 0) { BADMSG = "run set " s " of tools/run_regression.sh names [" e "], which is no roster suite"; return "" }
+                            if (!skip) extra = extra " SD_RT_" e "_tests"
+                        }
+                    }
+                }
+                if (!hasonly && !hasset && !skip) {
                     if (base == "") { BADMSG = "a run with no --only needs the roster, and tools/run_regression.sh has none"; return "" }
                     extra = extra " " base
                     if (incf) extra = extra " " optin

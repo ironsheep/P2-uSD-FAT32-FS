@@ -2279,6 +2279,8 @@ rv_compare_expect() {
 #   UNJUDGED_LINES[] (may be unset) -- "<suite>: <n> NOT RUN accepted unjudged (test #...)" per suite
 #   ROSTER_SUITES and SELECTION_NOTE (both may be unset or empty: a run of the whole roster) -- the
 #   suites in the whole roster, and the option that narrowed this run ("--layer L0", "--only seek")
+#   SET_SEL and SET_COMPLETE (both may be unset: no --set) -- the run set this run ran (A, B or C),
+#   and true when the run was every suite of that set, under no build arm, from its first suite
 #   APPARATUS_STATE and APPARATUS_NOTE (may be unset) -- whether a green apparatus run is recorded
 #   for the framework revision this sweep ran on (rv_apparatus_status)
 #   CLOSING_AUDIT_NOTE (may be unset or empty: a closing audit was run, and was clean) -- what the
@@ -2427,8 +2429,13 @@ rr_final_verdict() {
     if [[ -n "${APPARATUS_STATE:-}" && "$APPARATUS_STATE" != "green" ]]; then
         _s="${_s}, framework NOT PROVEN by a green apparatus run"
     fi
-    if [[ -n "${SELECTION_NOTE:-}" || ( -n "${ROSTER_SUITES:-}" && "$ROSTER_SUITES" != "$TOTAL_SUITES" ) ]]; then
-        # A narrowed roster is not the roster: the line says which suites it was and how many.
+    if [[ -n "${SET_SEL:-}" && "${SET_COMPLETE:-false}" == true && -z "$FROM_SUITE" && "$SUITES_RUN" == "$TOTAL_SUITES" ]]; then
+        # Every suite of one run set, under no build arm: the line names the set, never the roster. That
+        # every selected suite ran, from the first, is judged here too and not taken from the mark alone.
+        echo -e "  ${GREEN}Result: SET ${SET_SEL}: ALL $TOTAL_SUITES SUITES PASSED${_s}${NC}"
+    elif [[ -n "${SELECTION_NOTE:-}" || ( -n "${ROSTER_SUITES:-}" && "$ROSTER_SUITES" != "$TOTAL_SUITES" ) ]]; then
+        # A narrowed roster is not the roster: the line says which suites it was and how many. A set
+        # run resumed with --from, or built under a build arm, is one of these.
         echo -e "  ${GREEN}Result: SELECTED $SUITES_RUN OF ${ROSTER_SUITES:-?} SUITES PASSED (${SELECTION_NOTE:-a subset}; NOT a full sweep)${_s}${NC}"
     elif [[ -n "$FROM_SUITE" ]]; then
         echo -e "  ${GREEN}Result: ALL $SUITES_RUN SUITES PASSED (resumed from #$((START_INDEX + 1)))${_s}${NC}"

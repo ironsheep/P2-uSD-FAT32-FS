@@ -422,6 +422,12 @@ the run, as a suite outside the roster does today (`:2090-2122`). No argument st
 
 **Target.** A `--set` run that ran every suite of its set prints `Result: SET <x>: ALL n SUITES PASSED`; with
 `--from` it stays a subset. `tools/check_runner_verdicts.sh` gains fixtures for a complete set and a resumed set.
+Under a build arm (`--clock` off 320, `--hs-always`, `--user-build`, `--max-open-files`, `--debug-channels`) a set
+run also stays a subset, as a whole-roster arm run already does (`run_regression.sh`, the `build arm:` selection
+note): the `SET <x>: ALL` line means every suite of the set under no build arm (decided at «#324»'s design
+review, 2026-12-11; a clarification, no deliverable moves). The options that change a build without being an arm
+(`--external`, `--stack-report`, `--mem-watch`, `--timeout-scale`) leave a set run complete, as they leave a
+whole-roster run's `ALL` line: the two lines keep one rule.
 
 ### 8.3 The sheet judge
 

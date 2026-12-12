@@ -27,6 +27,7 @@
 #   --no-preflight     Skip the preflight card identify, the incoming audit and the closing audit
 #   --log <file>       Tee all output to <file> (poll it while a background run works)
 #   --layer <L>        Run only the suites in layer L0..L4 of the ladder (comma list allowed)
+#   --set <A|B|C>      Run only the suites of one run set (see RUN SETS)
 #   --user-build       The build a user ships: no SD_INCLUDE_STACK_CHECK (see BUILD ARMS)
 #   --flags <set>      One feature-flag build of the smoke suite (see BUILD ARMS)
 #   --max-open-files <1|8>  The handle pool at 1 or 8 slots instead of 6 (see BUILD ARMS)
@@ -79,13 +80,13 @@
 #                          advanced, instrument, test_hooks, all (SD_INCLUDE_ALL), demo (the flags
 #                          src/DEMO/SD_demo_shell.spin2 exports: ASYNC, RAW, REGISTERS, SPEED,
 #                          DEFRAG, HEALTH). A flag build is a user build; it does not combine with the
-#                          other knobs or with --layer and --only.
+#                          other knobs or with --layer, --only and --set.
 #   --max-open-files <n>   Builds the suites with -D RT_MAX_OPEN_FILES_<n>, n = 1 or 8; the driver's
 #                          default is 6. A suite honors it when it has an "#ifdef RT_MAX_OPEN_FILES_"
 #                          line choosing the driver declaration's override (tokens: pnut-ts -D cannot
 #                          carry a value, so each size is a named symbol). The roster is the suites
 #                          that honor it.
-#   --debug-channels <l>   Builds the L0 suites (unless --layer or --only chose others) with
+#   --debug-channels <l>   Builds the L0 suites (unless --layer, --only or --set chose others) with
 #                          -D SD_DBG_<NAME> for each channel in the comma list: init, mount, file,
 #                          dir, sector, status, ident, hspeed, api, recover. At most two: with
 #                          three lit, the L0 suites overrun the 16 KB table of debug() strings
@@ -93,6 +94,32 @@
 #
 # --user-build, --max-open-files and --debug-channels combine; each narrows the roster. Phase 1c
 # (the shipped consumers) is the full gate's, so an arm skips it.
+#
+# RUN SETS
+# --------
+# The roster is divided into three run sets, and every suite of it is in exactly one of them: set A
+# is run on every card, set B on a few nominated cards, set C once per release on one card. The lists
+# are _run_set_suites(), and _suite_set() names the set of one suite. A roster suite in no set, or in
+# more than one, refuses every run of suites (exit 1), as a suite file outside the roster does.
+#   --set <A|B|C>  Runs the suites of that set, in roster order, and no other: a run of each of the
+#                  three sets is a run of every suite of the roster. Refused (exit 1) with --layer or
+#                  --only (two selections), with --flags (a flag build chooses its own suites), and
+#                  for any set but A, B or C. Without --set the whole roster runs.
+#   --set C        Holds the format and fsck suites, which erase the card, so it is refused without
+#                  --include-format, the opt-in to that erase; the refusal holds under --compile-only,
+#                  so set C is never compiled short. Sets A and B hold no suite --include-format adds.
+# With the other options a set run is what a roster run is, over the set's suites:
+#   --from <name>      resumes inside the set: the match is looked for among the set's suites only,
+#                      and the set's suites before it are not run (nor compiled, nor sealed).
+#   --clock, --hs-always, --timeout-scale
+#                      build and time the set's suites as they do the roster's. --user-build,
+#                      --max-open-files and --debug-channels narrow the set to the suites the arm
+#                      can build; under --debug-channels the set replaces the L0 default.
+#   --seal <dir>       seals what the set run downloads: the set's suites (from --from on), the
+#                      identify, the audit and the formatter for each --seal-card.
+#   --manifest <file>  needs a row for every suite of the set: a seal made from the whole roster with
+#                      --include-format holds every set's suites, and a seal made from another set
+#                      lacks this one's and is refused before the card is touched.
 #
 # COMPILE PHASES
 # --------------
@@ -126,7 +153,7 @@
 #   --seal-check [--seal-card <8 hex>]...
 #                      Reads this invocation as its --seal would, up to the point where that --seal
 #                      builds its first binary, and exits there: every option, build-arm, roster,
-#                      --layer, --only and --from refusal a --seal of it meets is met here, with the
+#                      --set, --layer, --only and --from refusal a --seal of it meets is met here, with the
 #                      same message and exit 1. It then says whether the run formats the card (it does
 #                      unless --no-reformat; --reformat-only always) and whether a --seal-card names
 #                      the card whose formatter the seal would need: 0 the options, the selection and
@@ -404,6 +431,9 @@ TIMEOUT_SCALE=1
 # Comma list of suite short names (SD_RT_<name>_tests) to run instead of the roster; empty
 # runs the roster. Set by --only, which is checked against the roster after it is built.
 ONLY_SEL=""
+# The run set to run instead of the roster (A, B or C; empty runs the roster). Set by --set; the sets are
+# _run_set_suites(), checked against the roster after it is built (RUN SETS in the header).
+SET_SEL=""
 # The build arms (see BUILD ARMS in the header). USER_BUILD is the build without
 # SD_INCLUDE_STACK_CHECK; FLAGS_SET names one feature-flag build of the smoke suite; POOL_SIZE is the
 # MAX_OPEN_FILES arm (1 or 8, empty for the driver's default); DEBUG_CHANNELS is the comma list of
@@ -510,6 +540,20 @@ while [[ $# -gt 0 ]]; do
             ONLY_SEL="$2"
             shift 2
             ;;
+        --set)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo -e "${RED}Error: --set requires a run set: A, B or C${NC}"
+                exit 1
+            fi
+            case "$2" in
+                A|B|C) SET_SEL="$2" ;;
+                *)
+                    echo -e "${RED}Error: --set takes A, B or C (the three run sets of the roster); got '$2'${NC}"
+                    exit 1
+                    ;;
+            esac
+            shift 2
+            ;;
         --user-build)      USER_BUILD=true; shift ;;
         --hs-always)       HS_ALWAYS=true; shift ;;
         --clock)
@@ -574,7 +618,7 @@ while [[ $# -gt 0 ]]; do
             echo "           | --seal-check [--seal-card <8 hex>]...]"
             echo "          [--external] [-p <PropPlug>] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
-            echo "          [--mem-watch] [--layer L0|L1|L2|L3|L4[,...]]"
+            echo "          [--mem-watch] [--layer L0|L1|L2|L3|L4[,...]] [--set A|B|C]"
             echo "          [--no-clean-each] [--format-spc 1|2|4|8|16|32|64] [--only <name>[,<name>...]]"
             echo "          [--timeout-scale <n>] [--user-build] [--flags <set>] [--max-open-files 1|8]"
             echo "          [--debug-channels <name>[,<name>]]"
@@ -631,8 +675,25 @@ while [[ $# -gt 0 ]]; do
             echo "                     and audit around each. Names are the suite names without SD_RT_"
             echo "                     and _tests (seek,file_ops); an unknown name is refused with the"
             echo "                     valid ones. format and fsck need --include-format. Not combinable with"
-            echo "                     --layer (refused). Composes with --format-spc and --from. A"
+            echo "                     --layer or --set (refused). Composes with --format-spc and --from. A"
             echo "                     subset: it does not certify."
+            echo "  --set <A|B|C>      Run only the suites of one run set, in roster order. Every roster suite"
+            echo "                     is in exactly one set, so the three sets together are the roster:"
+            echo "                       A  the suites run on every card"
+            echo "                       B  the suites run on the nominated cards"
+            echo "                       C  the suites run once per release, on one card, format and the fsck"
+            echo "                          suites among them, which erase the card: --set C is refused"
+            echo "                          without --include-format, under --compile-only too"
+            echo "                     The sets' suites are listed in the _run_set_suites function of this script,"
+            echo "                     and a --set run's banner lists the suites it runs."
+            echo "                     Refused with --layer, --only or --flags, and for any other set name."
+            echo "                     --from resumes inside the set. --clock, --hs-always and --timeout-scale"
+            echo "                     build and time the set's suites as the roster's; --user-build,"
+            echo "                     --max-open-files and --debug-channels narrow it to what the arm builds."
+            echo "                     --seal seals what the set run downloads; under --manifest every suite"
+            echo "                     of the set needs a row (a seal of the whole roster with --include-format"
+            echo "                     holds every set). A roster suite in no set, or in two, refuses every run"
+            echo "                     of suites."
             echo "  --user-build       BUILD ARM: the build a user ships. Compiles the suites with"
             echo "                     -D RT_USER_BUILD, which takes SD_INCLUDE_STACK_CHECK out of each"
             echo "                     suite's flag block. The roster is the suites that honor it; the rest"
@@ -654,14 +715,14 @@ while [[ $# -gt 0 ]]; do
             echo "                                    cogcwd, stress)"
             echo "                       demo         ASYNC + RAW + REGISTERS + SPEED + DEFRAG + HEALTH, the demo shell's set"
             echo "                     Does not combine with --user-build, --max-open-files, --debug-channels,"
-            echo "                     --layer or --only."
+            echo "                     --layer, --only or --set."
             echo "  --max-open-files <n>  BUILD ARM: the handle pool at n slots (1 or 8; the default is 6)."
             echo "                     Compiles with -D RT_MAX_OPEN_FILES_<n>; the roster is the suites that"
             echo "                     honor it (multihandle)."
             echo "  --debug-channels <list>  BUILD ARM: the driver's debug channels lit, comma list of at most"
             echo "                     two of init, mount, file, dir, sector, status, ident, hspeed, api,"
             echo "                     recover. Compiles with -D SD_DBG_<NAME>; runs the L0 suites unless"
-            echo "                     --layer or --only chose others."
+            echo "                     --layer, --only or --set chose others."
             echo "  --clock <MHz>      BUILD ARM: the suites' system clock, one of 200 201 250 251 300 301 320 340 (any"
             echo "                     other value exits 64). Passes -D SD_TEST_CLK_<MHz>; 320, the default, passes"
             echo "                     nothing. Combines with every other knob. The format, identify and audit"
@@ -728,6 +789,8 @@ while [[ $# -gt 0 ]]; do
             echo "  $0 --include-format             # Full regression + format suite"
             echo "  $0 --from volume                # Resume from SD_RT_volume_tests"
             echo "  $0 --compile-only               # Compile check only (never touches the card)"
+            echo "  $0 --set A                      # Run set A, the suites run on every card"
+            echo "  $0 --set C --include-format     # Run set C, format and fsck among them (erases the card)"
             echo "  $0 --only defrag --seal logs/seal/x --seal-card 00000F14   # container: seal a run's binaries"
             echo "  $0 --only defrag --manifest logs/seal/x/manifest.tsv       # bench: run them, compiling nothing"
             echo "  $0 --external                   # Full regression on external SD header"
@@ -829,8 +892,8 @@ _arm_define() {   # _arm_define <symbol>
 }
 
 if [[ -n "$FLAGS_SET" ]]; then
-    if [[ "$USER_BUILD" == true || -n "$POOL_SIZE" || -n "$DEBUG_CHANNELS" || -n "$LAYER_SEL" || -n "$ONLY_SEL" ]]; then
-        echo -e "${RED}Error: --flags builds the smoke suite alone as a user build; it does not combine with --user-build, --max-open-files, --debug-channels, --layer or --only${NC}"
+    if [[ "$USER_BUILD" == true || -n "$POOL_SIZE" || -n "$DEBUG_CHANNELS" || -n "$LAYER_SEL" || -n "$ONLY_SEL" || -n "$SET_SEL" ]]; then
+        echo -e "${RED}Error: --flags builds the smoke suite alone as a user build; it does not combine with --user-build, --max-open-files, --debug-channels, --layer, --only or --set${NC}"
         exit 1
     fi
     FLAG_SYMBOLS=""
@@ -932,7 +995,7 @@ if [[ -n "$DEBUG_CHANNELS" ]]; then
     for _chan in ${DEBUG_CHANNELS//,/ }; do
         _arm_define "SD_DBG_$(echo "$_chan" | tr '[:lower:]' '[:upper:]')"
     done
-    ARM_NOTES+=("debug channels lit: ${DEBUG_CHANNELS} (-D SD_DBG_*); roster = the L0 suites unless --layer or --only chose others")
+    ARM_NOTES+=("debug channels lit: ${DEBUG_CHANNELS} (-D SD_DBG_*); roster = the L0 suites unless --layer, --only or --set chose others")
 fi
 
 if [[ -n "$CLOCK_MHZ" && "$CLOCK_MHZ" != 320 ]]; then
@@ -972,8 +1035,8 @@ if [[ "$SEAL_CHECK" == true ]]; then
 fi
 
 # _seal_check_end -- with --seal-check: the answer, and the exit. It is called at the two places where a --seal of this
-# invocation calls _seal_vehicles, its first build: in the --reformat-only block, and after the roster, build-arm,
-# --layer, --only and --from refusals. Between the option parse and those two places --seal-check runs what --seal runs
+# invocation calls _seal_vehicles, its first build: in the --reformat-only block, and after the roster, run-set,
+# build-arm, --layer, --only and --from refusals. Between the option parse and those two places --seal-check runs what --seal runs
 # but the seal's opening (SEAL_DIR is empty, so no directory is made and seal_open is not called), and the transcript
 # is not opened for it: nothing on that path writes a file or starts a program other than grep on the suite sources.
 _seal_check_end() {
@@ -1811,7 +1874,8 @@ SUITES+=(
 )
 
 # Tier 0, the test hooks the file and directory silos use as fixtures. They act on a mounted
-# volume, so they run after the mount silo and before every suite that uses a hook. 600 s, the
+# volume, so the roster puts them after the mount silo and before every suite that uses a hook
+# (so a broken hook is found here first; no suite needs this one to have run). 600 s, the
 # bench's cap on one call: the oracle's self-check, a raw fill and wipe of one directory cluster,
 # free-cluster scans from cluster 2, and two erases with a read of every sector of the erase block
 # (240 s budgeted before), plus the clock, idle-worker, busy-hold, pre-mount and stager groups,
@@ -1876,12 +1940,13 @@ SUITES+=(
     # clusters: each pass reads 131,072 FAT sectors at about 1 ms, so two or three passes with the
     # rest of the suite come to about 380 to 578 s, which 600 s still covers.
     "SD_RT_file_ops_tests.spin2:600"
-    # The file-write silo runs before the file-read silo, whose reads are judged against data the
-    # write calls put on the card. 540 s, estimated and not yet measured. At 64 sectors per
-    # cluster: about 75 tests of 300 to 900 raw sector reads each (a snapshot taken and read
-    # again) plus the oracle's self-check, about 100 s. The three MAX_FILE_SIZE tests each plant a
-    # legal chain of 2^32 / cluster bytes clusters (131,072 at 64 sectors per cluster, 1,048,576 at
-    # 8, 8.4 million at 1) in both FATs, 8 FAT sectors a transfer, and open the file, which walks
+    # The file-write silo. The roster is ordered foundational-first, and no suite needs what
+    # another left on the card, so a run set or a --from resume can start at any suite. Its 700 s
+    # is estimated and not yet measured. At 64 sectors per cluster: about 75 tests of 300 to 900
+    # raw sector reads each (a snapshot taken and read again) plus the oracle's self-check, about
+    # 100 s. The three MAX_FILE_SIZE tests each plant a legal chain of 2^32 / cluster bytes
+    # clusters (131,072 at 64 sectors per cluster, 1,048,576 at 8, 8.4 million at 1) in both
+    # FATs, 8 FAT sectors a transfer, and open the file, which walks
     # the whole chain: at an estimated 13 us a link (the 9.6 us per link the guard-limb suite
     # measured for freeClusterChain()'s heavier loop, and a FAT sector read for each 128 links),
     # 1.7 s an open at 64 sectors per cluster, 14 s at 8. Each case also runs predictAlloc()'s
@@ -2046,6 +2111,7 @@ SUITES+=(
 # 19% margin. The timeouts are multiplied by
 # --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
 # the run loop).
+OPTIN_FROM=${#SUITES[@]}   # where the suites this block adds begin in SUITES (OPTIN_NAMES, below)
 if [[ "$INCLUDE_FORMAT" == true ]]; then
     SUITES+=("SD_RT_format_tests.spin2:600")
     SUITES+=("SD_RT_fsck_tests.spin2:1000")
@@ -2057,6 +2123,12 @@ if [[ "$INCLUDE_FORMAT" == true ]]; then
     SUITES+=("SD_RT_fsck_guards_tests.spin2:1200")
     SUITES+=("SD_RT_fsck_windows_tests.spin2:1950")
 fi
+# OPTIN_NAMES: the suite files the block above added, space separated and padded with spaces, for the banner's
+# Format+fsck line, which names the ones a run selects.
+OPTIN_NAMES=" "
+for (( i = OPTIN_FROM; i < ${#SUITES[@]}; i++ )); do
+    OPTIN_NAMES="${OPTIN_NAMES}${SUITES[$i]%%:*} "
+done
 
 TOTAL_SUITES=${#SUITES[@]}
 
@@ -2150,6 +2222,103 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
     esac
 }
 
+# --- Run sets: the roster divided in three (RUN SETS in the header) ------------------------------
+#
+# Every roster suite is in exactly one set, so a run of each set is a run of the roster. The lists in
+# _run_set_suites() are the one statement of the sets; _suite_set() and the check below read them.
+# Each set is one line: its suites' short names (SD_RT_<name>_tests), comma separated, in double
+# quotes. A list's order is not the run's order, which is always the SUITES array's.
+_run_set_suites() {   # _run_set_suites <A|B|C> -> the set's suites, short names, comma list; empty for any other name
+    case "$1" in
+        A)  echo "raw_sector,multiblock,crc_validation,register,identify,speed,mount,smoke,recovery,read_write,coherence,hs_integrity" ;;
+        B)  echo "error_injection,mount_interaction,file_ops,file_write,fatchain,multihandle,seek,write_read_seek,volume,directory,dirhandle,multicog,cogcwd,timestamp,stress,async,defrag" ;;
+        C)  echo "lifecycle,test_hooks,error_handling,guard_limb,idle_worker,fifo,clock_start,clock_rate,session,format,fsck,fsck_guards,fsck_windows" ;;
+        *)  echo "" ;;
+    esac
+}
+
+_suite_set() {   # _suite_set <suite basename> -> every set whose list holds it (A, B, C), space separated; empty in none
+    local short="${1#SD_RT_}" s sets=""
+    short="${short%_tests}"
+    for s in A B C; do
+        if [[ ",$(_run_set_suites "$s")," == *",${short},"* ]]; then
+            sets="${sets}${sets:+ }${s}"
+        fi
+    done
+    echo "$sets"
+}
+
+# EVERY ROSTER SUITE IN EXACTLY ONE SET, checked on every run, with --set or without it. A suite in no
+# set is left out of every set run, and the three set runs of a release would certify a short roster
+# with nothing saying so; a suite in two runs twice. The suites checked are the SUITES array and the
+# suite files on disk, so the four suites the array holds only under --include-format are checked
+# without it too (any other suite file outside the array was refused by the roster check above).
+# Like the roster check this refuses rather than placing the suite: which set it belongs to is a decision.
+# With --set, SET_SIZE counts the roster suites of the chosen set.
+SET_NAMES=" "
+for entry in "${SUITES[@]}"; do
+    SET_NAMES="${SET_NAMES}${entry%%:*} "
+done
+for suite_path in "$REGTEST_DIR"/SD_RT_*_tests.spin2; do
+    [[ -e "$suite_path" ]] || continue
+    suite_file="${suite_path##*/}"
+    [[ "$SET_NAMES" == *" ${suite_file} "* ]] || SET_NAMES="${SET_NAMES}${suite_file} "
+done
+SET_NONE=()
+SET_TWICE=()
+SET_SIZE=0
+for suite_file in $SET_NAMES; do
+    _sets="$(_suite_set "${suite_file%.spin2}")"
+    case "$_sets" in
+        "")     SET_NONE+=("$suite_file") ;;
+        *" "*)  SET_TWICE+=("$suite_file (sets ${_sets// /, })") ;;
+        *)
+            if [[ -n "$SET_SEL" && "$_sets" == "$SET_SEL" ]]; then
+                SET_SIZE=$((SET_SIZE + 1))
+            fi
+            ;;
+    esac
+done
+if [[ ${#SET_NONE[@]} -gt 0 || ${#SET_TWICE[@]} -gt 0 ]]; then
+    echo ""
+    echo -e "${RED}${BOLD}REFUSING TO RUN -- the run sets do not hold every roster suite exactly once.${NC}"
+    echo ""
+    if [[ ${#SET_NONE[@]} -gt 0 ]]; then
+        echo "These roster suites are in no run set:"
+        for _s in "${SET_NONE[@]}"; do echo -e "  ${RED}${_s}${NC}"; done
+        echo ""
+    fi
+    if [[ ${#SET_TWICE[@]} -gt 0 ]]; then
+        echo "These roster suites are in more than one run set:"
+        for _s in "${SET_TWICE[@]}"; do echo -e "  ${RED}${_s}${NC}"; done
+        echo ""
+    fi
+    echo "The three run sets together are the roster: a suite in no set is left out of"
+    echo "every set run, and a suite in two runs twice. Put each in exactly one set's"
+    echo "list in the _run_set_suites function (which set is a decision, which is why this"
+    echo "is not automatic), then re-run."
+    echo ""
+    exit 1
+fi
+
+# --set refuses the other selections, and set C refuses to run without the opt-in to the erase its
+# format and fsck suites make. Both are checked here, before any build arm, so the message names the
+# rule broken; the set's suites are chosen below, after the build arms.
+if [[ -n "$SET_SEL" ]]; then
+    if [[ -n "$LAYER_SEL" ]]; then
+        echo -e "${RED}Error: --set and --layer cannot be combined; give one selection${NC}"
+        exit 1
+    fi
+    if [[ -n "$ONLY_SEL" ]]; then
+        echo -e "${RED}Error: --set and --only cannot be combined; give one selection${NC}"
+        exit 1
+    fi
+    if [[ "$SET_SEL" == C && "$INCLUDE_FORMAT" != true ]]; then
+        echo -e "${RED}Error: --set C holds the format and fsck suites, which erase the card, and they join the run only with --include-format: give it to run set C (refused under --compile-only too, so set C is never built short)${NC}"
+        exit 1
+    fi
+fi
+
 # The whole roster's size and the option that narrowed it, kept for the result line: a verdict
 # over a subset must name the subset, and cannot say ALL.
 ROSTER_SUITES=$TOTAL_SUITES
@@ -2239,10 +2408,32 @@ if [[ "$ARM_ACTIVE" == true ]]; then
     SUITES=("${_ARM_KEPT[@]}")
     TOTAL_SUITES=${#SUITES[@]}
     SELECTION_NOTE="build arm: ${TOTAL_SUITES} suite(s) of ${ROSTER_SUITES} can be built that way"
-    # The debug-channel arm is the L0 subset (D3) unless the caller chose layers or suites.
-    if [[ -n "$DEBUG_CHANNELS" && -z "$LAYER_SEL" && -z "$ONLY_SEL" ]]; then
+    # The debug-channel arm is the L0 subset (D3) unless the caller chose layers, suites or a run set.
+    if [[ -n "$DEBUG_CHANNELS" && -z "$LAYER_SEL" && -z "$ONLY_SEL" && -z "$SET_SEL" ]]; then
         LAYER_SEL="L0"
     fi
+fi
+
+# --- --set: run one run set -------------------------------------------------------------------------
+# Filtering keeps the SUITES order. It runs after the build arms, which may have narrowed the roster to
+# the suites they can build, and before --from, which then resumes within the set. --layer, --only and
+# --flags were refused with it above.
+if [[ -n "$SET_SEL" ]]; then
+    _SELECTED=()
+    for entry in "${SUITES[@]}"; do
+        _base="${entry%%:*}"
+        _base="${_base%.spin2}"
+        if [[ "$(_suite_set "$_base")" == "$SET_SEL" ]]; then
+            _SELECTED+=("$entry")
+        fi
+    done
+    if [[ ${#_SELECTED[@]} -eq 0 ]]; then
+        echo -e "${RED}Error: --set ${SET_SEL} selects no suite of this build${NC}"
+        exit 1
+    fi
+    SUITES=("${_SELECTED[@]}")
+    TOTAL_SUITES=${#SUITES[@]}
+    SELECTION_NOTE="--set ${SET_SEL}: ${TOTAL_SUITES} of the ${SET_SIZE} suite(s) of set ${SET_SEL}"
 fi
 
 if [[ -n "$LAYER_SEL" ]]; then
@@ -2351,6 +2542,14 @@ if [[ -n "$FROM_SUITE" ]]; then
     echo ""
 fi
 
+# SET_COMPLETE: true when a --set run's selection is the whole of its set, under no build arm, from the
+# set's first suite (no --from). Such a run, if no suite of it fails, has run every suite of
+# its set; any other selection, a set run under an arm or resumed with --from among them, leaves it false.
+SET_COMPLETE=false
+if [[ -n "$SET_SEL" && "$ARM_ACTIVE" != true && -z "$FROM_SUITE" && $TOTAL_SUITES -eq $SET_SIZE ]]; then
+    SET_COMPLETE=true
+fi
+
 # --seal-check ends here: no refusal stands between this line and the --seal block's first build (the banner between
 # them prints, reads git and the apparatus stamp, and refuses nothing).
 if [[ "$SEAL_CHECK" == true ]]; then
@@ -2373,7 +2572,10 @@ fi
 # Without it, "was this measured bare or with --clean-each?" is unanswerable after the
 # fact, and two runs that are NOT comparable look identical in the log.
 echo "  Invocation:  ./$(basename "$0")${REGRESSION_ARGV:+ }${REGRESSION_ARGV}"
-if [[ -n "$SELECTION_NOTE" ]]; then
+if [[ "$SET_COMPLETE" == true ]]; then
+    # A whole run set under no build arm is what a set's result line certifies (SET <x>: ALL in the verdict).
+    echo "  Selection:   ${SELECTION_NOTE} (of ${ROSTER_SUITES} in the roster) -- every suite of set ${SET_SEL}, under no build arm"
+elif [[ -n "$SELECTION_NOTE" ]]; then
     echo "  Selection:   ${SELECTION_NOTE} (of ${ROSTER_SUITES} in the roster) -- a subset, not a certification"
 fi
 if [[ "$ARM_ACTIVE" == true ]]; then
@@ -2497,7 +2699,24 @@ elif [[ "$GIT_STAMP" == *-dirty ]]; then
     echo "               ^^ dirty stamp is DOCUMENTATION ONLY -- source is clean at"
     echo "                  ${GIT_SRC_SHA}, so this result IS reproducible. Not a stop."
 fi
-echo "  Format+fsck: $([[ "$INCLUDE_FORMAT" == true ]] && echo "INCLUDED (destructive!)" || echo "excluded")"
+# The suites --include-format added that this run runs (its selection, from the --from suite on): the option can be
+# given to a selection that holds none of them, and the line then says so rather than that they are included.
+_optin_held=""
+for i in "${!SUITES[@]}"; do
+    [[ $i -lt $START_INDEX ]] && continue
+    _f="${SUITES[$i]%%:*}"
+    if [[ "$OPTIN_NAMES" == *" ${_f} "* ]]; then
+        _f="${_f#SD_RT_}"
+        _optin_held="${_optin_held}${_optin_held:+ }${_f%_tests.spin2}"
+    fi
+done
+if [[ "$INCLUDE_FORMAT" != true ]]; then
+    echo "  Format+fsck: excluded"
+elif [[ -n "$_optin_held" ]]; then
+    echo "  Format+fsck: INCLUDED (destructive!): ${_optin_held}"
+else
+    echo "  Format+fsck: none in this selection (--include-format is given, and the selection holds no format or fsck suite)"
+fi
 echo "  SD pins:     $([[ "$EXTERNAL_PINS" == true ]] && echo "EXTERNAL header (base pin 16)" || echo "P2 Edge onboard slot")"
 if [[ "$COMPILE_ONLY" == true ]]; then
     echo "  Card:        untouched (compile only)"
@@ -2595,6 +2814,16 @@ if [[ -n "$ONLY_SEL" ]]; then
 fi
 if [[ -n "$LAYER_SEL" ]]; then
     echo "  Layers:      ${LAYER_SEL} only (${TOTAL_SUITES} suites) -- a subset, NOT certifying"
+fi
+if [[ -n "$SET_SEL" ]]; then
+    _set_list=""
+    for entry in "${SUITES[@]}"; do
+        _short="${entry%%:*}"
+        _short="${_short%.spin2}"
+        _short="${_short#SD_RT_}"
+        _set_list="${_set_list}${_set_list:+ }${_short%_tests}"
+    done
+    echo "  Set:         ${SET_SEL} (${TOTAL_SUITES} suites, roster order): ${_set_list}"
 fi
 echo ""
 

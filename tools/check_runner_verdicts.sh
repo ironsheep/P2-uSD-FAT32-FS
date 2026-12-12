@@ -45,7 +45,8 @@
 #   rr_pass  rr_fail  rr_reason  rr_anomaly  rr_not_run  rr_not_run_note  rr_expect_state
 #   rr_undeclared  rr_infra_cause  rr_binary_md5  rr_run_exit  nul_from  |
 #   kind  args  usage_says (text the console must hold)  |  total_suites  failed_suites  hang_lines  infra_suites  terminal_anomalies
-#   not_run_lines  undeclared_lines  roster_suites  selection_note  apparatus_state  apparatus_note
+#   not_run_lines  undeclared_lines  roster_suites  selection_note  set_sel  set_complete  from_suite  suites_run
+#   apparatus_state  apparatus_note
 #   planted_reformats  reformat_failed  closing_audit_fail  closing_audit_note  preflight_fsck_fail  final_exit
 #   final_says  final_lacks  |  status  digest  stamp  |  suite  declares  |  compare (match | mismatch) and the probe
 #   keys above, plus oracle (list values are separated by '|'). rt_not_run is the phrase run_test.sh prints for
@@ -62,6 +63,9 @@
 #   the same way.
 #   rt_unjudged and rr_unjudged (kind=log) are rv_unjudged_phrase after run_test.sh's scan and on the
 #   sweep's row; unjudged_lines (kind=final) are the sweep's UNJUDGED_LINES ('|' separated).
+#   set_sel and set_complete (kind=final) are the sweep's SET_SEL and SET_COMPLETE (empty and false when not
+#   stated); from_suite and suites_run are a run resumed with --from, its --from and the suites it ran
+#   (suites_run defaults to total_suites).
 #   kind=glue   static: run_test.sh (the --run-test path) holds every line of needs= ('|' separated) as
 #               a whole line, in that order; proven by adding a line it does not hold.
 #   silence_silent and silence_limit (with silence_flag): the seconds parsed from the flag text.
@@ -309,6 +313,12 @@ check_one() (
             [[ ${#FAILED_SUITES[@]} -gt 0 ]] && FAILED_SUITE="${FAILED_SUITES[${#FAILED_SUITES[@]}-1]}"
             ROSTER_SUITES="$(get_key "$exp" roster_suites)" || ROSTER_SUITES=""
             SELECTION_NOTE="$(get_key "$exp" selection_note)" || SELECTION_NOTE=""
+            # A run resumed with --from: from_suite is its --from, suites_run the suites it ran of the selection.
+            FROM_SUITE="$(get_key "$exp" from_suite)" || FROM_SUITE=""
+            SUITES_RUN="$(get_key "$exp" suites_run)" || SUITES_RUN=$TOTAL_SUITES
+            START_INDEX=$((TOTAL_SUITES - SUITES_RUN))
+            SET_SEL="$(get_key "$exp" set_sel)" || SET_SEL=""
+            SET_COMPLETE="$(get_key "$exp" set_complete)" || SET_COMPLETE=false
             APPARATUS_STATE="$(get_key "$exp" apparatus_state)" || APPARATUS_STATE=""
             APPARATUS_NOTE="$(get_key "$exp" apparatus_note)" || APPARATUS_NOTE=""
             out="$(rr_final_verdict)"
