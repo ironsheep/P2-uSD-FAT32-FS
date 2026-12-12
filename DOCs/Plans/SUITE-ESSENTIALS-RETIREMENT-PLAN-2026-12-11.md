@@ -1137,3 +1137,68 @@ the author only).
 
 **No questions remain open on the plan.** What Stephen has not ruled on is flagged at the hand-back (gate aspect
 2), not asked: each is a departure made by the measure he approved, shown so he can reverse it.
+
+## Task set (generated 2026-12-11)
+
+Twenty-seven tasks, «#322» to «#348», tag `suite-essentials`, created in this order so creation order is the
+order (`seq` 24 to 50 in the medium band; none carries a priority or a dependency). The older open tasks sit in
+higher priority bands, so `todo_next` offers them first: this sprint's tasks are started by id, in `seq` order.
+The full record of the generation passes (order, rework, environment split, green-ordering, dispatch shape, the
+anchors re-opened) is filed in `DOCs/Analysis/study-320-returns/plan-research/TASK-SET-DRAFT.md`, where the tasks
+are `T1` to `T27` and `T<k>` is «#(321+k)». What execution needs from it:
+
+- **Order.** «#322» proves the list before any suite is edited. «#323» and «#324» build the tool substrate.
+  «#325» states the setup-step convention before any task applies it. «#326» to «#328» edit suites by today's
+  numbers and move no test number. «#329» to «#337» retire, run set by run set. «#338» to «#341» add or move
+  tests after the retirement, so the list's numbers hold while it runs. «#342» closes the CRC wording, «#343»
+  documents, «#344» is the style gate, «#345» regenerates the md5 table, «#346» seals and flips. «#347» runs
+  during the bench wait and touches no source. «#348» reads the return.
+- **Atomic green-units:** none. Every pair was checked; each task ends green on its own. The hardware reds open
+  today (RC1 on card 3, RC2 on cards 25 and 11) are made by no task and are predicted red on the sheet.
+- **Dispatch shape:** `arbiter-serial`, the project default; nothing differs for the resume key. **Two-phase:**
+  «#324» (the `--set` lookup and its refusals; first dispatch returns the design with `--set A` applied) and
+  «#329» (the conversion and renumbering pattern; first dispatch returns it applied to coherence and speed).
+  **Gates over the sprint's own output:** «#344» after «#323» to «#343»; «#346» after «#323» to «#345»; «#348»
+  after the visit.
+- **Departures from one task per section,** each for a stated reason in the filed record: the setup-step
+  convention is its own early task; section 7 is split into its tools half and its suite half; the documentation
+  is split before and after the seal; the roster count comments move with the retirement task that changes the
+  count; the line refreshes of the switched-off punch entries move after the seal, when the lines are final.
+- **Section 16's first step cannot run in the container** (it needs the board): each new test prints the observed
+  values before its checks, the visit runs the unchanged and the seeded driver, and «#348» keeps or drops the
+  test. A choice proved wrong there costs a plan revision and another visit.
+
+| Plan § | Deliverable | Task | seq |
+| ------ | ----------- | ---- | --- |
+| §1 | the list verified against today's suites | «#322» | 24 |
+| §2 | retire 118 tests (41 and 42 held) | «#329» to «#335», «#337» | 31-37, 39 |
+| §3 | guard_limb floor fold, and the two write-floor mutations (R1) | «#336» | 38 |
+| §3 | the two floor mutations run and scored | «#346», «#348» | 48, 50 |
+| §4 | setup steps: the convention, naming the proof of its failing side | «#325» | 27 |
+| §4 | setup steps: 85 conversions, each read for its `requireSetup()` call and label | «#329» to «#337» | 31-39 |
+| §4 | failing side: the existing pair `RT_apparatus_require_setup` (R2), run and scored | «#346», «#348» | 48, 50 |
+| §5 | declarations and counts | «#329» to «#340» (each for its suites); «#327» (fixed checks) | 29, 31-42 |
+| §6 | manifest entries | «#328» to «#341» | 30-43 |
+| §7 | relative totals (tools half) | «#323» | 25 |
+| §7 | mount arms' comments, static stack depth (suite half) | «#330» | 32 |
+| §7 | measured stack depth, if below | «#346» (row), «#348» (constant) | 48, 50 |
+| §8.1-8.3, 8.5 | `--set`, the set verdict, the sheet judge, the roster comment | «#324» | 26 |
+| §8.4 | catalog md5 table | «#345» | 47 |
+| §9 | NOT RUN declarations; fsck size gates read at the desk (R3) | «#327»; README list in «#343» | 29, 45 |
+| §9 | holder 24: set A and the five size-gated set B suites by `--only` (R3) | «#346», «#348» | 48, 50 |
+| §10 | test-file defects | «#328»; clock_rate header in «#337» | 30, 39 |
+| §11 | held driver items to the fix queue | «#347» | 49 |
+| §12 | the visit: sheet, seal, flip | «#346» | 48 |
+| §12 | the visit: return | «#348» | 50 |
+| §13 | punch entries the retirement touches | «#326», «#329», «#330», «#332», «#333», «#335», «#336», «#337», «#340»; line refreshes «#347» | 28, 31-32, 34-35, 37-39, 42, 49 |
+| §14 | the sort (entries taken in 15 to 18; the left entries need no task) | none | - |
+| §15 | last-cluster test, and its forced-failure mutation of the suite (R2) | «#338»; run «#346», scored «#348» | 40, 48, 50 |
+| §16 | items 2 and 6 (recovery) | «#339» | 41 |
+| §16 | items 3 and 4 (lifecycle, error_injection) | «#340» | 42 |
+| §17 | coherence read-backs, and the neighbour mutation of the suite (R2) | «#341»; run «#346», scored «#348» | 43, 48, 50 |
+| §18 | three CRC entries | «#342» | 44 |
+| §19 | three-cards test fixes and evidence builds | «#326» | 28 |
+| §19 | evidence runs | «#346», «#348» | 48, 50 |
+| Blast radius | in-tree documents | «#343» (and «#325») | 45 |
+| Blast radius | plan documents, punch list | «#347» | 49 |
+| Overlay | style conformance | «#344» | 46 |
