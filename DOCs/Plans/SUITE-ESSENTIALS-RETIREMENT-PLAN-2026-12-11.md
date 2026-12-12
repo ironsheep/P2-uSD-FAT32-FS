@@ -308,8 +308,11 @@ its own audit pair.
 
 **Target.** Both `.expect` files state their totals, failed test and scored-nothing test relative to the declared
 count, and their comments describe the 74-test mount suite. `stack_neg`'s offsets are recomputed when the suite
-is cut, because one test after its probe becomes an unscored step (revision R4). If the static depth of the mount suite's root falls below 134, the measured figure is re-taken on the
-bench with `--stack-report` in the sprint's visit; the constant is changed only to a measured value.
+is cut, because one test after its probe becomes an unscored step (revision R4). Neither negative arm prints a
+declaration (`SD_RT_mount_tests.spin2:687-693`), so for them the form reads the declared count from the suite
+source the expectation names, not from the run's log as the control arm's does (`tools/lib_verdict.sh:1858-1874`).
+If the static depth of the mount suite's root falls below 134, the measured figure is re-taken on the bench with
+`--stack-report` in the sprint's visit; the constant is changed only to a measured value.
 
 **Verify.** Normal: `tools/run_apparatus.sh` green at the new framework digest (hardware); at the desk,
 `tools/check_runner_verdicts.sh` passes with a fixture for the relative form. Edge: both arms assume a
@@ -894,7 +897,8 @@ Each line: the date, what changed, and its one cause code (`sprint-plan` §6).
   declared-1 becomes declared, Pass declared-3 becomes declared-2, and the two test numbers with them). «#330»
   recomputes the four values; nothing else changes. Found by the task-set audit. Section 7.
 
-All four were decided by the author as engineering (how a verify case is proved), by one rule: a named case is
+R4 is a correction of arithmetic. R1 to R3 were decided by the author as engineering (how a verify case is
+proved), by one rule: a named case is
 proved on hardware under the seal where a route exists, and the cheapest such route is taken. R3's narrowing for
 the fsck suites is shown to Stephen at the hand-back of the task set.
 
@@ -1198,6 +1202,17 @@ no task retires `error_injection` 41 or 42, edits the driver or writes a README 
   `.release/README.md` itself; the suite README still has no twin. «#348»'s stack constant is a measured value,
   not a check's logic, so it takes no fixture. Line anchors cited for «#339» and «#341» move when earlier tasks
   edit those suites; each is also named by function or test.
+
+**Second round (a fresh agent, on the four rewritten bodies, R4 and the board order): SET READY.** It worked out
+`stack_neg`'s values independently and they match «#330» and the bench in every value (109, 107, 2, 108, 109
+today; 74, 72, 2, 73, 74 after the cut; `cogmap_neg` 75, 74, 1 with failed test 16). It found two things in
+«#323», both fixed there: its text read as if the arms' constants never change, and it did not say where the
+declared count comes from for an arm that prints no declaration (the control arm's route reads the run's log,
+which these arms leave without one). Minor, answered here: «#330»'s header anchor (`:578-583`) is the tail of a
+block that runs `:559-583`, and the stale-number sweep cannot see a comment that gives a bare number, so the
+mount header, its card-dependent list comment (`:599-622`) and `declareListedRuns()` (`:711` on) are read whole;
+its fixed-check sums should move 210 to 194 and 204 to 188; «#345»'s hardest item is that it needs a clean,
+committed tree after «#344».
 
 | Plan § | Deliverable | Task | seq |
 | ------ | ----------- | ---- | --- |
