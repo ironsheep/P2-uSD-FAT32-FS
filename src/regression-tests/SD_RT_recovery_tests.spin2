@@ -22,7 +22,9 @@
 ''     a read or write whose end is unconfirmed recovered and made again once, a recovery failed at
 ''     each re-initialisation step, the bound on retries, two recoveries in one call, a handle's
 ''     file kept whole through a recovery, speed and CRC mode restored, the idle flush and unmount in
-''     CST_NEEDS_POWER_CYCLE, a command's recovery budget running out, and the dispatcher's catch-all
+''     CST_NEEDS_POWER_CYCLE, a command's recovery budget running out, the dispatcher's catch-all,
+''     a recovery whose proof read of sector 0 fails, and a read whose start token never comes,
+''     which waits out the larger of the card's read timeout and the driver's floor
 ''
 '' Every card change is judged by raw reads through the oracle (isp_rt_filemap).
 ''
@@ -149,6 +151,7 @@ CON
 
 ' The write gate reads the card's CID through readCIDRaw(), which is the driver's register tier: present
 ' when the build names REGISTERS or ALL, or SD_TEST_HS_ALWAYS, which the driver takes to imply it.
+' The token-floor test reads the card's read timeout through getReadTimeout(), of the same tier.
 #ifdef SD_INCLUDE_ALL
 #ifndef RT_CID_GATE
 #define RT_CID_GATE
@@ -219,17 +222,17 @@ CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: the seek after a failed read (1), the failed close (2),
-  ' the remount after a failed read (3), disk full (4), the fourteen tests of the card-state group
-  ' (5 to 18) and the closing test (19). The worker's cog and the FAT[1] clean-up are setup steps,
+  ' the remount after a failed read (3), disk full (4), the sixteen tests of the card-state group
+  ' (5 to 20) and the closing test (21). The worker's cog and the FAT[1] clean-up are setup steps,
   ' not tests.
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: the failed close
-  ' (14), disk full (16), the card-state group (5 + 7 + 5 + 8 + 8 + 5 + 3 + 4 + 3 + 4 + 6 + 4 + 7 + 5 = 74)
-  ' and the closing test (2). Tests 1 and 3 need a card whose data CRC is validated, so they are
-  ' card-dependent, and declareListedChecks() gives their 11 and 14 checks in go(). No build flag
-  ' changes either number. The numbers are a count of the source, to be confirmed by the first
-  ' transcript of a run.
-  EXPECT_TESTS         = 19
-  EXPECT_FIXED_CHECKS  = 14 + 16 + 74 + 2
+  ' (14), disk full (16), the card-state group (5 + 7 + 5 + 8 + 8 + 5 + 3 + 4 + 3 + 4 + 6 + 4 + 7
+  ' + 5 + 5 + 3 = 82) and the closing test (2). Tests 1 and 3 need a card whose data CRC is
+  ' validated, so they are card-dependent, and declareListedChecks() gives their 11 and 14 checks
+  ' in go(). No build flag changes either number. The numbers are a count of the source, to be
+  ' confirmed by the first transcript of a run.
+  EXPECT_TESTS         = 21
+  EXPECT_FIXED_CHECKS  = 14 + 16 + 82 + 2
 
   ' What the suite declares to utils.declareScores() in go(), counted from the source: no single
   ' evaluate*() call is made, and the suite makes no recordPass() or recordFail() call.
@@ -1119,7 +1122,7 @@ PRI seedPatternFile(pFile, patternPos, sectorCount) : bOk | handle, idx, written
 PRI cardStateGroup() | sector, status
 ' The card-state group: how the driver acts on the state it keeps of the card (CST_READY,
 ' CST_UNCONFIRMED, CST_NEEDS_POWER_CYCLE), on RECOV2.BIN's first data sector and the sector after
-' it, with the faults the test hooks inject. Fourteen tests.
+' it, with the faults the test hooks inject. Sixteen tests.
 '
 ' @local sector - RECOV2.BIN's first data sector
 ' @local status - The raw lookup's status
@@ -1144,6 +1147,8 @@ PRI cardStateGroup() | sector, status
     unmountNpcTest()
     catchAllTest()
     retriesBoundTest()
+    proofReadFailTest()
+    tokenFloorTest()
     sd.clearTestErrors()
 
 PRI enterNpc() : status
@@ -1705,6 +1710,97 @@ PRI retriesBoundTest() | status, provenBefore, provenAfter, retriedBefore, retri
     utils.evaluateSubValue(provenAfter - provenBefore, @"recoveries proven", 0)
     utils.evaluateSubValue(drainAfter - drainBefore, @"drains run: two attempts and never a third (getTestPathCount(TPC_DRAIN))", 2)
     utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE, @"cardState() reads CST_READY", true)
+    utils.showSubTestResults()
+
+PRI proofReadFailTest() | status, forged, state, reason, lastStep, lastStatus, failedBefore, failedAfter, nextStatus
+' TEST 15: a recovery is judged on its proof read's own status. Sector 0, the sector a recovery
+' reads to prove the card (PROOF_SECTOR), fails every read attempt (setTestFailSector() with
+' TF_READ | TF_STICKY), and a read of the scratch sector whose command expires calls for a
+' recovery. The re-initialisation and the status check pass (a card whose CMD13 is unreliable
+' skips the check), and the proof read returns E_CRC_ERROR after MAX_READ_CRC_RETRIES attempts.
+' Each attempt's CRC verdict is the forged one, while the block it received is the card's own
+' sector 0, so the CRC compare after the read would pass, or not run: only the read's status
+' ends the proof. The call returns E_CARD_NEEDS_POWER_CYCLE,
+' getLastRecovery() ends at RIF_PROOF_READ with that code, one recovery failed, and cardState()
+' reads CST_NEEDS_POWER_CYCLE for CSRN_PROOF_FAILED. clearTestErrors() lifts the failure, and
+' the next call recovers through the gate.
+'
+' @local status - The read that called for the recovery
+' @local forged - getTestErrorCount() after it: the expiry and each failed proof read attempt
+' @local state - cardState()'s state after it
+' @local reason - cardState()'s reason after it
+' @local lastStep - getLastRecovery()'s step after it
+' @local lastStatus - getLastRecovery()'s status after it
+' @local failedBefore - Recoveries failed before the read
+' @local failedAfter - Recoveries failed after it
+' @local nextStatus - The call after the failure is lifted
+
+    utils.startTest(@"A recovery whose proof read of sector 0 fails returns E_CARD_NEEDS_POWER_CYCLE, ends at the proof read (RIF_PROOF_READ) for CSRN_PROOF_FAILED, and the next call recovers")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    _, failedBefore, _ := sd.getRecoveryCounts()
+    sd.setTestFailSector(sd.PROOF_SECTOR, sd.TF_READ | sd.TF_STICKY)
+    sd.setTestForceRxExpiry(32, 0)
+    status := sd.readSectorRaw(fxSector, @readBuffer)
+    forged := sd.getTestErrorCount()
+    state, reason := sd.cardState()
+    _, lastStep, lastStatus, _ := sd.getLastRecovery()
+    _, failedAfter, _ := sd.getRecoveryCounts()
+    sd.clearTestErrors()
+    nextStatus := sd.readSectorRaw(fxSector, @readBuffer)
+    utils.evaluateSubValue(status, @"the read whose recovery's proof read fails", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubValue(forged, @"failures injected: the expiry that called for the recovery and one per proof read attempt", 1 + sd.MAX_READ_CRC_RETRIES)
+    utils.evaluateSubBool(lastStep == sd.RIF_PROOF_READ AND lastStatus == sd.E_CARD_NEEDS_POWER_CYCLE AND failedAfter == failedBefore + 1, @"getLastRecovery() ends at the proof read (RIF_PROOF_READ) with E_CARD_NEEDS_POWER_CYCLE, and one recovery failed", true)
+    utils.evaluateSubBool(state == sd.CST_NEEDS_POWER_CYCLE AND reason == sd.CSRN_PROOF_FAILED, @"cardState() reads CST_NEEDS_POWER_CYCLE for CSRN_PROOF_FAILED", true)
+    utils.evaluateSubValue(nextStatus, @"the next call, the failure lifted, recovers through the gate and succeeds", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI tokenFloorTest() | status, fired, readMs, boundMs, t0, ticks, provenBefore, provenAfter, failedBefore, failedAfter, retriedBefore, retriedAfter
+' TEST 16: a read whose start token never comes waits no less than the larger of the card's read
+' timeout (getReadTimeout()) and the driver's floor (READ_TOKEN_FLOOR_MS), then is stopped and
+' returns E_TIMEOUT. setTestForceTokenTimeout() makes every byte of the token wait read $FF, so
+' the wait runs to its deadline. The call is timed as the driver times the wait: a difference of
+' two lower-long getct() readings of the one system counter, against the driver's own span,
+' clkfreq / 1000 * ms clocks. The timed window holds the whole call and the wait inside it, so it
+' is never shorter than the wait, and no margin is taken from the bound. A note line before the
+' checks gives the time, the card's read timeout and the recoveries and retries the call made. A
+' build without the register tier cannot read the card's read timeout, and its bound is the
+' floor alone, which the driver's wait is never shorter than either.
+'
+' @local status - The forced read's status
+' @local fired - getTestErrorCount() after it: times the forced token wait ran out
+' @local readMs - The card's read timeout in ms; 0 when the build cannot read it
+' @local boundMs - The larger of readMs and the floor
+' @local t0 - getct() just before the call
+' @local ticks - System clocks from t0 to the call's return
+' @local provenBefore - Recoveries proven before the read
+' @local provenAfter - Recoveries proven after it
+' @local failedBefore - Recoveries failed before the read
+' @local failedAfter - Recoveries failed after it
+' @local retriedBefore - Operations retried before the read
+' @local retriedAfter - Operations retried after it
+
+    utils.startTest(@"A read whose start token never comes returns E_TIMEOUT no sooner than the larger of the card's read timeout and the driver's floor")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+#ifdef RT_CID_GATE
+    readMs := sd.getReadTimeout()
+#else
+    readMs := 0
+#endif
+    boundMs := readMs #> sd.READ_TOKEN_FLOOR_MS
+    provenBefore, failedBefore, retriedBefore := sd.getRecoveryCounts()
+    sd.setTestForceTokenTimeout()
+    t0 := getct()
+    status := sd.readSectorRaw(fxSector, @readBuffer)
+    ticks := getct() - t0
+    fired := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    provenAfter, failedAfter, retriedAfter := sd.getRecoveryCounts()
+    utils.noteValues6(@"  [token floor] read %d after %u ms (bound %u ms); card read timeout %u ms; recoveries %u, retries %u", status, ticks +/ (clkfreq / 1000), boundMs, readMs, (provenAfter - provenBefore) + (failedAfter - failedBefore), retriedAfter - retriedBefore)
+    utils.evaluateSubValue(fired, @"the forced token wait ran out exactly once", 1)
+    utils.evaluateSubValue(status, @"the read whose start token never comes", sd.E_TIMEOUT)
+    utils.evaluateSubBool(ticks +>= clkfreq / 1000 * boundMs, @"... and returned no sooner than the larger of the card's read timeout and the floor", true)
     utils.showSubTestResults()
 
 con { license }
