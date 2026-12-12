@@ -34,6 +34,9 @@
 ''     and clears the driver's state, so the next initCardOnly() starts a new worker; stop() of a
 ''     raw session returns SUCCESS and not the result of the CMD59(0) that hands the card back,
 ''     and when the card takes that CMD59(0), commandCRCChecking() reads FALSE afterwards
+''   - stop() of a card in CST_NEEDS_POWER_CYCLE whose line is still held samples the line
+''     and refuses the hand-back: E_CARD_NEEDS_POWER_CYCLE, no frame, no CMD0, and it returns in
+''     under half the busy ceiling, where an end of the card would wait the line to the ceiling
 ''   - a CMD0 reaches the card at stop(): after stop() and a new initCardOnly(), the first reply
 ''     the card draws (CMD12's R1) carries the idle bit, while after unmount() alone it does not.
 ''     This shows that a CMD0 reached the card in between, and nothing about the pins or clocks
@@ -215,6 +218,10 @@ CON
      ' The span the held-line hand-back test holds the card's line low, in milliseconds: well under the
      ' hand-back's busy ceiling (2000 ms by default) and long against one byte's time
      HAND_BACK_HOLD_MS        = 300
+     ' How far past twice the busy ceiling the refused hand-back test holds the line, in
+     ' milliseconds: the read before stop() spends one ceiling of the hold, so stop() begins with
+     ' more than a ceiling still to run, and the margin covers the calls between the two
+     HAND_BACK_PAST_MS        = 1_000
      WATCH_FAT1               = 0
      WATCH_FAT2               = 1
      WATCH_ROOT               = 2
@@ -307,7 +314,7 @@ lockLog         LONG    0[sd.LOCK_LOG_LEN * 4]          ' the driver's lock even
 lockLogUsed     LONG    0                               ' the entries in lockLog
 
 expectedVersion BYTE    "2.0.0", 0                      ' EXPECTED_MAJOR.EXPECTED_MINOR.EXPECTED_PATCH as text
-sectorBuffer    BYTE    0[512]                          ' raw reads: the refused one after stop(), the boot records, the watched sectors after the unmount
+sectorBuffer    BYTE    0[512]                          ' raw reads: the refused one after stop(), the boot records, the watched sectors after the unmount, the held read
 sectorBuffer_guard BYTE 0[16]
 twoSectors      BYTE    0[1024]                         ' the two-sector read that takes the card to CST_NEEDS_POWER_CYCLE in the hand-back tests
 twoSectors_guard BYTE   0[16]
@@ -328,12 +335,12 @@ CON { suite declaration }
   ' tests, changes the run's count and fails the run until the number here is counted again. The
   ' numbers are a count of this source. Every build declares the same: the user build and the
   ' features expectation change an expected value, not a test or a check. Test 28 is the
-  ' CMD59 setter with no worker (5 checks), tests 29 to 34 are the six hand-back tests (7, 5, 5, 5,
-  ' 3 and 7 checks) and the closing test is test 35 (3 checks); the fixed checks are 159 in the tests
-  ' before test 28 that are not card-dependent (23, 24 and 27 are), 5 in test 28, 32 in tests 29 to
-  ' 34 and 3 in test 35, which is 199.
-  EXPECT_TESTS         = 35
-  EXPECT_FIXED_CHECKS  = 199
+  ' CMD59 setter with no worker (5 checks), tests 29 to 35 are the seven hand-back tests (7, 5, 5,
+  ' 5, 3, 7 and 9 checks) and the closing test is test 36 (3 checks); the fixed checks are 159 in
+  ' the tests before test 28 that are not card-dependent (23, 24 and 27 are), 5 in test 28, 41 in
+  ' tests 29 to 35 and 3 in test 36, which is 208.
+  EXPECT_TESTS         = 36
+  EXPECT_FIXED_CHECKS  = 208
 
 DAT { suite declaration }
 
@@ -579,6 +586,9 @@ PRI runTests() | vMajor, vMinor, vPatch, status
         return
     handBackHeldBelowCeiling()
     ifnot restartRaw(@"SETUP: initialize the card raw after the held-line hand-back")
+        return
+    handBackRefusedHeld()
+    ifnot restartRaw(@"SETUP: initialize the card raw after the refused hand-back")
         return
     debug(" ")
 
@@ -859,6 +869,73 @@ PRI handBackHeldBelowCeiling() | status, bKnown, framesBefore, framesAfter, hbSt
     utils.evaluateSubValue(framesAfter - framesBefore, @"and two frames went out after it, the CMD59(0) and the CMD0", 2)
     utils.evaluateSubValue(cmd0R1, @"the CMD0 drew the idle R1", sd.R1_IN_IDLE)
     utils.evaluateSubValue(ceilAfter - ceilBefore, @"and no hand-back busy ceiling was counted", 0)
+    utils.showSubTestResults()
+
+PRI handBackRefusedHeld() | ceilMs, t0, t1, readStatus, state, reason, leadMs, framesBefore, framesAfter, freeRunning, freeAfter, bStopped, status, hbStatus, cmd0R1, elapsedMs
+' One test: stop() of a card in CST_NEEDS_POWER_CYCLE whose line is still held. The line is held
+' (setTestHoldLine()) for twice the busy ceiling and HAND_BACK_PAST_MS more, and a raw read meets
+' it before its command: the read waits to the ceiling and ends E_CARD_NEEDS_POWER_CYCLE with
+' CSRN_BUSY_CEILING, and stop() begins with more than the ceiling of the hold still to run. The
+' hand-back's line sample reads $00, so nothing more is sent: stop() and lastHandBackStatus()
+' read E_CARD_NEEDS_POWER_CYCLE, no frame goes out, no CMD0 R1 is recorded, and the worker's cog
+' stops with its two locks free. A hand-back that went on past the sample returns the same: its
+' end of the card waits the held line to the ceiling and sends nothing after it. Time tells them
+' apart. The refusal clocks the sample byte and one closing byte and waits for nothing, so
+' stop() returns in under half the ceiling; while the hold lasts, an end of the card cannot
+' return before its wait has counted the whole ceiling. The hold is ended afterwards
+' (clearTestErrors()), so the next init meets the card as it is.
+'
+' @local ceilMs - the busy ceiling, getBusyCeiling()
+' @local t0 - the counter at the start of the read, then of the stop
+' @local t1 - the counter at the start of the stop, then at its return
+' @local readStatus - the held read's return
+' @local state - cardState() before the stop
+' @local reason - its reason
+' @local leadMs - milliseconds from the start of the held read to the start of the stop
+' @local framesBefore - frames sent before the stop
+' @local framesAfter - frames sent after it
+' @local freeRunning - free hardware locks while the worker runs
+' @local freeAfter - free hardware locks after the stop
+' @local bStopped - the worker's cog is stopped after the stop
+' @local status - stop()'s return
+' @local hbStatus - lastHandBackStatus()
+' @local cmd0R1 - the R1 the hand-back's CMD0 drew, -1 when none was sent
+' @local elapsedMs - milliseconds stop() took
+
+    utils.startTest(@"stop() of a card in CST_NEEDS_POWER_CYCLE whose line is still held samples it and refuses: E_CARD_NEEDS_POWER_CYCLE, no frame, no CMD0, returned in under half the busy ceiling")
+    utils.setCheckCountPerTest(9)
+    sd.clearTestErrors()
+    ceilMs := sd.getBusyCeiling()
+    sd.setTestHoldLine(ceilMs * 2 + HAND_BACK_PAST_MS)
+    utils.initGuard(@sectorBuffer_guard)
+    t0 := getct()
+    readStatus := sd.readSectorRaw(0, @sectorBuffer)
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    state, reason := sd.cardState()
+    framesBefore, _ := sd.getTestFramesSent()
+    freeRunning := countFreeLocks()
+    t1 := getct()
+    leadMs := (t1 - t0) +/ (clkfreq / 1000)
+    t0 := getct()
+    status := sd.stop()
+    t1 := getct()
+    elapsedMs := (t1 - t0) +/ (clkfreq / 1000)
+    framesAfter, _ := sd.getTestFramesSent()
+    freeAfter := countFreeLocks()
+    bStopped := utils.workerStopped()
+    hbStatus := sd.lastHandBackStatus()
+    cmd0R1 := sd.getTestHandBackCmd0R1()
+    sd.clearTestErrors()                                                        ' ends what is left of the hold
+    utils.noteValues6(@"  [hand-back refused] stop() %d in %d ms, frames %d, CMD0 R1 %d; busy ceiling %d ms, held read to stop %d ms", status, elapsedMs, framesAfter - framesBefore, cmd0R1, ceilMs, leadMs)
+    utils.evaluateSubValue(readStatus, @"precondition: the read the held line met ends at the ceiling: E_CARD_NEEDS_POWER_CYCLE", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubValue(state * 100 + reason, @"precondition: cardState() reads CST_NEEDS_POWER_CYCLE with CSRN_BUSY_CEILING (state * 100 + reason)", sd.CST_NEEDS_POWER_CYCLE * 100 + sd.CSRN_BUSY_CEILING)
+    utils.evaluateSubBool(leadMs < ceilMs + HAND_BACK_PAST_MS, @"precondition: stop() began with more than the busy ceiling of the hold still to run", true)
+    utils.evaluateSubValue(status, @"stop() returns E_CARD_NEEDS_POWER_CYCLE: the line still read held", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubValue(hbStatus, @"lastHandBackStatus() reads the same", sd.E_CARD_NEEDS_POWER_CYCLE)
+    utils.evaluateSubValue(framesAfter - framesBefore, @"no frame was sent into the held line", 0)
+    utils.evaluateSubValue(cmd0R1, @"no CMD0 was sent, so none drew an R1", -1)
+    utils.evaluateSubBool(elapsedMs < ceilMs / 2, @"stop() returned in under half the busy ceiling: one sample and no wait, where an end of the card waits the held line to the ceiling", true)
+    utils.evaluateSubBool(bStopped AND freeAfter == freeRunning + 2, @"the worker's cog is stopped and its two locks are free again", true)
     utils.showSubTestResults()
 
 PRI crcSetterNoWorker() | armErr, bEnable, bBefore, status, errCode, bAfter, started

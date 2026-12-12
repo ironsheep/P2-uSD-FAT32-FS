@@ -54,7 +54,9 @@
 ''   - What The Driver Notes In The Card's Traffic
 ''     (setTestForceR1Lead() and setTestForcePreselect() forge one byte a card out of step sends.
 ''     A leading byte before an R1 is recorded and the call succeeds; a busy line before a
-''     command is waited out and the wait counted, and a byte that is no busy level is not)
+''     command is waited out and the wait counted, and a byte that is no busy level is not. A
+''     stop() made once a line held past the busy ceiling is released recovers the card at its
+''     final unmount and leaves FAT[1] cleanly closed)
 ''
 ''   - Sticky First Failure Reaches Close (a failure the caller walked past on one handle is
 ''     still reported when the handle closes; a clean file does not inherit it)
@@ -366,6 +368,8 @@ CON
      CHECKS_UNMOUNT_STEPS         = 5     ' the refused unmount (the injection, the status, the silence of a later step, the mount after it, the file's removal)
      CHECKS_HELD_LINE             = 11    ' the read held to the ceiling (status, state and reason), the refused read (status, no frame, the refusal counted), the unmount (status, no frame), the mount (status, the init counted, the state and the read after it), the remount
      HELD_LINE_EXTRA_MS           = 1000  ' the line is held this long past the busy ceiling in the held-line test: past the refused read and the unmount that follow it
+     CHECKS_STOP_RELEASED         = 10    ' the stop after a released line: the session's write, the read held to the ceiling, stop()'s status, the gate's recovery, the worker and locks, the raw session, FAT[1]'s clean bit in each FAT, FAT2 and the other bits, the remount
+     STOP_HOLD_EXTRA_MS           = 300   ' the line is held this long past the busy ceiling in the stop test, so its read ends at the ceiling and not at the release
      POS_REASK_A                  = 11264' the run's pattern position of the control write before the lost status replies
      POS_REASK_B                  = 11776 ' ... of the write whose status reply is lost once
      POS_REASK_C                  = 12288 ' ... of the write after the replies lost twice
@@ -556,6 +560,7 @@ ttlTraffic11    BYTE    "a lost status reply after a good write is asked for onc
 ttlTraffic13    BYTE    "the first write of a session returns the failure of the volume's mark and makes no write of its own", 0
 ttlTraffic14    BYTE    "an unmount whose first step fails returns that step's code when the steps after it meet a silent card", 0
 ttlTraffic15    BYTE    "a line held past the busy ceiling is refused with no frame while it is held, and the next mount, once it is released, runs the full init and leaves the card ready", 0
+ttlTraffic16    BYTE    "stop() of a volume whose card a held line left needing a power cycle, once the line is released, recovers the card at its final unmount, closes the volume cleanly and returns SUCCESS", 0
 grpClosing      BYTE    "Card Left As Found", 0
 ttlClosing2     BYTE    "FAT1 and FAT2 are identical, and FAT[1] holds the state it was found with", 0
 ttlClosing3     BYTE    "Free count is what it was when the suite began", 0
@@ -694,12 +699,12 @@ CON { suite declaration }
   '   39 single-block read stall 4 | 40 token bytes 19 : 1..40 = 162
   '   42 preselect 23 | 43 write busy 4 | 44 status check 13 |
   '   45 write expiry 4 | 46 stale R1 8 | 47 status re-ask 10 | 48 mark failure 5 |
-  '   49 unmount steps 5 | 50 held line 11 | 51 FAT copies 7 |
-  '   52 free count 2 | 53 unmount and stop 2 : 94.
-  '   162 + 94 = 256.
+  '   49 unmount steps 5 | 50 held line 11 | 51 stop after the release 10 | 52 FAT copies 7 |
+  '   53 free count 2 | 54 unmount and stop 2 : 104.
+  '   162 + 104 = 266.
   ' Test 41 is on the list below and is held to the range declareListedChecks() gives it in go().
-  EXPECT_TESTS         = 53
-  EXPECT_FIXED_CHECKS  = 256
+  EXPECT_TESTS         = 54
+  EXPECT_FIXED_CHECKS  = 266
   EXPECT_ASSERTS       = 1
   EXPECT_BARE          = 0
 
@@ -3957,11 +3962,15 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
 '     it meet a silent card (setTestFailWriteAfter(), setTestForceNoAnswer()).
 '   - A line held past the busy ceiling (setTestHoldLine()): refused with no frame while it is
 '     held, and a mount after its release runs the full init and lowers the state.
-' The second test and the stale-R1 test only read the scratch sector; the others write it (the
-' first writes back the content it has just read), and the closing clean-up puts its content back.
-' The group is ten tests whatever the card does: the first is NOT RUN on
-' a card whose status checks are off, and the whole group is NOT RUN, with its tests counted, when
-' the run state is not GROUP_DONE or the scratch pair is no longer free.
+'   - stop() of a mounted volume a held line left needing a power cycle, once the line is
+'     released (trafficStopReleased()): its final unmount takes the entry gate, which recovers
+'     the card, and FAT[1], read raw before any remount, shows the volume closed cleanly.
+' The second test, the stale-R1 test and the held-line test only read the scratch sector, and the
+' unmount-steps test does not touch it; the others write it (the first and the last write back
+' the content they have just read), and the closing clean-up puts its content back. The group
+' is eleven tests whatever the card does: the first is NOT RUN on a card whose status checks are
+' off, and the whole group is NOT RUN, with its tests counted, when the run state is not
+' GROUP_DONE or the scratch pair is no longer free.
 '
 ' @param testSector - The suite's scratch sector
 ' @param runState - The run state before the group
@@ -3985,6 +3994,7 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
         skipGate(@ttlTraffic13, gate)
         skipGate(@ttlTraffic14, gate)
         skipGate(@ttlTraffic15, gate)
+        skipGate(@ttlTraffic16, gate)
         return gateResult(gate)
     bStatusOff := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0
 
@@ -4124,6 +4134,9 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
         bCallFailed := TRUE
     utils.startTest(@ttlTraffic15)
     if trafficHeldLine(testSector)
+        bCallFailed := TRUE
+    utils.startTest(@ttlTraffic16)
+    if trafficStopReleased(testSector)
         bCallFailed := TRUE
 
     if status <> sd.SUCCESS
@@ -4588,6 +4601,88 @@ PRI trafficHeldLine(testSector) : bCallFailed | readStatus, heldStatus, unmountS
     finalStatus := remountTrusted()
     utils.evaluateSubValue(finalStatus, @"recovery: the volume is mounted again on a clean volume for the groups after it", sd.SUCCESS)
     bCallFailed := mountStatus <> sd.SUCCESS OR followStatus <> sd.SUCCESS OR finalStatus <> sd.SUCCESS
+    utils.showSubTestResults()
+
+PRI trafficStopReleased(testSector) : bCallFailed | readStatus, writeStatus, heldStatus, state, reason, gateBefore, gateAfter, locksBefore, locksAfter, bStopped, stopStatus, rawStatus, cell1, status1, cell2, status2, finalStatus
+' stop() of a mounted volume whose card a held line left in CST_NEEDS_POWER_CYCLE, called once the
+' line is released. The test is already started. The session's first write puts the scratch
+' sector back as it reads it; it lands only after the volume's mark has cleared FAT[1]'s
+' clean-shutdown bit in both FATs, since a mark that fails is the write's failure. A read with the
+' line held past the busy ceiling (setTestHoldLine()) ends at the ceiling with CSRN_BUSY_CEILING,
+' and the hold is ended (clearTestErrors()). stop()'s final unmount takes the entry gate, whose
+' line sample reads the card released and whose recovery (gateRecoveries +1) leaves it ready, so
+' the unmount's FAT[1] write reaches the card: stop() returns SUCCESS, and the worker's cog stops
+' with its two locks free. FAT[1] is read raw straight after, in a raw session (initCardOnly())
+' and before any remount, because remountTrusted() writes the clean bits itself. The clean close
+' of a volume mounted clean sets the clean-shutdown bit in FAT1's first sector and writes that
+' sector to both FATs, leaving every bit but the clean-shutdown and hard-error bits as the suite
+' found them; the hard-error bit follows the session's failed transfers and is not judged
+' (FAT[1] is printed whole). A final unmount that
+' ran without the gate would meet the card still in CST_NEEDS_POWER_CYCLE with every write
+' refused: stop() would return that failure, the gate would count no recovery, and FAT[1] would
+' still carry the mark. The volume is then mounted again by remountTrusted().
+'
+' @param testSector - The suite's scratch sector
+' @returns bCallFailed - TRUE when the write, stop(), the raw session or the remount did not succeed
+' @local readStatus - The read of the scratch sector before the write
+' @local writeStatus - The session's first write (readStatus when the read failed)
+' @local heldStatus - The read held to the ceiling
+' @local state - cardState() after it
+' @local reason - Its reason
+' @local gateBefore - gateRecoveries before stop() (gateAfter after it)
+' @local gateAfter - gateRecoveries after stop()
+' @local locksBefore - Free hardware locks before stop()
+' @local locksAfter - Free hardware locks after it
+' @local bStopped - The worker's cog is stopped after stop()
+' @local stopStatus - stop()'s return
+' @local rawStatus - The raw session's start after stop()
+' @local cell1 - FAT1's FAT[1], read raw
+' @local status1 - Its read's status
+' @local cell2 - FAT2's FAT[1], read raw
+' @local status2 - Its read's status
+' @local finalStatus - remountTrusted()'s status
+
+    utils.setCheckCountPerTest(CHECKS_STOP_RELEASED)
+    sd.clearTestErrors()
+    sd.clearWaitRecords()
+    sd.sync()                                                                   ' nothing left for the idle flush to write against the hold
+    fillReadBuffer()
+    readStatus := sd.readSectorRaw(testSector, @readBuffer)
+    writeStatus := readStatus
+    if readStatus == sd.SUCCESS
+        writeStatus := sd.writeSectorRaw(testSector, @readBuffer)               ' the session's first write: the volume's mark lands first
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    sd.setTestHoldLine(sd.getBusyCeiling() + STOP_HOLD_EXTRA_MS)
+    heldStatus := sd.readSectorRaw(testSector, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    state, reason := sd.cardState()
+    sd.clearTestErrors()                                                        ' the line is released
+    gateBefore, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    locksBefore := freeLockCount()
+    stopStatus := sd.stop()
+    locksAfter := freeLockCount()
+    gateAfter, _, _, _, _, _, _, _, _ := sd.getRecoveryDetail()
+    bStopped := utils.workerStopped()
+    utils.markCogsBeforeWorker()
+    rawStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.recordWorkerCog()
+    cell1 := fatFlagsCell(1)
+    status1 := fatFlagsStatus
+    cell2 := fatFlagsCell(2)
+    status2 := fatFlagsStatus
+    utils.noteValues6(@"  stop after the release: write %d, held read %d, stop() %d, gate recoveries +%d; FAT[1] raw FAT1 %x, FAT2 %x", writeStatus, heldStatus, stopStatus, gateAfter - gateBefore, cell1, cell2)
+    utils.evaluateSubValue(writeStatus, @"setup: the session's first write succeeds, so the volume's mark is on the card (a mark that fails fails the write)", sd.SUCCESS)
+    utils.evaluateSubBool(heldStatus == sd.E_CARD_NEEDS_POWER_CYCLE AND state == sd.CST_NEEDS_POWER_CYCLE AND reason == sd.CSRN_BUSY_CEILING, @"a line held past the busy ceiling ends a read with E_CARD_NEEDS_POWER_CYCLE, CST_NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING", true)
+    utils.evaluateSubValue(stopStatus, @"stop() once the line is released returns SUCCESS: its final unmount recovered the card and closed the volume", sd.SUCCESS)
+    utils.evaluateSubValue(gateAfter - gateBefore, @"... the final unmount's entry gate recovered the card (getRecoveryDetail() gateRecoveries +1)", 1)
+    utils.evaluateSubBool(bStopped AND locksAfter - locksBefore == 2, @"... the worker's cog is stopped and the driver's two locks are free again", true)
+    utils.evaluateSubValue(rawStatus, @"setup: a raw session starts after stop(), to read FAT[1] before any remount", sd.SUCCESS)
+    utils.evaluateSubBool(status1 == sd.SUCCESS AND (cell1 & SPEC_FAT1_CLEAN_BIT) <> 0, @"FAT1's FAT[1], read raw, has the clean-shutdown bit set again: the volume was closed cleanly", true)
+    utils.evaluateSubBool(status2 == sd.SUCCESS AND (cell2 & SPEC_FAT1_CLEAN_BIT) <> 0, @"FAT2's FAT[1], read raw, has the clean-shutdown bit set again", true)
+    utils.evaluateSubBool(cell2 == cell1 AND ((cell1 ^ fatFlagsAtStart1) & !(SPEC_FAT1_CLEAN_BIT | SPEC_FAT1_NO_ERROR_BIT)) == 0, @"... FAT2's FAT[1] is FAT1's, and every bit but the two state bits is as the suite found it", true)
+    finalStatus := remountTrusted()
+    utils.evaluateSubValue(finalStatus, @"recovery: the volume is mounted again on a clean volume for the groups after it", sd.SUCCESS)
+    bCallFailed := writeStatus <> sd.SUCCESS OR stopStatus <> sd.SUCCESS OR rawStatus <> sd.SUCCESS OR finalStatus <> sd.SUCCESS
     utils.showSubTestResults()
 
 PRI openDirtyHandle() | handle
