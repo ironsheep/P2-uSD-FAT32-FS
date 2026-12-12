@@ -31,7 +31,9 @@
 ''
 ''  REQUIREMENTS:
 ''    - An SD card of at least 2,138,247 sectors, about 1.02 GB (a partition at 4 MB, the volume's
-''      2,130,054 sectors, and one more)
+''      2,130,054 sectors, and one more). On a smaller card nothing is erased: the two runs
+''      print NOT RUN for the volume and the suite ends with its closing unmount and stop.
+''      A size of 0 is a query that failed, and fails the setup.
 ''
 ''  WARNING: This test ERASES ALL DATA on the card! The card is formatted again, whole, at the end.
 ''
@@ -209,6 +211,9 @@ VAR
 DAT { texts }
 
 msgFsckFinished BYTE    "fsck finished inside its time limit", 0
+titleSecondWin  BYTE    "A cross-link and a loop only the second bitmap window sees are reported, and no lost chain of either window is freed", 0
+titleFreedAfter BYTE    "A volume of two bitmap windows is walked in both, the lost chains of both are freed after the walk, and a chain across the boundary is kept", 0
+msgTooSmall     BYTE    "the card holds fewer sectors than the volume of more than one bitmap window needs", 0
 auditCopy       BYTE    0[AUDIT_LINE_MAX]                   ' the audit line as printed, with the runner's failure words in lower case
 
 DAT { identity gate }
@@ -219,13 +224,19 @@ fNeverFormat    BYTE    "ERROR: the card table marks this card never-format, or 
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(): the two runs, and the closing unmount and stop.
-  '   a cross-link only the second window sees, and a loop  1 test,  18 checks
-  '   the windowed walk with the link cut, the loop removed 1 test,  11 checks
-  '   the closing unmount and stop                          1 test,  2 checks
+  ' The two runs are on the card-dependent list, because a card of fewer than 2,138,247 sectors cannot hold the
+  ' volume and prints NOT RUN for each; their checks are stated by declareListedChecks(), not in the fixed total.
+  '   a cross-link only the second window sees, and a loop  1 test,  18 checks (listed)
+  '   the windowed walk with the link cut, the loop removed 1 test,  11 checks (listed)
+  '   the closing unmount and stop                          1 test,   2 checks
   '   tests:  1 + 1 + 1 = 3
-  '   checks: 18 + 11 + 2 = 31
+  '   fixed checks: the closing test's 2 = 2
   EXPECT_TESTS         = 3
-  EXPECT_FIXED_CHECKS  = 31
+  EXPECT_FIXED_CHECKS  = 2
+
+  ' The checks each listed test makes when it runs, which go() declares and the test sets
+  RUN_ONE_CHECKS       = 18
+  RUN_TWO_CHECKS       = 11
 
   ' What the suite declares to utils.declareScores(): every test scores by sub-checks
   SCORES_ASSERTS       = 0
@@ -233,9 +244,10 @@ CON { suite declaration }
 
 DAT { suite declaration }
 
-' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: the two runs, each NOT RUN on a card
+' too small for the volume
                 ALIGNL
-cardDependentTests LONG 0
+cardDependentTests LONG 1 + utils.NEEDS_VOLUME, 2 + utils.NEEDS_VOLUME, 0
 
 CON { suite cog }
 
@@ -280,6 +292,8 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(SCORES_ASSERTS, SCORES_BARE)
+    utils.declareListedChecks(1, RUN_ONE_CHECKS, RUN_ONE_CHECKS, 0, 0)     ' testSecondWindowFaults()
+    utils.declareListedChecks(2, RUN_TWO_CHECKS, RUN_TWO_CHECKS, 0, 0)     ' testLostChainsFreedAfterWalk()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -380,8 +394,22 @@ PRI runTests() | result, cardSectors
     cardSectors := sd.cardSizeSectors()
     debug("  Card size: ", udec(cardSectors), " sectors (", udec(cardSectors / 2048), " MB)")
 
-    ifnot utils.requireSetup(cardSectors +>= PART_START + VOLUME_SECTORS + 1, @"SETUP: card holds the volume of more than one bitmap window")
-        debug("  *** SETUP NOT MET: card has ", udec_(cardSectors), " sectors, the volume needs >= ", udec_(PART_START + VOLUME_SECTORS + 1), " -- NOTHING WAS ERASED, the windowed walk is NOT run ***")
+    ' A size of 0 is a failed query (or a size the driver does not decode), not a small card: it fails the setup.
+    ifnot utils.requireSetup(cardSectors <> 0, @"SETUP: the card's size in sectors is read")
+        return
+
+    ' A card that holds fewer sectors than the volume needs cannot run the two tests: each is NOT RUN, naming the size, and
+    ' nothing is erased.
+    if cardSectors +< PART_START + VOLUME_SECTORS + 1
+        debug("  *** card has ", udec_(cardSectors), " sectors, the volume needs >= ", udec_(PART_START + VOLUME_SECTORS + 1), " -- NOTHING WAS ERASED, the windowed walk is NOT run ***")
+        utils.startTest(@titleSecondWin)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"card_sectors", cardSectors)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"card_sectors_needed", PART_START + VOLUME_SECTORS + 1)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @msgTooSmall)
+        utils.startTest(@titleFreedAfter)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"card_sectors", cardSectors)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"card_sectors_needed", PART_START + VOLUME_SECTORS + 1)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @msgTooSmall)
         return
 
     fat1Lba := PART_START + RESERVED_SECTORS
@@ -472,8 +500,8 @@ PRI testSecondWindowFaults(bPlanted) | bFin, iWindows, iXlink, iHeld, iFreed, iT
 ' @local iTooLong - The line that the loop file's chain is too long
 ' @local iLoopXlink - The line that names the loop's first cluster as cross-linked
 
-    utils.startTest(@"A cross-link and a loop only the second bitmap window sees are reported, and no lost chain of either window is freed")
-    utils.setCheckCountPerTest(18)
+    utils.startTest(@titleSecondWin)
+    utils.setCheckCountPerTest(RUN_ONE_CHECKS)
     utils.evaluateSubBool(bPlanted, @"the volume of 2,097,252 clusters, both FATs, a file across the window boundary, two files whose chains meet in window 1, a file whose chain loops in window 1 and a lost chain in each window are planted", true)
     resetWants()
     buildNeedle(@needleA, @"Using 2 bitmap windows for ", VOLUME_CLUSTERS + 2, 0)
@@ -520,8 +548,8 @@ PRI testLostChainsFreedAfterWalk(bPlanted) | bFixed, bFin, iWindows, iLost
 ' @local iWindows - The line that two windows are used
 ' @local iLost - The line that the lost clusters were repaired
 
-    utils.startTest(@"A volume of two bitmap windows is walked in both, the lost chains of both are freed after the walk, and a chain across the boundary is kept")
-    utils.setCheckCountPerTest(11)
+    utils.startTest(@titleFreedAfter)
+    utils.setCheckCountPerTest(RUN_TWO_CHECKS)
     bFixed := false
     if bPlanted
         bFixed := cutXlink()

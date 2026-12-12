@@ -313,6 +313,15 @@ bigNoFile       BYTE    "MHBIGNO.BIN", 0      ' createFileContiguous() above the
 eraseFile       BYTE    "MHERASE.BIN", 0      ' no longer created; deleted in cleanup in case a card still holds it
 capFile         BYTE    "MHCAP.BIN", 0        ' a name earlier runs wrote, still deleted at clean-up
 
+' Titles of the tests that are NOT RUN where the volume lacks what they need: each is the title the
+' test opens with when it runs and the one its NOT RUN opens with
+seekSecTitle    BYTE    "Seek to the size of a file one sector past a cluster returns SUCCESS and a write there appends", 0
+remountSecTitle BYTE    "After a remount, the cluster-plus-sector file keeps every byte and the append follows", 0
+chainSeekTitle  BYTE    "Seeks to 2 GB and over succeed, tellHandle reports them, and a seek past the size is refused", 0
+chainWriteTitle BYTE    "A write across 2 GB is accepted and leaves the size as it was", 0
+chainReadTitle  BYTE    "After a remount, the bytes across 2 GB read back, and the read stops at the size", 0
+chainDeleteTitle BYTE   "deleteFile() frees the 2 GB chain", 0
+
 ' Small reads
 readBuffer      BYTE    0[256]
 readBuffer_guard BYTE   0[16]
@@ -337,12 +346,17 @@ CON { suite declaration }
   ' write-back (102) and the closing test (103). A build that overrides the pool
   ' (-D RT_MAX_OPEN_FILES_1 or RT_MAX_OPEN_FILES_8) runs the pool groups and the fixtures around
   ' them only: 12 tests.
-  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: every test but
-  ' the FSInfo count (FSINFO_TEST), which a card or volume without what it compares is NOT RUN
-  ' and which declares its own 3 checks (declareListedChecks()). With the default pool it is the
-  ' sum of every test's declared checks, 576, less those 3 = 573. The pool groups' checks
-  ' follow the pool: 4 * MAX_OPEN_FILES + 30, with the closing test's 2 added, which is all a
-  ' build with another pool runs. The numbers are a count of the source.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests. Those tests
+  ' each declare their own checks (declareListedChecks()) and are NOT RUN where the volume or
+  ' the card lacks what they need: the cluster-plus-sector seek (SEEK_SEC_TEST, 7 checks) and
+  ' its remount (REMOUNT_SEC_TEST, 5), which need a volume of more than one sector per cluster;
+  ' the four tests of the 2 GB chain (CHAIN_SEEK_TEST, 13 checks; CHAIN_WRITE_TEST, 8;
+  ' CHAIN_READ_TEST, 9; CHAIN_DELETE_TEST, none and one single assertion), which need a volume
+  ' with room for the chain; and the FSInfo count (FSINFO_TEST, 3). With the default pool the
+  ' sum of every test's declared checks is 576, less those 7 + 5 + 13 + 8 + 9 + 0 + 3 = 45, = 531.
+  ' The pool groups' checks follow the pool: 4 * MAX_OPEN_FILES + 30, with the closing test's 2
+  ' added, which is all a build with another pool runs; of the listed tests that build runs
+  ' only the FSInfo count. The numbers are a count of the source.
 #ifdef RT_MAX_OPEN_FILES_1
   FSINFO_TEST          = 10
   EXPECT_TESTS         = 12
@@ -352,9 +366,15 @@ CON { suite declaration }
   EXPECT_TESTS         = 12
   EXPECT_FIXED_CHECKS  = 4 * sd.MAX_OPEN_FILES + 32
 #else
+  SEEK_SEC_TEST        = 71
+  REMOUNT_SEC_TEST     = 74
+  CHAIN_SEEK_TEST      = 96
+  CHAIN_WRITE_TEST     = 97
+  CHAIN_READ_TEST      = 98
+  CHAIN_DELETE_TEST    = 99
   FSINFO_TEST          = 101
   EXPECT_TESTS         = 103
-  EXPECT_FIXED_CHECKS  = 573
+  EXPECT_FIXED_CHECKS  = 531
 #endif
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls, counted
@@ -362,22 +382,32 @@ CON { suite declaration }
   ' recordPass() or recordFail() call. They are the worker's cog (1), the refused create's leftover
   ' (1), the free space after the clean-up (1) and the FAT[1] write-back (1): 4, which is all a
   ' build with another pool runs. The default pool adds handleError() of a closed handle (1), the
-  ' six invalid-handle calls (6), the five cache-range tests (5), the unmount with open handles
-  ' (1) and the delete of the 2 GB chain (1): 14 more, 18.
+  ' six invalid-handle calls (6), the five cache-range tests (5) and the unmount with open handles
+  ' (1): 13 more, 17. The delete of the 2 GB chain is a single assertion of a listed test
+  ' (CHAIN_DELETE_TEST), which declares it itself.
 #ifdef RT_MAX_OPEN_FILES_1
   SCORES_ASSERTS       = 4
 #elseifdef RT_MAX_OPEN_FILES_8
   SCORES_ASSERTS       = 4
 #else
-  SCORES_ASSERTS       = 18
+  SCORES_ASSERTS       = 17
 #endif
 
 DAT { suite declaration }
 
-' The test numbers whose run depends on the card in the socket: the FSInfo count, NOT RUN for a
-' volume with no valid FSInfo sector (volume) or a card with no data CRC (data-crc)
+' The test numbers whose run depends on the card in the socket. The FSInfo count is NOT RUN for a
+' volume with no valid FSInfo sector (volume) or a card with no data CRC (data-crc). The
+' cluster-plus-sector seek and its remount are NOT RUN for a volume of one sector per cluster
+' (volume), and the four tests of the 2 GB chain for a volume without the free clusters for it
+' (volume). The builds with another pool run no test but the FSInfo count of these.
                 ALIGNL
+#ifdef RT_MAX_OPEN_FILES_1
 cardDependentTests LONG FSINFO_TEST + utils.NEEDS_DATA_CRC + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 0
+#elseifdef RT_MAX_OPEN_FILES_8
+cardDependentTests LONG FSINFO_TEST + utils.NEEDS_DATA_CRC + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 0
+#else
+cardDependentTests LONG SEEK_SEC_TEST + utils.NEEDS_VOLUME, REMOUNT_SEC_TEST + utils.NEEDS_VOLUME, CHAIN_SEEK_TEST + utils.NEEDS_VOLUME, CHAIN_WRITE_TEST + utils.NEEDS_VOLUME, CHAIN_READ_TEST + utils.NEEDS_VOLUME, CHAIN_DELETE_TEST + utils.NEEDS_VOLUME, FSINFO_TEST + utils.NEEDS_DATA_CRC + (utils.NEEDS_VOLUME << utils.NEEDS_ALT_SHIFT), 0
+#endif
 
 CON { suite cog }
 
@@ -519,6 +549,16 @@ PUB go() | suiteCog
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
 #endif
     utils.declareScores(SCORES_ASSERTS, 0)              ' from a source count, see SCORES_ASSERTS
+#ifndef RT_MAX_OPEN_FILES_1
+#ifndef RT_MAX_OPEN_FILES_8
+    utils.declareListedChecks(SEEK_SEC_TEST, 7, 7, 0, 0)        ' the cluster-plus-sector seek, when it runs: 7 sub-checks
+    utils.declareListedChecks(REMOUNT_SEC_TEST, 5, 5, 0, 0)     ' its remount, when it runs: 5 sub-checks
+    utils.declareListedChecks(CHAIN_SEEK_TEST, 13, 13, 0, 0)    ' the seeks across 2 GB, when they run: 13 sub-checks
+    utils.declareListedChecks(CHAIN_WRITE_TEST, 8, 8, 0, 0)     ' the write across 2 GB, when it runs: 8 sub-checks
+    utils.declareListedChecks(CHAIN_READ_TEST, 9, 9, 0, 0)      ' the read back across 2 GB, when it runs: 9 sub-checks
+    utils.declareListedChecks(CHAIN_DELETE_TEST, 0, 0, 1, 0)    ' the delete of the chain, when it runs: one assertion
+#endif
+#endif
     utils.declareListedChecks(FSINFO_TEST, 3, 3, 0, 0)  ' the FSInfo count, when it runs: 3 sub-checks
 #ifdef BUS_INSTRUMENT
     ' The statuses are kept, not scored here: cog 0 scores once the suite cog has ended.
@@ -2612,13 +2652,15 @@ PRI testStaleHandles() | seed, bSeeded, held[6], staleHandle, staleClose, reissu
     checkPatternFile(@staleFile, STALE_FILE_BYTES, seed, 0, 0)
     utils.showSubTestResults()
 
-PRI testSeekToSize() : bMounted | clusBytes, secBytes, seed1C, seed2C, seedSec, bSeeded1C, bSeeded2C, bSeededSec
+PRI testSeekToSize() : bMounted | clusBytes, secPerClus, secBytes, seed1C, seed2C, seedSec, bSeeded1C, bSeeded2C, bSeededSec
 ' seekHandle(handle, size) is a legal seek, and a write there appends. The sizes are one
 ' and two whole clusters, where the position is past the last cluster of the chain, and
-' one sector past a cluster, where it is not.
+' one sector past a cluster, where it is not. On a volume of one sector per cluster the third
+' size is a whole number of clusters too: its seek test and its remount test are NOT RUN.
 '
 ' @returns bMounted - FALSE when the card could not be mounted again
 ' @local clusBytes - bytes per cluster, read while mounted
+' @local secPerClus - sectors per cluster, which decides whether the third size is a whole number of clusters
 ' @local secBytes - size of the third file: one cluster and one sector
 ' @local seed1C - pattern seed of the one-cluster file
 ' @local seed2C - pattern seed of the two-cluster file
@@ -2650,15 +2692,22 @@ PRI testSeekToSize() : bMounted | clusBytes, secBytes, seed1C, seed2C, seedSec, 
         seekToSizeAndAppend(@seek2CFile, 2 * clusBytes, seed2C + APPEND_SEED_OFFSET)
         utils.showSubTestResults()
 
-    ' With one sector per cluster every whole-sector size is a whole-cluster size
-    bSeededSec := utils.requireSetup(sd.sectorsPerCluster() > 1, @"SETUP: a cluster holds more than one sector")
-    if bSeededSec
+    ' With one sector per cluster every whole-sector size is a whole-cluster size, so the test is
+    ' NOT RUN on such a volume; a volume that reports no sectors per cluster, or a file that cannot
+    ' be written, is a failed setup
+    secPerClus := sd.sectorsPerCluster()
+    bSeededSec := false
+    if secPerClus > 1
         bSeededSec := utils.requireSetup(writePatternFile(@seekSecFile, secBytes, seedSec), @"SETUP: write a file one sector past a cluster")
+    else
+        utils.requireSetup(secPerClus == 1, @"SETUP: the volume reports its sectors per cluster")
     if bSeededSec
-        utils.startTest(@"Seek to the size of a file one sector past a cluster returns SUCCESS and a write there appends")
+        utils.startTest(@seekSecTitle)
         utils.setCheckCountPerTest(7)
         seekToSizeAndAppend(@seekSecFile, secBytes, seedSec + APPEND_SEED_OFFSET)
         utils.showSubTestResults()
+    elseif secPerClus == 1
+        utils.skipTestForPremise(@seekSecTitle, utils.NEEDS_VOLUME, @"sectors_per_cluster", secPerClus, @"the volume holds one sector per cluster, so a size one sector past a cluster is a whole number of clusters")
 
     bMounted := remountCard()
     ifnot bMounted
@@ -2677,10 +2726,12 @@ PRI testSeekToSize() : bMounted | clusBytes, secBytes, seed1C, seed2C, seedSec, 
         utils.showSubTestResults()
 
     if bSeededSec
-        utils.startTest(@"After a remount, the cluster-plus-sector file keeps every byte and the append follows")
+        utils.startTest(@remountSecTitle)
         utils.setCheckCountPerTest(5)
         checkPatternFile(@seekSecFile, secBytes, seedSec, APPEND_BYTES, seedSec + APPEND_SEED_OFFSET)
         utils.showSubTestResults()
+    elseif secPerClus == 1
+        utils.skipTestForPremise(@remountSecTitle, utils.NEEDS_VOLUME, @"sectors_per_cluster", secPerClus, @"the volume holds one sector per cluster, so there is no cluster-plus-sector file to read back")
 
 PRI testNearbySeek() : bMounted | seed, newSeed, bSeeded, writer, bWritten, seekStatus, written, handle, count
 ' A seek whose target lies in the sector the handle already holds, or in the sector next to
@@ -3112,7 +3163,7 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     utils.evaluateSubValue(closeIfOpen(writer), @"close the read handle", sd.SUCCESS)
     utils.showSubTestResults()
 
-PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, bSmall, handle, writer, size, position, seekStatus, written, count, refusedRead
+PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, freeClusters, needClusters, startMs, seed, bSmall, handle, writer, size, position, seekStatus, written, count, refusedRead
 ' Files of 2 GB and over, and the 4 GB - 256 cap on a file's size. A size or position of 2 GB
 ' or more is negative as a signed long, so each test here fails while any signed comparison,
 ' division or clamp of one is left in the driver.
@@ -3128,7 +3179,9 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
 ' The cap itself is tested at open, by an entry above it, and not by a write up to it: a
 ' write at the cap needs a 4 GB chain, twice the setup and cleanup cost of this one.
 '
-' The card must hold the chain; that is a named setup failure when it does not. The cost
+' The volume must hold the chain and a margin of free clusters: with fewer, the four tests that
+' use the chain are NOT RUN, each printing the free clusters it measured. A reservation that
+' fails on a volume that has the room is a named setup failure. The cost
 ' grows as the cluster size shrinks: at 4 KB clusters the chain is 524_289 clusters, so the
 ' reserve, the seeks and the delete each walk or write about 4_096 FAT sectors.
 '
@@ -3137,6 +3190,8 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
 ' @returns bMounted - FALSE when the card could not be mounted again
 ' @local clusBytes - bytes per cluster
 ' @local chainClusters - clusters in a chain of 2 GB and one cluster
+' @local freeClusters - free clusters at the start of the run
+' @local needClusters - free clusters the chain and BIG_FREE_MARGIN take
 ' @local startMs - getms() at the start of a timed step
 ' @local seed - pattern seed of the bytes written across 2 GB
 ' @local bSmall - TRUE when the one-sector file exists with the entry size under test
@@ -3220,7 +3275,16 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     chainClusters := TWO_GB +/ clusBytes + 1
     ifnot utils.requireSetup(clusBytes > 0, @"SETUP: the volume reports its cluster size")
         return
-    ifnot utils.requireSetup(bFreeKnown and freeAtStart +/ sd.sectorsPerCluster() > chainClusters + BIG_FREE_MARGIN, @"SETUP: the card has room for a 2 GB chain")
+    ifnot utils.requireSetup(bFreeKnown, @"SETUP: the starting free count is known, which the room for a 2 GB chain is judged by")
+        return
+    freeClusters := freeAtStart +/ sd.sectorsPerCluster()
+    needClusters := chainClusters + BIG_FREE_MARGIN
+    if freeClusters <= needClusters
+        debug("  a chain of 2 GB and one cluster and its margin need more than ", udec_(needClusters), " free clusters; the volume has ", udec_(freeClusters))
+        utils.skipTestForPremise(@chainSeekTitle, utils.NEEDS_VOLUME, @"free_clusters", freeClusters, @"the volume has too few free clusters for a chain of 2 GB and one cluster")
+        utils.skipTestForPremise(@chainWriteTitle, utils.NEEDS_VOLUME, @"free_clusters", freeClusters, @"the volume has too few free clusters for a chain of 2 GB and one cluster")
+        utils.skipTestForPremise(@chainReadTitle, utils.NEEDS_VOLUME, @"free_clusters", freeClusters, @"the volume has too few free clusters for a chain of 2 GB and one cluster")
+        utils.skipTestForPremise(@chainDeleteTitle, utils.NEEDS_VOLUME, @"free_clusters", freeClusters, @"the volume has too few free clusters for a chain of 2 GB and one cluster")
         return
 
     startMs := getms()
@@ -3242,7 +3306,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
         sd.deleteFile(@bigFile)
         return
 
-    utils.startTest(@"Seeks to 2 GB and over succeed, tellHandle reports them, and a seek past the size is refused")
+    utils.startTest(@chainSeekTitle)
     utils.setCheckCountPerTest(13)
     handle := sd.openFileRead(@bigFile)
     utils.evaluateSubBool(handle >= 0, @"openFileRead opens the file", true)
@@ -3265,7 +3329,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     utils.showSubTestResults()
 
     seed := $A0
-    utils.startTest(@"A write across 2 GB is accepted and leaves the size as it was")
+    utils.startTest(@chainWriteTitle)
     utils.setCheckCountPerTest(8)
     writer := sd.openFileWrite(@bigFile)
     utils.evaluateSubBool(writer >= 0, @"openFileWrite opens the file", true)
@@ -3290,7 +3354,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     ifnot bMounted
         return
 
-    utils.startTest(@"After a remount, the bytes across 2 GB read back, and the read stops at the size")
+    utils.startTest(@chainReadTitle)
     utils.setCheckCountPerTest(9)
     handle := sd.openFileRead(@bigFile)
     utils.evaluateSubBool(handle >= 0, @"a fresh read handle opens the file", true)
@@ -3314,7 +3378,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     utils.evaluateSubValue(closeIfOpen(handle), @"close the read handle", sd.SUCCESS)
     utils.showSubTestResults()
 
-    utils.startTest(@"deleteFile() frees the 2 GB chain")
+    utils.startTest(@chainDeleteTitle)
     startMs := getms()
     utils.evaluateSingleValue(sd.deleteFile(@bigFile), @"deleteFile", sd.SUCCESS)
     debug("  ", udec_(chainClusters), " clusters freed in ", udec_(getms() - startMs), " ms")

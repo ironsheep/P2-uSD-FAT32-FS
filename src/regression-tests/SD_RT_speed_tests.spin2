@@ -106,8 +106,9 @@ CON
 
      ' The raw scratch sectors the integrity tests write and read (speedScratchSec). Before the
      ' first write, scratchRegionStart() has utils.scratchRegion() choose them in a whole
-     ' cluster of the data area whose FAT cell reads free; a card where it cannot fails setup
-     ' by name, with the reason printed, and nothing is written.
+     ' cluster of the data area whose FAT cell reads free. A volume whose data area has no room for
+     ' them leaves the three round trip tests NOT RUN; any other reason it cannot fails setup by
+     ' name, with the reason printed, and nothing is written.
      SPEED_SCRATCH_SECTORS = 1
 
      ' scratchRegionStart()'s status when a read it made ran past readBuffer or writeBuffer into
@@ -282,24 +283,35 @@ speedScratchSec LONG    0
 ' 1 once the scratch sector is chosen; the round trips run only then
 bScratchOk      LONG    0
 
+' 1 when the volume has no room for a scratch sector (utils.SCRATCH_E_NO_ROOM): the round trips are NOT RUN
+bScratchNoRoom  LONG    0
+
+' The round trip tests' titles, each used where the test runs and where it is NOT RUN
+titleTrip20     BYTE    "Read/write integrity at 20 MHz", 0
+titleTripHs     BYTE    "Data integrity after HS attempt", 0
+titleTripBack   BYTE    "Data integrity after speed restore", 0
+
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: 37 in every build, the tests a build lacks the tier for
-  ' keeping their numbers (test 26, the CMD6 status block read, test 31, the CMD6 switch asked
-  ' of any card, test 32, the switch back that cannot be confirmed, test 33, the switch back forced
-  ' unconfirmed, test 34, the mount whose fallback re-initialisation fails, and test 36, the
-  ' recovery whose high-speed restore fails, are card-dependent
-  ' and so are not in the fixed checks below; test 35, the refused mount that ends the negotiation
+  ' keeping their numbers (test 6, the 20 MHz round trip, test 11, the round trip after the HS
+  ' attempt, and test 18, the round trip after the speed restore, are card-dependent on the
+  ' volume holding a scratch sector, and so, where the build has the hooks, is test 13, the query
+  ' that cannot be asked, whose two round trip checks are made only where the volume holds one;
+  ' test 26, the CMD6 status block read, test 31, the CMD6 switch asked of any card, test 32, the
+  ' switch back that cannot be confirmed, test 33, the switch back forced unconfirmed, test 34, the
+  ' mount whose fallback re-initialisation fails, and test 36, the recovery whose high-speed
+  ' restore fails, are card-dependent and so are not in the fixed checks below; test 35, the refused mount that ends the negotiation
   ' setting, is fixed where the build has the hooks; the closing test is 37). EXPECT_FIXED_CHECKS is the
-  ' sub-checks of the tests not in cardDependentTests, on a card whose scratch sector is chosen
-  ' (a card where it is not fails its setup by name):
-  '   with no worker (18), the clock after init (3), setSPISpeed() (2), the 20 MHz round trip (4),
-  '   checkCMD6Support() (4), the round trip after the HS attempt (3), the restored clock (2),
+  ' sub-checks of the tests not in cardDependentTests (a card whose scratch sector cannot be chosen
+  ' for a reason other than the volume's room fails its setup by name):
+  '   with no worker (18), the clock after init (3), setSPISpeed() (2),
+  '   checkCMD6Support() (4), the restored clock (2),
   '   the refused unknown negotiation mode (11), the accepted setting and HS_NEVER (8),
-  '   the round trip after the restore (4), the 25 MHz setting (2), the closing test (2) = 63;
-  '   with the fault-injection hooks, the could-not-ask attempt (7), the refused CMD6 status read
-  '   (3), HS_NEVER not asking the card (7) and the refused mount's negotiation setting (4) = 21 more;
+  '   the 25 MHz setting (2), the closing test (2) = 52;
+  '   with the fault-injection hooks, the refused CMD6 status read (3), HS_NEVER not asking the
+  '   card (7) and the refused mount's negotiation setting (4) = 14 more;
   '   with the INSTRUMENT tier, the pad at every hp (10), hp 5 (3), the rule's switch (2), hp 7 (2)
   '   and the reported-rate round trip (20) = 37 more.
   ' The numbers are a count of the source.
@@ -326,15 +338,15 @@ CON { suite declaration }
 #endif
 #ifdef SPD_HOOKS
 #ifdef SPD_INSTR
-  EXPECT_FIXED_CHECKS  = 121
+  EXPECT_FIXED_CHECKS  = 103
 #else
-  EXPECT_FIXED_CHECKS  = 84
+  EXPECT_FIXED_CHECKS  = 66
 #endif
 #else
 #ifdef SPD_INSTR
-  EXPECT_FIXED_CHECKS  = 100
+  EXPECT_FIXED_CHECKS  = 89
 #else
-  EXPECT_FIXED_CHECKS  = 63
+  EXPECT_FIXED_CHECKS  = 52
 #endif
 #endif
 
@@ -344,20 +356,28 @@ DAT { suite declaration }
 ' and is held to its own declared check count when it runs. Each entry names what its NOT RUN
 ' waits on:
 '    2  The clock after init (a card the table holds, by its data-CRC kind; one single assertion): data-crc
+'    6  The 20 MHz round trip (4 checks; NOT RUN when the volume has no room for the scratch sector):
+'       volume
 '    8  The high-speed capability query (2 checks on a card whose SCR says CMD6; else not asked, which
 '       scores one failing check or is NOT RUN): high-speed
 '    9  attemptHighSpeed() against isHighSpeedActive() (3 checks when it switched, 4 when it did not);
 '       it is never NOT RUN, and its entry names high-speed, the card answer that sets the count
 '   10  The card table's high-speed answers (2 checks, 1 on a card the table records as not switching,
 '       or NOT RUN): high-speed
+'   11  The round trip after the high-speed attempt (3 checks; NOT RUN when the volume has no room for
+'       the scratch sector): volume
+'   13  The refused CMD55 of the high-speed query (5 checks, and 2 more when the scratch sector's
+'       round trip runs; with the hooks it is never NOT RUN, and its entry names the volume, whose
+'       room for the scratch sector sets the count): volume, and build in a build without the hooks
 '   14  The corrupted verify read (a card the table records as switching): high-speed, and
 '       build in a build without the hooks
+'   18  The round trip after the speed restore (4 checks; NOT RUN when the volume has no room for the
+'       scratch sector): volume
 '   20  Leaving high speed (a card the table holds a high-speed answer for): high-speed
 '   27  The failed baseline read (a card the table records as switching): high-speed, and
 '       build in a build without the hooks
 '   28  The failed high-speed verify read (the same): high-speed, and build in a build without the hooks
 ' and, in a build without SD_INCLUDE_TEST_HOOKS, which marks them NOT RUN for the build:
-'   13  The refused CMD55 of the high-speed query
 '   29  The refused CMD6 status read
 '   30  HS_NEVER not asking the card
 ' and, in a build without SD_INCLUDE_INSTRUMENT or ALL, which marks them NOT RUN for the build:
@@ -384,15 +404,15 @@ DAT { suite declaration }
                 ALIGNL
 #ifdef SPD_HOOKS
 #ifdef SPD_INSTR
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_HIGH_SPEED + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 33 + utils.NEEDS_HIGH_SPEED, 34 + utils.NEEDS_HIGH_SPEED, 36 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 6 + utils.NEEDS_VOLUME, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 11 + utils.NEEDS_VOLUME, 13 + utils.NEEDS_VOLUME, 14 + utils.NEEDS_HIGH_SPEED,18 + utils.NEEDS_VOLUME, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_HIGH_SPEED + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 33 + utils.NEEDS_HIGH_SPEED, 34 + utils.NEEDS_HIGH_SPEED, 36 + utils.NEEDS_HIGH_SPEED, 0
 #else
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 14 + utils.NEEDS_HIGH_SPEED, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_HIGH_SPEED + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 33 + utils.NEEDS_HIGH_SPEED, 34 + utils.NEEDS_HIGH_SPEED, 36 + utils.NEEDS_HIGH_SPEED, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 6 + utils.NEEDS_VOLUME, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 11 + utils.NEEDS_VOLUME, 13 + utils.NEEDS_VOLUME, 14 + utils.NEEDS_HIGH_SPEED,18 + utils.NEEDS_VOLUME, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_HIGH_SPEED, 28 + utils.NEEDS_HIGH_SPEED, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_HIGH_SPEED + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 33 + utils.NEEDS_HIGH_SPEED, 34 + utils.NEEDS_HIGH_SPEED, 36 + utils.NEEDS_HIGH_SPEED, 0
 #endif
 #else
 #ifdef SPD_INSTR
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_BUILD, 33 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 6 + utils.NEEDS_VOLUME, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 11 + utils.NEEDS_VOLUME, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 18 + utils.NEEDS_VOLUME, 20 + utils.NEEDS_HIGH_SPEED, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_BUILD, 33 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 0
 #else
-cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_BUILD, 33 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 2 + utils.NEEDS_DATA_CRC, 6 + utils.NEEDS_VOLUME, 8 + utils.NEEDS_HIGH_SPEED, 9 + utils.NEEDS_HIGH_SPEED, 10 + utils.NEEDS_HIGH_SPEED, 11 + utils.NEEDS_VOLUME, 13 + utils.NEEDS_BUILD, 14 + utils.NEEDS_BUILD, 18 + utils.NEEDS_VOLUME, 20 + utils.NEEDS_HIGH_SPEED, 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 26 + utils.NEEDS_HIGH_SPEED, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_HIGH_SPEED, 32 + utils.NEEDS_BUILD, 33 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 0
 #endif
 #endif
 
@@ -432,13 +452,17 @@ PUB go() | suiteCog
     ' assertions and bare scores. A range is the card table's or the scratch sector's to decide.
     ' A test a build lacks the tier for cannot run there and declares nothing.
     utils.declareListedChecks(2, 0, 0, 1, 0)               ' the clock after init: one evaluateSingleValue() or evaluateBool()
+    utils.declareListedChecks(6, 4, 4, 0, 0)               ' the 20 MHz round trip: the clock, the write, the read, the match
     utils.declareListedChecks(8, 1, 2, 0, 0)               ' 2 when the SCR gates the query in; 1 for a failure scored in its place
     utils.declareListedChecks(9, 3, 4, 0, 0)               ' 4 when the attempt did not switch, 3 when it switched
     utils.declareListedChecks(10, 1, 2, 0, 0)              ' 2 on a card the table records as switching, 1 on one it records as not
+    utils.declareListedChecks(11, 3, 3, 0, 0)              ' the round trip after the high-speed attempt: the write, the read, the match
+    utils.declareListedChecks(18, 4, 4, 0, 0)              ' the round trip after the speed restore: the clock, the write, the read, the match
     utils.declareListedChecks(20, 5, 5, 0, 0)
     utils.declareListedChecks(26, 1, 6, 0, 0)              ' the CMD6 status block: 1 when the SCR could not be read or says SD_SPEC 0, else 6
     utils.declareListedChecks(31, 1, 5, 0, 0)              ' the CMD6 switch asked of any card: 1 when the SCR could not be read or says SD_SPEC 0, else 5
 #ifdef SPD_HOOKS
+    utils.declareListedChecks(13, 5, 7, 0, 0)              ' the query that cannot be asked: 5, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(14, 10, 12, 0, 0)            ' the verify mismatch: 10, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(27, 10, 12, 0, 0)            ' the failed baseline read: 10, and 2 more when the scratch sector round trip runs
     utils.declareListedChecks(28, 10, 12, 0, 0)            ' the failed verify read: 10, and 2 more when the scratch sector round trip runs
@@ -608,8 +632,11 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     ' The integrity tests read and write ONE raw scratch sector, so a file or directory
     ' operation cannot stand in for the transfer at the speed under test. Nothing is written
     ' until the sector is chosen in the data area, on a cluster the FAT calls free.
-    ' A card where no sector can be chosen fails this setup once, here, and only the round trips
-    ' are skipped: every test that does not write runs on every card.
+    ' A volume whose data area has no room for the sector (SCRATCH_E_NO_ROOM, whose refusal prints
+    ' the layout it was found from) passes this setup and leaves the three round trip tests NOT RUN
+    ' for the volume. A card where no sector can be chosen for any other reason fails this setup
+    ' once, here, and only the round trips are skipped: every test that does not write runs on
+    ' every card.
     ' The write gate: the CID read above (a zeroed buffer when that read failed) must not be a card
     ' that is never written. A refused card gets no scratch sector, so nothing below writes, and
     ' the tests that only read still run.
@@ -617,13 +644,14 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
         speedScratchSec := scratchRegionStart(SPEED_SCRATCH_SECTORS)
     else
         speedScratchSec := utils.SCRATCH_E_NO_REGION
-    bScratchOk := utils.requireSetup(speedScratchSec >= 0, @"SETUP: the speed scratch sector lies in the data area on a free cluster")
-    ifnot bScratchOk
+    bScratchOk := speedScratchSec >= 0
+    bScratchNoRoom := speedScratchSec == utils.SCRATCH_E_NO_ROOM
+    ifnot utils.requireSetup(bScratchOk OR bScratchNoRoom, @"SETUP: the speed scratch sector lies in the data area on a free cluster")
         debug("  no scratch sector on this card, status ", sdec_(speedScratchSec), ": the round trips below are skipped and nothing is written")
 
     ' Test: Data integrity at 20 MHz
     if bScratchOk
-        utils.startTest(@"Read/write integrity at 20 MHz")
+        utils.startTest(@titleTrip20)
         utils.setCheckCountPerTest(4)
         sd.setSPISpeed(SPEED_20MHZ)
         spiFreq := sd.getSPIFrequency()
@@ -634,6 +662,8 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
         utils.evaluateSubValue(readStatus, @"raw read status at 20 MHz", sd.SUCCESS)
         utils.evaluateSubBool(bMatch, @"data integrity at 20 MHz", true)
         sd.setSPISpeed(computedSpeed)
+    elseif bScratchNoRoom
+        notRunNoScratchRoom(@titleTrip20)
 
     ' ======================================================================
     ' TEST GROUP: CMD6/High-Speed
@@ -788,7 +818,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     ' Restore driver-chosen standard speed after HS attempt (card may be in uncertain state)
     sd.setSPISpeed(computedSpeed)
     if bScratchOk
-        utils.startTest(@"Data integrity after HS attempt")
+        utils.startTest(@titleTripHs)
         utils.setCheckCountPerTest(3)
         ' Not card-specific: setSPISpeed() has left high-speed mode, so a failed raw write or read
         ' here is a failure of that exit.
@@ -797,6 +827,8 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
         utils.evaluateSubValue(writeStatus, @"raw write status post-HS", sd.SUCCESS)
         utils.evaluateSubValue(readStatus, @"raw read status post-HS", sd.SUCCESS)
         utils.evaluateSubBool(bMatch, @"data integrity post-HS", true)
+    elseif bScratchNoRoom
+        notRunNoScratchRoom(@titleTripHs)
 
     ' Test: after the attempt and the restore above, the card is back at the standard clock
     ' and high speed is not active. (The high-speed limb of the clock is covered by the
@@ -845,7 +877,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     ' excursion ago, would make a failure here an echo of that write rather than independent
     ' evidence about the restore. Self-contained, a failure here means the restore itself is broken.
     if bScratchOk
-        utils.startTest(@"Data integrity after speed restore")
+        utils.startTest(@titleTripBack)
         utils.setCheckCountPerTest(4)
         spiFreq := sd.getSPIFrequency()
         expectedHz := achievableHz(computedSpeed)
@@ -856,6 +888,8 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
         utils.evaluateSubValue(readStatus, @"raw read status after restore", sd.SUCCESS)
         utils.evaluateSubBool(bMatch, @"content matches after restore", true)
         utils.showSubTestResults()
+    elseif bScratchNoRoom
+        notRunNoScratchRoom(@titleTripBack)
 
     ' Test: setSPISpeed(25_000_000) standard speed. The clock is first moved to a different rate,
     ' so the 25 MHz request has to change it: a setter that did nothing would leave the 20 MHz value.
@@ -2139,6 +2173,14 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
     status := utils.scratchClustersFreeRead(@readBuffer, lba, sd.SUCCESS, @writeBuffer, twinLba, twinStatus)
     if status <> 0
         start := status
+
+PRI notRunNoScratchRoom(pTitle)
+' Open a round trip test and mark it NOT RUN because the volume's data area has no room for the
+' scratch sector, after the premise line that gives the status scratchRegionStart() found
+'
+' @param pTitle - The test's title, the one it opens itself with when it runs
+
+    utils.skipTestForPremise(pTitle, utils.NEEDS_VOLUME, @"scratch_region_status", speedScratchSec, @"the volume's data area has no room for the scratch sector: no whole cluster below LBA $8000_0000 that is clear of the first data cluster and the root directory")
 
 PRI noteCardLine(cardIdx) | hasMask, lacksMask
 ' State to the framework what the card table says the card has and lacks (utils.noteCard()), so a

@@ -20,7 +20,9 @@
 ''  REQUIREMENTS:
 ''    - An SD card of at least 1,183,744 sectors, about 578 MB (the volume is 512 MB, up to 64 MB into the card, the
 ''      formatter's alignment boundary taken at its largest; one case plants a volume a few
-''      clusters larger)
+''      clusters larger). On a card that reports fewer sectors nothing is erased: every test but
+''      the closing unmount and stop is NOT RUN, naming the volume and printing the card's size
+''      and the size needed. A size of 0 is a query that failed, and fails the setup.
 ''
 ''  WARNING: This test ERASES ALL DATA on the card! The card is formatted again, whole, at the end:
 ''  a quick format, so the planted clusters of the volume the groups ran on stay in the data area.
@@ -110,6 +112,7 @@ CON
     ' FAT's spare cells are fewer than one sector's 128, at 8 sectors a cluster).
     ' The card must also hold the partition start, taken here at its largest, MAX_PARTITION_START
     GEOMETRY_EXTRA_SECTORS   = 4_096
+    MIN_CARD_SECTORS         = MAX_PARTITION_START + SMALL_VOLUME_SECTORS + GEOMETRY_EXTRA_SECTORS    ' the fewest sectors a card may hold: 1,183,744
 
     ' fsck geometry group: the VBR fields it corrupts (FAT32 specification offsets), the
     ' sectors-per-FAT it plants (twice it wraps to 0 in 32 bits), and the longest an audit or
@@ -557,6 +560,13 @@ nameDot         BYTE    ".          ", 0
 nameDotDot      BYTE    "..         ", 0
 auditCopy       BYTE    0[AUDIT_LINE_MAX]                  ' the audit line as printed, with the runner's failure words in lower case
 
+DAT { a card too small for the volume }
+
+' The one title and the one reason every test but the closing one is opened and NOT RUN with on a
+' card under MIN_CARD_SECTORS (skipTestsForSmallCard()); the test's number says which test it is
+msgSmallCardTitle BYTE  "A test that runs on the volume this suite formats, which the card cannot hold", 0
+msgSmallCardReason BYTE "the card holds fewer sectors than the volume this suite formats and the larger one a geometry case plants", 0
+
 DAT { identity gate }
 
 fCidUnread      BYTE    "ERROR: the card's CID could not be read, so its identity is unknown. Nothing was erased.", 0
@@ -565,14 +575,19 @@ fNeverFormat    BYTE    "ERROR: the card table marks this card never-format, or 
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
-  ' opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: every
-  ' test here runs on the volume this suite formats, so none depends on the card, and all run the
-  ' same checks on every card that holds that volume. A test added to or removed from the suite,
-  ' or a check added to or removed from one of those tests, changes the run's count and fails the
-  ' run until the number here is counted again. The numbers are a count of this source.
+  ' opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: the
+  ' closing unmount and stop, the one test that runs on every card. Every other test runs on the
+  ' volume this suite formats, so on a card under MIN_CARD_SECTORS each is NOT RUN for the volume
+  ' (skipTestsForSmallCard()), and each is in cardDependentTests, numbered in the order a card that
+  ' holds the volume opens them. On a card that holds it each runs the same checks, which
+  ' go() declares for it with declareListedChecks(). A test added to or removed from the suite, or
+  ' a check added to or removed from one of them, changes the run's count and fails the run until
+  ' the numbers here, the list and those calls are counted again. The numbers are a count of this
+  ' source.
   '
-  ' The count, group by group, tests then checks (setCheckCountPerTest(), one record each):
-  '   the closing unmount and stop                      1 test,  2 checks
+  ' The count, group by group, tests then checks (setCheckCountPerTest(), one record each); the
+  ' groups after the first hold the 48 listed tests, 417 checks:
+  '   the closing unmount and stop (the fixed checks)   1 test,  2 checks
   '   the geometry group                                2 tests, 6 + 9 = 15
   '   the moved root                                    3 tests, 9 + 8 + 9 = 26
   '   the unreadable FAT sector                         1 test,  11
@@ -604,8 +619,10 @@ CON { suite declaration }
   '   output the reader does not take                   1 test,  7
   '   tests:  1 + 2 + 3 + 1 + 1 + 1 + 2 + 1 + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 5 + 5 + 5 + 3 + 4 + 4 + 1 = 49
   '   checks: 2 + 15 + 26 + 11 + 17 + 8 + 8 + 9 + 16 + 9 + 10 + 9 + 9 + 10 + 14 + 14 + 32 + 49 + 49 + 29 + 33 + 33 + 7 = 419
+  '   listed: 48 tests, 419 - 2 = 417 checks, declared test by test in go()
+  '   fixed:  the closing test's 2 checks
   EXPECT_TESTS         = 49
-  EXPECT_FIXED_CHECKS  = 419
+  EXPECT_FIXED_CHECKS  = 2
 
   ' What the suite declares to utils.declareScores() in go(): every one of the 49 tests scores by
   ' sub-checks, so the suite makes no evaluate*() call outside them and no recordPass() or
@@ -615,9 +632,32 @@ CON { suite declaration }
 
 DAT { suite declaration }
 
-' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: tests 1 to
+' 48, every test but the closing unmount and stop (test 49), each NOT RUN for the volume on a card
+' under MIN_CARD_SECTORS. In the order a card that holds the volume opens them:
+'    1- 2  the geometry group             3- 5  the moved root
+'    6     one FAT                        7     the boot-sector fields
+'    8     1024 bytes per sector          9     mirroring disabled
+'   10     the spec-valid volume         11-12  the partition types
+'   13-14  the planted tree              15-19  the chain walk
+'   20     the MBR signature             21-22  the MBR and VBR read failures
+'   23     the 65,524 clusters           24     the FAT[1] state bits
+'   25     the unreadable FAT sector     26     the bad-cluster chain
+'   27-30  the directory cases up to the slot-15 terminator (first cell, bad start, flipped label, terminator)
+'   31-36  the cross-link, the mid-chain break, the link past the volume, the file with the directory
+'          attribute, the directory with the label bit and ..BAK, junk past the marker
+'   37-39  FATs that differ, a backup that disagrees, a volume past the card
+'   40-43  the repairs: the first pass's, a zeroed backup, the FSInfo, the tombstone
+'   44-47  the lost chain's audit, fsck and mount, the driver-built tree
+'   48     output the reader does not take
                 ALIGNL
-cardDependentTests LONG 0
+cardDependentTests LONG 1 + utils.NEEDS_VOLUME, 2 + utils.NEEDS_VOLUME, 3 + utils.NEEDS_VOLUME, 4 + utils.NEEDS_VOLUME, 5 + utils.NEEDS_VOLUME, 6 + utils.NEEDS_VOLUME, 7 + utils.NEEDS_VOLUME, 8 + utils.NEEDS_VOLUME
+                LONG 9 + utils.NEEDS_VOLUME, 10 + utils.NEEDS_VOLUME, 11 + utils.NEEDS_VOLUME, 12 + utils.NEEDS_VOLUME, 13 + utils.NEEDS_VOLUME, 14 + utils.NEEDS_VOLUME, 15 + utils.NEEDS_VOLUME, 16 + utils.NEEDS_VOLUME
+                LONG 17 + utils.NEEDS_VOLUME, 18 + utils.NEEDS_VOLUME, 19 + utils.NEEDS_VOLUME, 20 + utils.NEEDS_VOLUME, 21 + utils.NEEDS_VOLUME, 22 + utils.NEEDS_VOLUME, 23 + utils.NEEDS_VOLUME, 24 + utils.NEEDS_VOLUME
+                LONG 25 + utils.NEEDS_VOLUME, 26 + utils.NEEDS_VOLUME, 27 + utils.NEEDS_VOLUME, 28 + utils.NEEDS_VOLUME, 29 + utils.NEEDS_VOLUME, 30 + utils.NEEDS_VOLUME, 31 + utils.NEEDS_VOLUME, 32 + utils.NEEDS_VOLUME
+                LONG 33 + utils.NEEDS_VOLUME, 34 + utils.NEEDS_VOLUME, 35 + utils.NEEDS_VOLUME, 36 + utils.NEEDS_VOLUME, 37 + utils.NEEDS_VOLUME, 38 + utils.NEEDS_VOLUME, 39 + utils.NEEDS_VOLUME, 40 + utils.NEEDS_VOLUME
+                LONG 41 + utils.NEEDS_VOLUME, 42 + utils.NEEDS_VOLUME, 43 + utils.NEEDS_VOLUME, 44 + utils.NEEDS_VOLUME, 45 + utils.NEEDS_VOLUME, 46 + utils.NEEDS_VOLUME, 47 + utils.NEEDS_VOLUME, 48 + utils.NEEDS_VOLUME
+                LONG 0
 
 CON { suite cog }
 
@@ -666,6 +706,54 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(SCORES_ASSERTS, SCORES_BARE)    ' from a source count, see SCORES_ASSERTS
+    utils.declareListedChecks(1, 6, 6, 0, 0)            ' each listed test's sub-checks, which its setCheckCountPerTest() sets
+    utils.declareListedChecks(2, 9, 9, 0, 0)
+    utils.declareListedChecks(3, 9, 9, 0, 0)
+    utils.declareListedChecks(4, 8, 8, 0, 0)
+    utils.declareListedChecks(5, 9, 9, 0, 0)
+    utils.declareListedChecks(6, 10, 10, 0, 0)
+    utils.declareListedChecks(7, 9, 9, 0, 0)
+    utils.declareListedChecks(8, 9, 9, 0, 0)
+    utils.declareListedChecks(9, 10, 10, 0, 0)
+    utils.declareListedChecks(10, 14, 14, 0, 0)
+    utils.declareListedChecks(11, 4, 4, 0, 0)
+    utils.declareListedChecks(12, 4, 4, 0, 0)
+    utils.declareListedChecks(13, 8, 8, 0, 0)
+    utils.declareListedChecks(14, 6, 6, 0, 0)
+    utils.declareListedChecks(15, 4, 4, 0, 0)
+    utils.declareListedChecks(16, 6, 6, 0, 0)
+    utils.declareListedChecks(17, 12, 12, 0, 0)
+    utils.declareListedChecks(18, 3, 3, 0, 0)
+    utils.declareListedChecks(19, 7, 7, 0, 0)
+    utils.declareListedChecks(20, 9, 9, 0, 0)
+    utils.declareListedChecks(21, 8, 8, 0, 0)
+    utils.declareListedChecks(22, 8, 8, 0, 0)
+    utils.declareListedChecks(23, 9, 9, 0, 0)
+    utils.declareListedChecks(24, 8, 8, 0, 0)
+    utils.declareListedChecks(25, 11, 11, 0, 0)
+    utils.declareListedChecks(26, 17, 17, 0, 0)
+    utils.declareListedChecks(27, 12, 12, 0, 0)
+    utils.declareListedChecks(28, 10, 10, 0, 0)
+    utils.declareListedChecks(29, 11, 11, 0, 0)
+    utils.declareListedChecks(30, 7, 7, 0, 0)
+    utils.declareListedChecks(31, 9, 9, 0, 0)
+    utils.declareListedChecks(32, 9, 9, 0, 0)
+    utils.declareListedChecks(33, 9, 9, 0, 0)
+    utils.declareListedChecks(34, 9, 9, 0, 0)
+    utils.declareListedChecks(35, 12, 12, 0, 0)
+    utils.declareListedChecks(36, 10, 10, 0, 0)
+    utils.declareListedChecks(37, 14, 14, 0, 0)
+    utils.declareListedChecks(38, 2, 2, 0, 0)
+    utils.declareListedChecks(39, 13, 13, 0, 0)
+    utils.declareListedChecks(40, 10, 10, 0, 0)
+    utils.declareListedChecks(41, 6, 6, 0, 0)
+    utils.declareListedChecks(42, 9, 9, 0, 0)
+    utils.declareListedChecks(43, 8, 8, 0, 0)
+    utils.declareListedChecks(44, 9, 9, 0, 0)
+    utils.declareListedChecks(45, 9, 9, 0, 0)
+    utils.declareListedChecks(46, 7, 7, 0, 0)
+    utils.declareListedChecks(47, 8, 8, 0, 0)
+    utils.declareListedChecks(48, 7, 7, 0, 0)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -779,8 +867,14 @@ PRI runTests() | result, cardSectors, bReady
     cardSectors := sd.cardSizeSectors()
     debug("  Card size: ", udec(cardSectors), " sectors (", udec(cardSectors / 2048), " MB)")
 
-    ifnot utils.requireSetup(cardSectors +>= MAX_PARTITION_START + SMALL_VOLUME_SECTORS + GEOMETRY_EXTRA_SECTORS, @"SETUP: card holds the volume the groups run on, and the larger volume one geometry case plants")
-        debug("  *** SETUP NOT MET: card has ", udec_(cardSectors), " sectors, the volume needs >= ", udec_(MAX_PARTITION_START + SMALL_VOLUME_SECTORS + GEOMETRY_EXTRA_SECTORS), " -- NOTHING WAS ERASED, fsck checks NOT run ***")
+    ' A card whose size could not be read is a failure; a card whose size was read and is under the
+    ' volume's is one the tests cannot run on, so each is NOT RUN with the size as its premise.
+    ifnot utils.requireSetup(cardSectors <> 0, @"SETUP: the card's size in sectors was read")
+        return
+
+    ifnot cardSectors +>= MIN_CARD_SECTORS
+        debug("  *** CARD TOO SMALL: card has ", udec_(cardSectors), " sectors, the volume needs >= ", udec_(MIN_CARD_SECTORS), " -- NOTHING WAS ERASED, every test but the closing one is NOT RUN ***")
+        skipTestsForSmallCard(cardSectors)
         return
 
     ' Release the raw-access worker so the format utility can own the pins
@@ -826,6 +920,21 @@ PRI runTests() | result, cardSectors, bReady
     ' they are, as free clusters. The card is left as the runner's own format leaves it.
     ' ========================================
     restoreWholeCard(cardSectors)
+
+PRI skipTestsForSmallCard(cardSectors)
+' Open every test the groups open, in the order they open them, each NOT RUN for the volume: the
+' card holds fewer sectors than the volume they run on and the larger one a geometry case plants.
+' Each prints the card's sectors and the sectors it needs before its NOT RUN, which is the premise
+' a NOT RUN for the volume carries. The test numbers are the ones a card that holds the volume
+' gives them: every test but the closing unmount and stop, the last, which runs on every card.
+'
+' @param cardSectors - The card's size in sectors, measured before anything was written
+
+    repeat EXPECT_TESTS - 1
+        utils.startTest(@msgSmallCardTitle)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"card_sectors", cardSectors)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"card_sectors_needed", MIN_CARD_SECTORS)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @msgSmallCardReason)
 
 PRI readFixtureGeometry() : bOk
 ' Read the formatted volume's partition start from the MBR, and its total sectors and

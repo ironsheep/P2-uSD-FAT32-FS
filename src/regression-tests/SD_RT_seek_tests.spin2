@@ -91,8 +91,10 @@
 '' the session's own. FAT[1] of both FATs is written back raw after the last unmount as the suite
 '' found it, since a session that met E_BAD_CHAIN leaves the volume marked for repair.
 ''
-'' THE CARD. A FAT32 card with two FATs and FSInfo holding a known free count of at least
-'' FREE_NEEDED clusters. Each test's snapshot must fit SNAP_CAP rows: at 128 sectors per cluster
+'' THE CARD. A FAT32 card with two FATs and room for FREE_NEEDED clusters. The setup counts the
+'' FAT once (freeSpaceExact()) and syncs, so FSInfo holds a known free count of at least
+'' FREE_NEEDED clusters whatever the card arrived with; a count still unknown fails the setup.
+'' Each test's snapshot must fit SNAP_CAP rows: at 128 sectors per cluster
 '' the largest is 781 rows, with a root of one cluster. A test whose snapshot would not fit, on a
 '' card whose root is longer, is NOT RUN with that reason. The suite's files are SK*.BIN in the
 '' root, removed at the start and at the end; a leftover the driver will not delete, such as an
@@ -233,15 +235,16 @@ CON { suite declaration }
   ' refusals, two on a write handle, nine on a damaged chain, the clean-up, the FAT[1]
   ' write-back and the closing test (43). A snapshot
   ' that does not fit and a clean-up that finds FSInfo's count unknown describe a volume that is
-  ' not the formatter's fresh one, which the procedure controls (the setup refuses an unknown
-  ' count), so those NOT RUNs are not accepted: the run fails loudly on an unprepared card. A
-  ' chain whose first two clusters have their cells in different FAT sectors is a scored setup
-  ' failure with its reason (cycleCellsShare()), not a NOT RUN. Only the card's geometry is listed.
+  ' not the formatter's fresh one, which the procedure controls (a count still unknown after the
+  ' setup's scan fails the setup), so those NOT RUNs are not accepted outside the listed tests:
+  ' the run fails loudly on an unprepared card. A chain whose first two clusters have their cells
+  ' in different FAT sectors is a NOT RUN of the volume's layout (cycleCellsShare()), on the list
+  ' for the two tests that walk a cycle of two clusters. The list holds the card's and the volume's geometry only.
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not on the list: every test's declared
-  ' checks, less the three listed tests' (7, 10 and 7). No build arm changes either number. The
-  ' numbers are a count of the source.
+  ' checks, less the five listed tests' (7, 10, 7, 12 and 9). No build arm changes either number.
+  ' The numbers are a count of the source.
   EXPECT_TESTS         = 43
-  EXPECT_FIXED_CHECKS  = 287
+  EXPECT_FIXED_CHECKS  = 266
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores of
   ' the tests that are not on the list. Three assertions: the worker-cog test's
@@ -257,8 +260,13 @@ DAT { suite declaration }
 ' to its own declared check count when it runs:
 '   21, 23, 25  the size tests on a file of a cluster and a sector, which a 512-byte cluster
 '               cannot hold (7, 10 and 7 checks)
+'   38, 39      the two tests over a cycle of two clusters, which need the first two clusters of
+'               SKMULTI.BIN to have their FAT cells in one FAT sector (12 and 9 checks)
+' Each of the five is also NOT RUN where the card's root is too long for the snapshot table, which
+' is the one NOT RUN every test that takes a snapshot can make; on that card the tests off this
+' list fail the declared count.
                 ALIGNL
-cardDependentTests LONG 21 + utils.NEEDS_VOLUME, 23 + utils.NEEDS_VOLUME, 25 + utils.NEEDS_VOLUME, 0
+cardDependentTests LONG 21 + utils.NEEDS_VOLUME, 23 + utils.NEEDS_VOLUME, 25 + utils.NEEDS_VOLUME, 38 + utils.NEEDS_VOLUME, 39 + utils.NEEDS_VOLUME, 0
 
 DAT { buffers }
 
@@ -327,6 +335,8 @@ PUB go() | suiteCog
     utils.declareListedChecks(21, 7, 7, 0, 0)                      ' sizeCase(): six checks and the snapshot's
     utils.declareListedChecks(23, 10, 10, 0, 0)                    ' lastSectorFailCase(): nine checks and the snapshot's
     utils.declareListedChecks(25, 7, 7, 0, 0)                      ' lastSectorHeldCase(): six checks and the snapshot's
+    utils.declareListedChecks(38, 12, 12, 0, 0)                    ' largeTest(): ten checks, the snapshot's and the put-back's
+    utils.declareListedChecks(39, 9, 9, 0, 0)                      ' decoyTest(): seven checks, the snapshot's and the put-back's
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -489,12 +499,16 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
     hasMask, lacksMask := cards.needsMasks(cardIdx)
     utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
-PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
-' Remove what an earlier run left, then take FSInfo's free count after a sync() as the count the
-' clean-up must come back to, and the root's length, since a root that grows for an entry keeps
-' the cluster it gained.
+PRI prepare() : bOk | scanStatus, status, freeCount, hint, fsiStatus, rootStatus
+' Remove what an earlier run left, then settle the free count and take FSInfo's count after a
+' sync() as the count the clean-up must come back to, and the root's length, since a root that
+' grows for an entry keeps the cluster it gained. The count is settled every run: FSInfo may
+' hold $FFFF_FFFF ("must be computed", fatgen103 p.21) when the card comes to the suite.
+' freeSpaceExact() counts the FAT and makes that count the driver's, and the sync() after it
+' publishes it to FSInfo. A count still unknown after that fails the setup by name.
 '
-' @returns bOk - TRUE when none of the suite's names is in the root and FSInfo holds a known count with room for the suite's files
+' @returns bOk - TRUE when none of the suite's names is in the root, the FAT scan and the sync() succeeded, FSInfo holds a known count with room for the suite's files, and the root's chain reads to its end
+' @local scanStatus - freeSpaceExact()'s status: SUCCESS when the whole FAT was counted
 ' @local status - sync()'s status
 ' @local freeCount - FSInfo's free count
 ' @local hint - FSInfo's next-free hint
@@ -504,10 +518,15 @@ PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
     bOk := utils.requireSetup(removeAll(), @"SETUP: files an earlier run left are removed, and none of the suite's names is in the root (raw)")
     ifnot bOk
         return
+    sd.freeSpaceExact()
+    scanStatus := sd.ERROR()
     status := sd.sync()
     freeCount, hint, fsiStatus := map.fsInfo()
     rootStartLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
-    bOk := utils.requireSetup(status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED AND rootStatus == sd.SUCCESS, @"SETUP: sync(), FSInfo holds a known free count with room for the suite's files, and the root's chain reads to its end (raw)")
+    bOk := scanStatus == sd.SUCCESS AND status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED AND rootStatus == sd.SUCCESS
+    ifnot bOk
+        utils.noteValues6(@"  setup read: FAT scan %d, sync %d, fsInfo status %d, free count %u ($FFFF_FFFF = unknown), hint %u, root walk %d", scanStatus, status, fsiStatus, freeCount, hint, rootStatus)
+    bOk := utils.requireSetup(bOk, @"SETUP: a FAT scan and sync(), FSInfo holds a known free count with room for the suite's files, and the root's chain reads to its end (raw)")
     fsiStartFree := freeCount
     bStartKnown := bOk
 
@@ -1572,11 +1591,11 @@ PRI cycleTest() | bPlanted, handle, bSecond, bFourth, bStraddle, endStatus, told
 
 PRI cycleCellsShare() : bShare | firstClus, secondClus
 ' Whether SKMULTI.BIN's first two clusters have their FAT cells in one FAT sector, so that the
-' two-cluster cycles planted below are walked on one FAT sector the driver holds. When they do
-' not, the volume is not the one these tests need and the failure is scored as a setup failure
-' with its reason, before the test opens.
+' two-cluster cycles planted below are walked on one FAT sector the driver holds. Called with the
+' test open: when they do not, the volume's layout is not the one the test needs, the two FAT
+' sectors are printed as the premise, and the test is marked NOT RUN with that reason.
 '
-' @returns bShare - TRUE when they share a FAT sector; FALSE is a scored setup failure
+' @returns bShare - TRUE when they share a FAT sector; FALSE when the open test was marked NOT RUN
 ' @local firstClus - The first cluster
 ' @local secondClus - The second
 
@@ -1585,7 +1604,9 @@ PRI cycleCellsShare() : bShare | firstClus, secondClus
     bShare := (firstClus >> map.CELL_SHIFT) == (secondClus >> map.CELL_SHIFT)
     ifnot bShare
         utils.noteValues2(@"  SKMULTI.BIN's first two clusters have their cells in FAT sectors %u and %u", firstClus >> map.CELL_SHIFT, secondClus >> map.CELL_SHIFT)
-    bShare := utils.requireSetup(bShare, @"SETUP: SKMULTI.BIN's first two clusters have their FAT cells in one FAT sector, so every hop of a walk through their cycle reads the buffered sector and not the card")
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"first_cluster_fat_sector", firstClus >> map.CELL_SHIFT)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"second_cluster_fat_sector", secondClus >> map.CELL_SHIFT)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"SKMULTI.BIN's first two clusters have their FAT cells in different FAT sectors, so a hop of a walk through their cycle would read the card and not the buffered sector")
 
 PRI largeTest() | bPlanted, firstClus, secondClus, handle, started, bHigh, bBelow, endStatus, toldEnd, bCap, bEof, gotEnd, bNearTop, elapsed, bAbove, bTop, closeStatus, bUnplanted
 ' SKMULTI.BIN's entry planted with a size of FILE_SIZE_CAP and its second cluster's cell planted
@@ -1604,10 +1625,10 @@ PRI largeTest() | bPlanted, firstClus, secondClus, handle, started, bHigh, bBelo
 
     ifnot plantReady()
         return
-    ifnot cycleCellsShare()
-        return
     utils.startTest(@"seekHandle() positions are unsigned: in a file planted to MAX_FILE_SIZE whose chain is a cycle of two clusters, seeks to 2 GiB and over land in the cluster their index names, tellHandle() no error; above the size E_END_OF_FILE (raw plant)")
     utils.setCheckCountPerTest(12)
+    ifnot cycleCellsShare()
+        return
     ifnot snapFits(F_MULTI, -1)
         return
     firstClus := fxChain[F_MULTI * CHAIN_MAX]
@@ -1675,10 +1696,10 @@ PRI decoyTest() | bPlanted, firstClus, secondClus, handle, wrongSector, rightSec
 
     ifnot plantReady()
         return
-    ifnot cycleCellsShare()
-        return
     utils.startTest(@"seekHandle() to a size of a multiple of 512 over a cycle of two clusters reads the second cluster's last sector: unreadable, E_CRC_ERROR and the position kept; the first cluster's unreadable, SUCCESS (raw plant)")
     utils.setCheckCountPerTest(9)
+    ifnot cycleCellsShare()
+        return
     ifnot snapFits(F_MULTI, -1)
         return
     firstClus := fxChain[F_MULTI * CHAIN_MAX]
@@ -2371,33 +2392,42 @@ PRI toMounted() : bOk
     sd.unmount()
     bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
 
-PRI snapFits(firstIdx, secondIdx) : bFits | rows
+PRI snapFits(firstIdx, secondIdx) : bFits | rootSectors, status, rows
 ' Whether the snapshot snapFor() would take with these arguments fits SNAP_CAP rows. When it
 ' does not, the open test is marked NOT RUN with the reason: the card's root is longer than the
-' table holds.
+' table holds. A root whose chain could not be walked is not that: the walk's status is scored
+' as a failed check of the open test, and the test is closed.
 '
 ' @param firstIdx - A fixture, or -1
 ' @param secondIdx - Another, or -1
-' @returns bFits - TRUE when the rows fit
-' @local rows - The rows the snapshot needs, or SNAP_CAP + 1 when the root's chain could not be walked
+' @returns bFits - TRUE when the rows fit; FALSE when the open test was marked NOT RUN or failed
+' @local rootSectors - The rows of the root's chain
+' @local status - The status of the walk that counted them
+' @local rows - The rows the snapshot needs
 
-    rows := 3 + rootRows() + fileRows(firstIdx) + fileRows(secondIdx)
-    bFits := rows +<= SNAP_CAP
-    ifnot bFits
-        utils.noteValues2(@"  snapshot needs %u rows, SNAP_CAP is %u", rows, SNAP_CAP)
-        utils.notePremiseFor(utils.NEEDS_VOLUME, @"snapshot_rows", rows)
-        utils.notePremiseFor(utils.NEEDS_VOLUME, @"snapshot_cap", SNAP_CAP)
-        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the snapshot of the root and the chains this test reads needs more rows than SNAP_CAP: the card's root is too long")
+    rootSectors, status := rootRows()
+    bFits := FALSE
+    if status <> sd.SUCCESS
+        utils.evaluateSubValue(status, @"the walk of the root's chain, which sizes the snapshot (raw)", sd.SUCCESS)
+        utils.showSubTestResults()
+    else
+        rows := 3 + rootSectors + fileRows(firstIdx) + fileRows(secondIdx)
+        bFits := rows +<= SNAP_CAP
+        ifnot bFits
+            utils.noteValues2(@"  snapshot needs %u rows, SNAP_CAP is %u", rows, SNAP_CAP)
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"snapshot_rows", rows)
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"snapshot_cap", SNAP_CAP)
+            utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the snapshot of the root and the chains this test reads needs more rows than SNAP_CAP: the card's root is too long")
 
-PRI rootRows() : rows | length, status
+PRI rootRows() : rows, status | length
 ' The snapshot rows of the root's chain: every sector of every cluster.
 '
-' @returns rows - The rows; SNAP_CAP + 1 when the chain could not be walked
+' @returns rows - The rows; 0 when the chain could not be walked
+' @returns status - The walk's status
 ' @local length - Clusters in it
-' @local status - The walk's status
 
     length, _, status := map.chainWalk(map.rootCluster(), 0, 0)
-    rows := SNAP_CAP + 1
+    rows := 0
     if status == sd.SUCCESS
         rows := length * map.secPerClus()
 

@@ -500,17 +500,22 @@ refuses every run.
 catalog sweep reds for a reason that is the test's.
 
 **Target.** Each becomes NOT RUN with its reason and goes on the suite's card-dependent list: `speed` 6, 11, 18
-(`SD_RT_speed_tests.spin2:625, :790, :847`); `multihandle` 96-99 (`:3223`) and 69-71's third case (`:2654`);
-`write_read_seek` 2-7 (`:434`), and 9 stops passing without them; `directory` 31, 68-69, 72-73 (74 is their
-clean-up and becomes a setup step, section 4); `volume` 59; `seek`
-38-39; `stress` 3-6 after a writer failure stay failures, as a setup failure should; `fsck`, `fsck_guards` and
+(`SD_RT_speed_tests.spin2:625, :790, :847`); `multihandle` 96-99 (`:3223`), 69-71's third case (`:2654`) and 74,
+the remount read behind the same premise (revision R8);
+`write_read_seek` 2-7 (`:434`), while 9 is not listed and runs on every volume (R8); `directory` 31, 68-69, 72-73
+(74 is their clean-up and becomes a setup step, section 4; it is not listed meanwhile); `seek`
+38-39; `speed` 13 in a build with the fault hooks, listed for its check range (R8); `volume` 59 is not listed:
+where the growth before it did not land it scores its eight checks failed (R8); `stress` 3-6 after a writer failure stay failures, as a setup failure should; `fsck`, `fsck_guards` and
 `fsck_windows` on a card under their size (their card-dependent lists are empty today:
 `SD_RT_fsck_tests.spin2:618-620`, `SD_RT_fsck_guards_tests.spin2:381`, `SD_RT_fsck_windows_tests.spin2:238`; the
 size each needs is in its header, `SD_RT_fsck_tests.spin2:21`). The 29 tests whose expectation is the per-card table are listed in the
-suite README as needing a card-table row; their expectations are not changed here.
+suite README as needing a card-table row; their expectations are not changed here. A NOT RUN is given only for a
+premise the run measured and the card, volume or build lacks; an operation that fails stays a failure (R8).
 
-**Verify.** Normal: on card 3 the counts are unchanged. Edge: on a 2 GB card (holder #24) each gated test prints
-NOT RUN with its reason and the suite's EXPECT is met; the visit runs set A there and, by name, each set B suite
+**Verify.** Normal: on card 3 the counts are unchanged. Edge: on a 2 GB card (holder #24) each gated test whose
+premise the card lacks prints
+NOT RUN with its reason and the suite's EXPECT is met (R8: `multihandle` 96-99 are expected, for the 2 GB
+chain's room); the visit runs set A there and, by name, each set B suite
 that holds a size-gated test (revision R3). The fsck suites' size gates are read at the desk only: those suites
 erase the card, they run once a release on a nominated card, and no sweep card meets them. Error: a NOT RUN for a test not on the list fails the suite,
 as the framework already enforces.
@@ -1010,8 +1015,29 @@ Each line: the date, what changed, and its one cause code (`sprint-plan` §6).
   They take the same settling in the tasks that already edit them, under the ruling that covers section 10
   (*"Test things, we just grab and fix"*, Stephen 2026-12-11). Found by «#326»'s audit, and test_hooks by the
   set audit of this revision. Section 19; «#327» (directory, seek), «#329» (read_write) and «#337» (test_hooks).
+- **R8, 2026-12-12, cause 2.** Section 9 took the study's reading of four gates without reading their bodies.
+  (a) `write_read_seek` 9 does not depend on 2-7: its free-count comparison also covers test 8's file, which is
+  written whatever the room, so listing it would let a NOT RUN hide a leaked cluster or a baseline that could not
+  be read. It is not listed and runs on every volume. (b) `multihandle` 74 reads the same file as the third case
+  of 69-71 behind the same premise and printed nothing on the same volumes; it is listed with them. (c) Several
+  gates were FALSE both for a premise the card lacks and for an operation that failed (a card size of 0, a free
+  count that could not be read, a FAT search that failed, a root that could not be read); each is split, and only
+  the measured premise is a NOT RUN. (d) The edge named every gated test on the 2 GB card, and that card lacks
+  only the room for the 2 GB chain: the edge is the tests whose premise the card lacks. `directory` 74 stays
+  unlisted until it becomes a step («#333», whose text says what its NOT RUN path then does). (e) `volume` 59
+  is not listed: on every route where the root did not grow, the growth test before it (58) and the two after
+  it (60, 61) fail unlisted, so a NOT RUN for 59 could never give a green run; it printed nothing there, and
+  it scores its eight checks failed instead. (f) `speed` 13, in a build with the fault hooks, makes 5 checks
+  and 2 more where the scratch sector exists; once a volume with no room for that sector passes the setup, its
+  count depends on the volume, so it is listed for the volume with that range and is never NOT RUN there. (g)
+  The premise is the oracle's, not the driver's: `write_read_seek` decides its NOT RUN on FAT1's free cells
+  counted raw, and a driver count below the need on a volume whose FAT holds the room fails the setup; `seek`'s
+  snapshot gate is a NOT RUN only on a measured row count, and a root whose chain cannot be walked is a failed
+  check. Found by «#327»'s edit agents, the reading of their returns, and the audit pair. Section 9; «#327»,
+  «#333».
 
-R4 and R5 are corrections of fact, and R6 of what a number counts. R7 widens a test-side fix to its class. R1 to R3 were decided by the author as engineering (how a verify case is
+R4 and R5 are corrections of fact, and R6 of what a number counts. R7 widens a test-side fix to its class. R8
+corrects section 9 from the gates' own bodies. R1 to R3 were decided by the author as engineering (how a verify case is
 proved), by one rule: a named case is
 proved on hardware under the seal where a route exists, and the cheapest such route is taken. R3's narrowing for
 the fsck suites is shown to Stephen at the hand-back of the task set.

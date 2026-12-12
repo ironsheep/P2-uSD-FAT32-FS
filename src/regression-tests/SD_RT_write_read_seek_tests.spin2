@@ -244,19 +244,26 @@ CON { suite cog }
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(), counted path by path from the source:
-  ' EXPECT_TESTS is every test the suite opens, and EXPECT_FIXED_CHECKS the sub-checks of those
-  ' tests. No test is card-dependent, so the list below is empty.
+  ' EXPECT_TESTS is every test the suite opens, a NOT RUN test included, and EXPECT_FIXED_CHECKS
+  ' the sub-checks of the tests that are not card-dependent. Tests 2 to 7 (the six fixture
+  ' tests) are card-dependent: they are NOT RUN, keeping their numbers, on a volume with fewer
+  ' free clusters than the fixtures need, and their checks are declared per test in go() by
+  ' utils.declareListedChecks(). The free-cluster comparison (test 9) runs on every volume: it
+  ' covers every file the run made, the dirty-buffer test's included.
   '
-  '   worker cog (0 checks) + overwrite-first-2 (13) + overwrite and append (19)
-  '   + seek into an allocated cluster (19) + read of an unwritten sector (17)
-  '   + seek to the size of a one-cluster file (16) + refused write at a boundary (22)
-  '   + dirty-buffer seek (17) + free clusters unchanged (3) + closing (2)
-  '   = 10 tests, 13 + 19 + 19 + 17 + 16 + 22 + 17 + 3 + 2 = 128 checks
+  '   not card-dependent: worker cog (0 checks) + dirty-buffer seek (17)
+  '   + free clusters unchanged (3) + closing (2)
+  '   = 4 tests, 0 + 17 + 3 + 2 = 22 checks
+  '   card-dependent: overwrite-first-2 (13), overwrite and append (19), seek into an allocated
+  '   cluster (19), read of an unwritten sector (17), seek to the size of a one-cluster file (16),
+  '   refused write at a boundary (22)
+  '   = 6 tests, 13 + 19 + 19 + 17 + 16 + 22 = 106 checks, outside EXPECT_FIXED_CHECKS
+  '   all = 10 tests
   '
   ' A test or a check added or removed changes the run's count, and the run's totals line is held
   ' to this number.
   EXPECT_TESTS         = 10
-  EXPECT_FIXED_CHECKS  = 128
+  EXPECT_FIXED_CHECKS  = 22
 
   ' What the suite declares to utils.declareScores(), counted from the source: the single scores
   ' of the tests that are not card-dependent. Only the worker-cog test scores by assertion (one
@@ -265,11 +272,23 @@ CON { suite declaration }
   EXPECT_ASSERTS       = 1
   EXPECT_BARE          = 0
 
+DAT { titles of the card-dependent tests and their groups, each used where the test runs and where it is NOT RUN }
+
+groupOverwrite  BYTE    "Cross-boundary overwrite follows the FAT chain", 0
+groupInterleave BYTE    "Interleaved writes, reads and seeks on one handle", 0
+titleTail       BYTE    "3-cluster overwrite-first-2 preserves tail", 0
+titleAppend     BYTE    "Overwrite across a sector, then append, after seeks on one handle", 0
+titleAllocated  BYTE    "Seek back into a cluster just allocated, then read and write", 0
+titleUnwritten  BYTE    "Read a sector the write left unwritten, then append", 0
+titleSeekSize   BYTE    "Seek to the size of a one-cluster file, then append", 0
+titleRefused    BYTE    "Refused write at a cluster boundary, then seek, read and append", 0
+
 DAT { suite declaration }
 
-' The test numbers whose run depends on the card, ascending, zero-ended: none
+' The test numbers whose run depends on the card, ascending, zero-ended: tests 2 to 7, each
+' NOT RUN for the volume (too few free clusters for the fixtures)
                 ALIGNL
-cardDependentTests LONG 0
+cardDependentTests LONG 2 + utils.NEEDS_VOLUME, 3 + utils.NEEDS_VOLUME, 4 + utils.NEEDS_VOLUME, 5 + utils.NEEDS_VOLUME, 6 + utils.NEEDS_VOLUME, 7 + utils.NEEDS_VOLUME, 0
 
 DAT { suite cog }
 
@@ -296,6 +315,12 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)               ' counted from the source: see EXPECT_ASSERTS
+    utils.declareListedChecks(2, 13, 13, 0, 0)                     ' overwrite-first-2: 13 sub-checks
+    utils.declareListedChecks(3, 19, 19, 0, 0)                     ' overwrite across a sector, then append: 19
+    utils.declareListedChecks(4, 19, 19, 0, 0)                     ' seek into an allocated cluster: 19
+    utils.declareListedChecks(5, 17, 17, 0, 0)                     ' read of an unwritten sector: 17
+    utils.declareListedChecks(6, 16, 16, 0, 0)                     ' seek to the size of a one-cluster file: 16
+    utils.declareListedChecks(7, 22, 22, 0, 0)                     ' refused write at a cluster boundary: 22
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -343,7 +368,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status, secPerClus, clusterBytes, freeSec, freeClus, needClus, freeBefore, freeAfter, rootBefore, rootAfter, bBaseRead, bFinalRead
+PRI runTests() | status, secPerClus, clusterBytes, freeSec, freeStatus, freeClus, needClus, bNoRoom, bFixturesRun, freeBefore, freeAfter, rootBefore, rootAfter, bFreeCounted, bBaseRead, bFinalRead
 '' Main entry point for the write, read and seek tests
 ''
 '' The overwrite test proves a cross-boundary in-place overwrite follows the FAT chain, the
@@ -354,12 +379,16 @@ PRI runTests() | status, secPerClus, clusterBytes, freeSec, freeClus, needClus, 
 '' @local secPerClus - Sectors per cluster, from the boot record
 '' @local clusterBytes - Bytes per cluster, from the boot record
 '' @local freeSec - Free sectors the driver reports
+'' @local freeStatus - freeSpace()'s status, read from ERROR(): a failed count reads 0 free sectors
 '' @local freeClus - Free clusters that is
 '' @local needClus - Clusters the tests need free at once
+'' @local bNoRoom - The cluster size and the driver's count were read, and FAT1 counted raw has fewer free clusters than the fixtures need
+'' @local bFixturesRun - The cluster size and the driver's count were read, FAT1 does not show too few free clusters, and the driver's count shows the room
 '' @local freeBefore - Free clusters of the volume, counted raw before the first file
 '' @local freeAfter - Free clusters of the volume, counted raw after the last delete
 '' @local rootBefore - Clusters in the root directory's chain before the first file
 '' @local rootAfter - Clusters in the root directory's chain after the last delete
+'' @local bFreeCounted - The raw count was read before the first file
 '' @local bBaseRead - The raw count and the root's chain were both read before the first file
 '' @local bFinalRead - The raw count and the root's chain were both read after the last delete
 
@@ -401,15 +430,17 @@ PRI runTests() | status, secPerClus, clusterBytes, freeSec, freeClus, needClus, 
     ' two worker-routed calls are never chained in one Spin2 expression.
     ' ------------------------------------------------------------------
     ' The cluster size is the boot record's, read raw above; the driver's getters are compared
-    ' with it and a disagreement is printed. The files are small, so room is judged by the driver's
-    ' free count: freeSpace() counts the FAT only when the driver holds no count, so it is a
-    ' whole-FAT scan once at most. A file that finds no room fails its own setup check, and the
+    ' with it and a disagreement is printed. The driver's free count is read here (freeSpace()
+    ' counts the FAT only when the driver holds no count, so it is a whole-FAT scan once at most);
+    ' the room for the fixtures is judged below by FAT1's free cells counted raw, and the driver's
+    ' count must show that room too. A file that finds no room fails its own setup check, and the
     ' last test counts the volume's free clusters raw.
     secPerClus   := map.secPerClus()
     clusterBytes := map.clusterBytes()
     noteDisagreement(@"sectors per cluster", secPerClus, sd.sectorsPerCluster())
     noteDisagreement(@"bytes per cluster", clusterBytes, sd.clusterBytes())
     freeSec      := sd.freeSpace()
+    freeStatus   := sd.ERROR()                          ' a count that failed is 0 sectors, so the status tells it from a full volume
     freeClus     := 0
     if secPerClus > 0
         freeClus := freeSec +/ secPerClus
@@ -425,22 +456,40 @@ PRI runTests() | status, secPerClus, clusterBytes, freeSec, freeClus, needClus, 
     ' last test scores both reads, so two unread counts cannot pass as equal.
     removeLeftovers()
     freeBefore, status := map.countFree(0, map.lastCluster())
-    bBaseRead := (status == sd.SUCCESS)
+    bFreeCounted := (status == sd.SUCCESS)
+    bBaseRead := bFreeCounted
     rootBefore, _, status := map.chainWalk(map.rootCluster(), 0, 0)
     bBaseRead := bBaseRead AND (status == sd.SUCCESS)
 
-    ' Scored gate: a refused gate is a scored setup failure, so a suite that ran none of its groups
-    ' cannot read as a clean run.
-    ifnot utils.requireSetup(clusterBytes > 0 and utils.assertFreeSpace(freeClus, needClus), @"SETUP: free clusters for FAT-chain fixtures")
-        utils.noteValues3(@"  *** SETUP NOT MET: need %u free clusters, have %u (clusterBytes=%u) -- the overwrite and interleaving groups NOT run ***", needClus, freeClus, clusterBytes)
-    else
+    ' Scored gates. A cluster size the boot record does not give, a free count the driver could not
+    ' produce, and a driver's count below the fixtures' need on a volume whose FAT holds the room,
+    ' are setup failures: each is scored, so a suite that ran none of its groups cannot read as a
+    ' clean run. Only a volume whose FAT, counted raw, has fewer free clusters than the fixtures
+    ' need is NOT RUN, for tests 2 to 7, each keeping its number.
+    bNoRoom := false
+    bFixturesRun := false
+    if utils.requireSetup(clusterBytes > 0, @"SETUP: the boot record names a cluster size")
+        if freeStatus <> sd.SUCCESS
+            utils.noteValues2(@"  freeSpace() status %d, free clusters %u", freeStatus, freeClus)
+        if utils.requireSetup(freeStatus == sd.SUCCESS, @"SETUP: freeSpace() counted the volume's free clusters")
+            bNoRoom := bFreeCounted AND (freeBefore +< needClus)
+            ifnot bNoRoom
+                bFixturesRun := utils.assertFreeSpace(freeClus, needClus)
+                ifnot bFixturesRun
+                    utils.noteValues3(@"  the fixture files need %u clusters free at once; freeSpace() gives %u, and FAT1 counted raw gives %u", needClus, freeClus, freeBefore)
+                utils.requireSetup(bFixturesRun, @"SETUP: freeSpace() shows the free clusters the fixture files need")
+
+    if bFixturesRun
         overwriteGroup(clusterBytes, secPerClus)
         interleaveGroup(clusterBytes)
+    elseif bNoRoom
+        notRunFixtureGroups(freeBefore, needClus)
 
     dirtyGroup()
 
     ' Every file the suite made is deleted: the card's free clusters are those it started with, and
-    ' the root directory holds the clusters it grew by, if any
+    ' the root directory holds the clusters it grew by, if any. The comparison runs whichever tests
+    ' made files: with tests 2 to 7 NOT RUN it covers the dirty-buffer test's file alone.
     utils.startTestGroup(@"Free clusters after the files")
     utils.startTest(@"No cluster is left taken: the volume's free clusters, counted raw, fall only by the clusters the root directory grew")
     utils.setCheckCountPerTest(3)
@@ -457,6 +506,34 @@ PRI runTests() | status, secPerClus, clusterBytes, freeSec, freeClus, needClus, 
     ' Teardown: runSuiteBody() unmounts and stops
     ' ------------------------------------------------------------------
     debug(" ")
+
+PRI notRunFixtureGroups(freeClus, needClus)
+' Tests 2 to 7, NOT RUN for a volume with fewer free clusters than their fixtures need: each is
+' opened under its own title, in the order and groups they run in, so each keeps its number. The
+' clusters needed are printed once, ahead of the tests; each test then prints the volume's free
+' clusters as the premise of its NOT RUN.
+'
+' @param freeClus - Free clusters of the volume, counted raw
+' @param needClus - Clusters the tests need free at once
+
+    utils.noteValues2(@"  the fixture files need %u clusters free at once; FAT1 counted raw has %u", needClus, freeClus)
+    utils.startTestGroup(@groupOverwrite)
+    notRunFixtureTest(@titleTail, freeClus)
+    utils.startTestGroup(@groupInterleave)
+    notRunFixtureTest(@titleAppend, freeClus)
+    notRunFixtureTest(@titleAllocated, freeClus)
+    notRunFixtureTest(@titleUnwritten, freeClus)
+    notRunFixtureTest(@titleSeekSize, freeClus)
+    notRunFixtureTest(@titleRefused, freeClus)
+
+PRI notRunFixtureTest(pTitle, freeClus)
+' Open one fixture test, print the volume's free clusters as its premise and record it NOT RUN for
+' the volume.
+'
+' @param pTitle - The test's title, the one it opens itself with when it runs
+' @param freeClus - Free clusters of the volume, counted raw
+
+    utils.skipTestForPremise(pTitle, utils.NEEDS_VOLUME, @"free_clusters", freeClus, @"the volume has fewer free clusters than the fixture files of tests 2 to 7 need at once")
 
 PRI removeLeftovers()
 ' Delete every file this suite makes, so that none of an interrupted run's is on the card when the
@@ -508,7 +585,7 @@ PRI overwriteGroup(clusterBytes, secPerClus) | handle, clusIdx, secIdx, expectVa
 ' @local delStatus - deleteFile()'s status
 ' @local bFreed - Every cluster the file held reads free in every FAT
 
-    utils.startTestGroup(@"Cross-boundary overwrite follows the FAT chain")
+    utils.startTestGroup(@groupOverwrite)
 
     ' A file an interrupted run left is removed first; its absence is the usual answer, so the
     ' status is not scored.
@@ -598,7 +675,7 @@ PRI overwriteGroup(clusterBytes, secPerClus) | handle, clusIdx, secIdx, expectVa
     ' Read the whole file back and verify. The decisive check is that the untouched
     ' 3rd cluster still holds A_ORIG_C2 and the read reaches the full 3*clusterBytes (no
     ' premature end-of-chain).
-    utils.startTest(@"3-cluster overwrite-first-2 preserves tail")
+    utils.startTest(@titleTail)
     utils.setCheckCountPerTest(13)
     ' Setup is scored first and separately, so a fixture that was never built correctly is not
     ' reported as a fault of the overwrite. clus and sec read -1 when the failing step is not
@@ -665,7 +742,7 @@ PRI interleaveGroup(clusterBytes)
 '
 ' @param clusterBytes - Bytes per cluster, from the boot record
 
-    utils.startTestGroup(@"Interleaved writes, reads and seeks on one handle")
+    utils.startTestGroup(@groupInterleave)
     growTest(clusterBytes)
     allocTest(clusterBytes)
     fastTest(clusterBytes)
@@ -704,7 +781,7 @@ PRI growTest(clusterBytes) | handle, wrFirst, seekA, tellA, wrOver, tellB, seekB
 ' @local delStatus - deleteFile()'s status
 ' @local bFreed - Every cluster the file held reads free in every FAT
 
-    utils.startTest(@"Overwrite across a sector, then append, after seeks on one handle")
+    utils.startTest(@titleAppend)
     utils.setCheckCountPerTest(19)
 
     sd.deleteFile(@growName)                            ' an interrupted run's leftover: its absence is the usual answer
@@ -800,7 +877,7 @@ PRI allocTest(clusterBytes) | handle, blkIdx, written, bBuilt, tellN, seekStatus
 ' @local fileBytes - The file's size: one cluster and one sector
 ' @local intoClus - The position the seek goes to, inside the second cluster
 
-    utils.startTest(@"Seek back into a cluster just allocated, then read and write")
+    utils.startTest(@titleAllocated)
     utils.setCheckCountPerTest(19)
 
     fileBytes := clusterBytes + sd.SECTOR_SIZE
@@ -901,7 +978,7 @@ PRI fastTest(clusterBytes) | handle, wrFirst, seekA, tellA, readCount, bReadOk, 
 ' @local delStatus - deleteFile()'s status
 ' @local bFreed - Every cluster the file held reads free in every FAT
 
-    utils.startTest(@"Read a sector the write left unwritten, then append")
+    utils.startTest(@titleUnwritten)
     utils.setCheckCountPerTest(17)
 
     sd.deleteFile(@fastName)                            ' an interrupted run's leftover: its absence is the usual answer
@@ -995,7 +1072,7 @@ PRI boundaryTest(clusterBytes) | handle, secIdx, written, bBuilt, tellN, seekZer
 ' @local delStatus - deleteFile()'s status
 ' @local bFreed - Every cluster the file held reads free in every FAT
 
-    utils.startTest(@"Seek to the size of a one-cluster file, then append")
+    utils.startTest(@titleSeekSize)
     utils.setCheckCountPerTest(16)
 
     sd.deleteFile(@boundName)                           ' an interrupted run's leftover: its absence is the usual answer
@@ -1089,7 +1166,7 @@ PRI refusedTest(clusterBytes) | handle, secIdx, written, bBuilt, syncStatus, fir
 ' @local delStatus - deleteFile()'s status
 ' @local bFreed - Every cluster the file held reads free in every FAT
 
-    utils.startTest(@"Refused write at a cluster boundary, then seek, read and append")
+    utils.startTest(@titleRefused)
     utils.setCheckCountPerTest(22)
 
     sd.deleteFile(@refuseName)                          ' an interrupted run's leftover: its absence is the usual answer

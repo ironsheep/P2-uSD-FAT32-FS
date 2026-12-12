@@ -1989,7 +1989,9 @@ SUITES+=(
 
 # Layer 6: File operations
 SUITES+=(
-    # The seek silo, estimated, not yet measured. No whole-FAT scan. About 25 CRC snapshots, each a
+    # The seek silo, estimated, not yet measured. The setup counts the whole FAT once
+    # (freeSpaceExact(): about 10 to 14 s on a 64 GB card, about 27 s on the 8 GB card at 8
+    # sectors per cluster). About 25 CRC snapshots, each a
     # sync() and FSInfo, the FATs' first sectors, the root and a four-cluster file read twice: at 64
     # sectors per cluster about 660 raw reads each, at 128 about 1,300, so 16,000 to 33,000 raw
     # reads, 20 to 40 s. Four seeks walk a two-cluster cycle at and above 2 GiB: two near 2 GiB and
@@ -2000,7 +2002,8 @@ SUITES+=(
     # few microseconds each; the suite prints their time. The
     # fixtures (two of about 100 KB at 64 sectors per cluster, written and confirmed raw), the
     # oracle's self-check, one session of its own and the clean-up: 20 s. About 60 s at 128
-    # sectors per cluster; 240 s is four times that.
+    # sectors per cluster, and about 75 s with the setup's count of the FAT; 240 s is three
+    # times that.
     "SD_RT_seek_tests.spin2:240"
     # The tier-2 write, read and seek suite, estimated. The last survey run measured 24 s on the
     # 8 GB, before the suite grew to ten tests. No raw write. Two raw whole-FAT counts by the
@@ -2027,9 +2030,12 @@ SUITES+=(
 # Layer 7: Directory operations
 SUITES+=(
     # The directory silo: about 70 tests, most a before-state snapshot read twice (300 to 900 raw
-    # sector reads at 64 sectors per cluster) and many a directory cluster filled raw; estimated
-    # at about 120 s, not yet measured, so 300 s with room for 128-sector clusters. The past-4-GiB
-    # group now runs (an unmount, a raw plant and a mount, and a free-cluster search from the first
+    # sector reads at 64 sectors per cluster) and many a directory cluster filled raw. The setup
+    # reads the whole FAT twice: the driver's count (freeSpaceExact(): about 10 to 14 s on a 64 GB
+    # card, about 27 s on the 8 GB card at 8 sectors per cluster) and the raw count of FAT1's free
+    # cells beside it. Estimated at about 135 s with the driver's count, not yet measured, so
+    # 300 s with room for 128-sector clusters. The past-4-GiB
+    # group runs (an unmount, a raw plant and a mount, and a free-cluster search from the first
     # cluster 4 GiB up: about 5 s), and the limited-allocator test scans the clusters below its
     # growth once for free ones (about 10 us a cluster) and marks up to 256 of them: about 5 s more.
     "SD_RT_directory_tests.spin2:300"
