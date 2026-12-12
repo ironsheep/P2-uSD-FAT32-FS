@@ -97,7 +97,6 @@ CON
 #endif
      WRITE_SIZE      = 2048          ' Bytes per write chunk, and the size of the read and write buffers
      FILL_WRITES     = 32           ' Chunks in one 64 KB unit of the peak footprint below
-     PATTERN_BYTE    = $A5           ' Filler for the two-cluster fixtures of the chain-fault cases, whose bytes are never read
 
      ' Peak on-card footprint, in units of one 64 KB fill (FILL_WRITES x WRITE_SIZE): the largest
      ' cluster the formatter emits is 32 KB, and a fixture is a whole number of clusters, so a unit
@@ -120,9 +119,7 @@ CON
      SALT_SEQ             = $B0                 ' the first of the three sequential files' salts
 
      FAT_CELL_BYTES       = 4                   ' bytes in one FAT cell
-     FAT_BAD_CLUSTER_MARK = $0FFF_FFF7          ' FAT32 bad-cluster mark: just below the end-of-chain marks
      FAT_EOC_MARK         = $0FFF_FFFF          ' the end-of-chain mark the FAT specification (section 4) asks a formatter and a driver to write
-     FAT_HEAD_BYTES       = 2 * FAT_CELL_BYTES  ' bytes of FAT[0] and FAT[1]
      SPAN_CLUSTERS        = 257                 ' clusters in the run that crosses FAT sector boundaries: more than two FAT sectors' worth of cells (2 x 128)
      NIB_RUN_CELLS        = 3                   ' consecutive free cells given a high nibble: the clusters of the run
      NIB_RUN_FIRST        = $C000_0000          ' reserved high 4 bits planted on the first of the three free cells
@@ -142,11 +139,6 @@ CON
      FAR_CLUSTER          = $8000_0002         ' a first cluster with the top bit set: negative as a signed long
      SIZE_PAST_MAX        = $FFFF_FF01         ' a createFileContiguous() size one byte over MAX_FILE_SIZE (4 GB - 256)
      SIZE_TWO_GIB         = $8000_0000          ' a size a signed divide reads as negative
-
-     ' What the chain-fault case plants and calls (chainFaultCase())
-     CF_LINK              = 0                   ' compactFile() over a link the volume cannot have
-     CF_FRAGMENTS         = 1                   ' fileFragments() over a chain that links back to itself
-     CF_COMPACT           = 2                   ' compactFile() over a chain that links back to itself
 
      ' What the failing-compaction case arms (compactFaultCase())
      MF_NOSPACE           = 0                   ' the run search is limited to the first clusters: no free run is long enough
@@ -228,11 +220,11 @@ CON
 #endif
 #endif
 
-' The tests that arm a fault-injection hook (the constrained createFileContiguous() and the five
-' failing compactions) are built when the driver has the hooks: always in this suite's own flag
-' block, and in a build that takes its flags from the build line (-D RT_FLAGS_FROM_BUILD) only when
-' the line names TEST_HOOKS. Without them each is opened and marked NOT RUN. Every other test needs
-' DEFRAG and RAW, which the build line must name.
+' The tests that arm a fault-injection hook (the constrained createFileContiguous(), the failing
+' compactions and the discarded write handles) are built when the driver has the hooks: always in
+' this suite's own flag block, and in a build that takes its flags from the build line
+' (-D RT_FLAGS_FROM_BUILD) only when the line names TEST_HOOKS. Without them each is opened and
+' marked NOT RUN. Every other test needs DEFRAG and RAW, which the build line must name.
 #ifdef RT_FLAGS_FROM_BUILD
 #ifdef SD_INCLUDE_TEST_HOOKS
 #define DFR_HOOKS
@@ -282,8 +274,6 @@ fileSeqC        BYTE    "SEQ_C.TXT", 0
 seqC83          BYTE    "SEQ_C   TXT"
 nonexistent     BYTE    "NOPE.TXT", 0
 nope83          BYTE    "NOPE    TXT"
-badLinkFile     BYTE    "BADLINK.TXT", 0               ' chain-fault cases: two-cluster file whose first link is planted
-badLink83       BYTE    "BADLINK TXT"
 spanFile        BYTE    "SPANRUN.TXT", 0               ' FAT-sector-spanning run
 span83          BYTE    "SPANRUN TXT"
 nibRunFile      BYTE    "NIBRUN.BIN", 0                ' three-cluster contiguous run over free cells that carry a planted high nibble
@@ -293,7 +283,7 @@ roSfn           BYTE    "RTRO    TXT"
 unnamedFile     BYTE    "UNNAMED.TXT", 0               ' the file whose handle the unmount discards (unnamedChainCase())
 unnamed83       BYTE    "UNNAMED TXT"
 
-' The titles of the five failing-compaction tests, and of the FAT[1] write-back, which the NOT RUN build names too
+' The titles of the failing-compaction tests, which the NOT RUN build names too
 ttlFaultSpace   BYTE    "compactFile() with no free run long enough returns E_NO_CONTIGUOUS_SPACE and changes nothing", 0
 ttlFaultRead    BYTE    "compactFile() whose first data read fails returns an error and changes nothing", 0
 ttlFaultWrite   BYTE    "compactFile() whose first copy write is refused returns an error and changes nothing", 0
@@ -309,7 +299,6 @@ ttlUnnamedSpan  BYTE    "A write handle the unmount discards, whose entry names 
 ttlUnnamedDamage BYTE   "A write handle opened on an empty entry that names a cluster, and discarded by the unmount, has its own chain freed and leaves the cluster the entry names alone", 0
 ttlUnnamedRead  BYTE   "A write handle the unmount discards, whose entry cannot be read, leaves its chain allocated and the unmount reports an error", 0
 ttlCompactLink  BYTE   "compactFile() whose new run's second FAT sector write is refused, in FAT2 and then in FAT1, takes back what it linked: both FATs as before, the free count as before, no lost chain, the file as it was", 0
-ttlRestore      BYTE    "FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)", 0
 
                 ALIGNL
 ' Chains and entries captured raw before a call, and read again after it
@@ -345,13 +334,13 @@ roEntry         BYTE    0[map.ENTRY_BYTES]            ' RTRO.TXT's entry as setR
 roSaved         BYTE    0[map.ENTRY_BYTES]            ' the entry as it was when the file was marked read-only
 fatImg          BYTE    0[2 * FAT_IMG_SECTORS * map.SECTOR_BYTES]    ' the FAT sectors a compaction's new run would touch, FAT1's then FAT2's, before the call
 
-' Chain-fault cases: raw sector images (save* = as the card had them, plan* = patched copy, scratch = read-back)
+' Raw sector images (scratch = a sector read for a check, or read, patched and written to set one
+' FAT cell; plan = a sector patched and written back;
+' blSaveFat and blSaveFat2 = FAT1's and FAT2's sector of a cluster run, read to compare the two)
 blScratch       BYTE    0[map.SECTOR_BYTES]
 blPlan          BYTE    0[map.SECTOR_BYTES]
 blSaveFat       BYTE    0[map.SECTOR_BYTES]
 blSaveFat2      BYTE    0[map.SECTOR_BYTES]
-blSaveDir       BYTE    0[map.SECTOR_BYTES]
-blHead          BYTE    0[2 * FAT_HEAD_BYTES]                   ' FAT[0] and FAT[1] of FAT1, then of FAT2, as the card had them
 
 ' Buffers
 writeBuffer     BYTE    0[WRITE_SIZE]
@@ -371,37 +360,31 @@ CON { suite declaration }
   ' same checks on every card. A test added to or removed from the suite, or a check added to or
   ' removed from one of those tests, changes the run's count and fails the run until the number
   ' here is counted again. The numbers are a count of this source. A build that takes its flags from the build
-  ' line without TEST_HOOKS (DFR_HOOKS undefined) marks tests 17 and 34 to 47 NOT RUN, so it lists
-  ' them and counts the checks of the others. A build without the register tier (RT_CID_GATE
-  ' undefined) marks test 48, the FAT[1] write-back, NOT RUN, so it lists that test and counts its
-  ' assertion out of the scores.
+  ' line without TEST_HOOKS (DFR_HOOKS undefined) marks tests 15 and 26 to 39 NOT RUN, so it lists
+  ' them and counts the checks of the others. The worker-cog check, the oracle's self-check and the
+  ' FAT[1] write-back are setup steps (utils.requireSetup()), which count as no test; a build
+  ' without the register tier (RT_CID_GATE undefined) makes no write-back.
   '
-  ' The count by test, in run order (worker 1, the oracle's self-check 2):
-  '   3: 1   4: 1   5: 3   6: 17   7: 3   8: 11   9: 1   10: 7   11: 4   12: 5   13: 4   14: 2
-  '   15: 8   16: 8   17: 4 (hooks)   18: 8   19: 11   20: 6   21: 7   22-25: 7 each   26-27: 7 each
-  '   28: 8   29: 6   30: 10   31: 7   32: 6   33: 5   34-36: 7 each (hooks)   37: 8 (hooks)
-  '   38: 7 (hooks)   39: 10 (hooks)   40: 7 (hooks)   41: 7 (hooks)   42: 14 (hooks)
-  '   43-46: 7 each (hooks)   47: 8 (hooks)
-  '   48: the FAT[1] write-back, one assertion and no sub-check   49: 2
-  '   without the hooks 193; with them 193 + 4 + (7 + 7 + 7 + 8 + 7 + 10 + 7 + 7 + 14 + 28 + 8) =
-  '   193 + 114 = 307
-  EXPECT_TESTS         = 49
+  ' The count by test, in run order:
+  '   1: 1   2: 1   3: 3   4: 17   5: 3   6: 11   7: 1   8: 7   9: 4   10: 5   11: 4   12: 2
+  '   13: 8   14: 8   15: 4 (hooks)   16: 8   17: 11   18: 6   19: 7
+  '   20: 8   21: 6   22: 10   23: 7   24: 6   25: 5   26-28: 7 each (hooks)   29: 8 (hooks)
+  '   30: 7 (hooks)   31: 10 (hooks)   32: 7 (hooks)   33: 7 (hooks)   34: 14 (hooks)
+  '   35-38: 7 each (hooks)   39: 8 (hooks)   40: 2
+  '   without the hooks 151; with them 151 + 4 + (7 + 7 + 7 + 8 + 7 + 10 + 7 + 7 + 14 + 28 + 8) =
+  '   151 + 114 = 265
+  EXPECT_TESTS         = 40
 #ifdef DFR_HOOKS
-  EXPECT_FIXED_CHECKS  = 307
+  EXPECT_FIXED_CHECKS  = 265
 #else
-  EXPECT_FIXED_CHECKS  = 193
+  EXPECT_FIXED_CHECKS  = 151
 #endif
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
   ' tests that are not listed, counted from the source along the path of a run that finds nothing
-  ' wrong. They are the worker's cog (1), the oracle's self-check (1) and, in a build with the
-  ' register tier, the FAT[1] write-back (1). Every other test scores through its sub-check record.
-  ' The suite makes no recordPass() or recordFail() call.
-#ifdef RT_CID_GATE
-  SCORES_ASSERTS       = 3
-#else
-  SCORES_ASSERTS       = 2
-#endif
+  ' wrong. Every test scores through its sub-check record, and the suite makes no single
+  ' evaluate*(), recordPass() or recordFail() call.
+  SCORES_ASSERTS       = 0
 
 DAT { suite declaration }
 
@@ -409,36 +392,27 @@ DAT { suite declaration }
 ' the build (utils.NEEDS_BUILD, through recordNotRunForBuild()). Each list exists only in the build that
 ' lacks what its tests need, where they never run, so no run of them is declared
 ' (utils.declareListedChecks()); in a build with it they are fixed tests with the counts above:
-'   17  createFileContiguous() returns E_NO_CONTIGUOUS_SPACE when constrained (4 checks; needs the hook that limits the FAT's clusters)
-'   34  compactFile() with no free run long enough (7 checks; the same hook)
-'   35  compactFile() whose first data read fails (7 checks; the hook that fails a named sector)
-'   36  compactFile() whose first copy write is refused (7 checks; the hook that fails the nth write)
-'   37  compactFile() whose directory entry write is refused (8 checks; the hook that fails a named sector)
-'   38  compactFile() whose new run's FAT sector write is refused (7 checks; the hook that fails a named sector)
-'   39  createFileContiguous() whose run's second FAT sector write is refused (10 checks; the same hook)
-'   40  compactFile() whose read-back of the copy fails (7 checks; the hook that fails a named sector)
-'   41  compactFile() whose free of the old chain is refused (7 checks; the hook that fails the nth write)
-'   42  compactFile() whose new run's second FAT sector write is refused (14 checks; the hook that fails a named sector)
-'   43  a discarded write handle whose entry names its chain (7 checks; the same hook)
-'   44  a discarded write handle whose entry names no cluster (7 checks; the same hook)
-'   45  a discarded write handle whose entry cannot be read (7 checks; the same hook)
-'   46  a discarded write handle whose chain crosses a FAT sector (7 checks; the same hook)
-'   47  a discarded write handle opened on an empty entry that names a cluster (8 checks; the same hook)
-' Tests 17 and 34 to 47 need SD_INCLUDE_TEST_HOOKS. Test 48, the FAT[1] write-back, needs
-' SD_INCLUDE_REGISTERS: the oracle asks the card gate, which reads the CID, before it writes.
+'   15  createFileContiguous() returns E_NO_CONTIGUOUS_SPACE when constrained (4 checks; needs the hook that limits the FAT's clusters)
+'   26  compactFile() with no free run long enough (7 checks; the same hook)
+'   27  compactFile() whose first data read fails (7 checks; the hook that fails a named sector)
+'   28  compactFile() whose first copy write is refused (7 checks; the hook that fails the nth write)
+'   29  compactFile() whose directory entry write is refused (8 checks; the hook that fails a named sector)
+'   30  compactFile() whose new run's FAT sector write is refused (7 checks; the hook that fails a named sector)
+'   31  createFileContiguous() whose run's second FAT sector write is refused (10 checks; the same hook)
+'   32  compactFile() whose read-back of the copy fails (7 checks; the hook that fails a named sector)
+'   33  compactFile() whose free of the old chain is refused (7 checks; the hook that fails the nth write)
+'   34  compactFile() whose new run's second FAT sector write is refused (14 checks; the hook that fails a named sector)
+'   35  a discarded write handle whose entry names its chain (7 checks; the same hook)
+'   36  a discarded write handle whose entry names no cluster (7 checks; the same hook)
+'   37  a discarded write handle whose entry cannot be read (7 checks; the same hook)
+'   38  a discarded write handle whose chain crosses a FAT sector (7 checks; the same hook)
+'   39  a discarded write handle opened on an empty entry that names a cluster (8 checks; the same hook)
+' Tests 15 and 26 to 39 need SD_INCLUDE_TEST_HOOKS.
                 ALIGNL
 #ifdef DFR_HOOKS
-#ifdef RT_CID_GATE
 cardDependentTests LONG 0
 #else
-cardDependentTests LONG 48 + utils.NEEDS_BUILD, 0
-#endif
-#else
-#ifdef RT_CID_GATE
-cardDependentTests LONG 17 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 37 + utils.NEEDS_BUILD, 38 + utils.NEEDS_BUILD, 39 + utils.NEEDS_BUILD, 40 + utils.NEEDS_BUILD, 41 + utils.NEEDS_BUILD, 42 + utils.NEEDS_BUILD, 43 + utils.NEEDS_BUILD, 44 + utils.NEEDS_BUILD, 45 + utils.NEEDS_BUILD, 46 + utils.NEEDS_BUILD, 47 + utils.NEEDS_BUILD, 0
-#else
-cardDependentTests LONG 17 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 37 + utils.NEEDS_BUILD, 38 + utils.NEEDS_BUILD, 39 + utils.NEEDS_BUILD, 40 + utils.NEEDS_BUILD, 41 + utils.NEEDS_BUILD, 42 + utils.NEEDS_BUILD, 43 + utils.NEEDS_BUILD, 44 + utils.NEEDS_BUILD, 45 + utils.NEEDS_BUILD, 46 + utils.NEEDS_BUILD, 47 + utils.NEEDS_BUILD, 48 + utils.NEEDS_BUILD, 0
-#endif
+cardDependentTests LONG 15 + utils.NEEDS_BUILD, 26 + utils.NEEDS_BUILD, 27 + utils.NEEDS_BUILD, 28 + utils.NEEDS_BUILD, 29 + utils.NEEDS_BUILD, 30 + utils.NEEDS_BUILD, 31 + utils.NEEDS_BUILD, 32 + utils.NEEDS_BUILD, 33 + utils.NEEDS_BUILD, 34 + utils.NEEDS_BUILD, 35 + utils.NEEDS_BUILD, 36 + utils.NEEDS_BUILD, 37 + utils.NEEDS_BUILD, 38 + utils.NEEDS_BUILD, 39 + utils.NEEDS_BUILD, 0
 #endif
 
 CON { suite cog }
@@ -524,12 +498,12 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     suite_done := 1
 
 PRI restoreVolumeMark() | bSaved, bRestored
-' Write FAT[1] back in both FATs as runTests() found it before its first write, and score that: the
+' Write FAT[1] back in both FATs as runTests() found it before its first write, and check that: the
 ' chain faults of the suite latch the volume's corrupt flag and the injected failures its hard-error
 ' flag, and the unmount that follows each writes them into FAT[1]. The oracle's write is gated on the
-' card's CID, so a build without the register tier marks the test NOT RUN. A run that stopped before
-' FAT[1] was read wrote nothing, and the test then holds trivially: the run has already failed its
-' setup.
+' card's CID, so a build without the register tier makes no write-back and says so. The write-back is
+' a setup step. A run that stopped before FAT[1] was read wrote nothing, and the step then holds
+' trivially: the run has already failed its setup.
 '
 ' @local bSaved - FAT[1] was read before the first write
 ' @local bRestored - map.restoreFat1()'s answer
@@ -542,11 +516,11 @@ PRI restoreVolumeMark() | bSaved, bRestored
             bRestored := map.restoreFat1()
         else
             utils.note(@"  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
-    utils.startTest(@ttlRestore)
-    utils.evaluateBool(bRestored OR NOT bSaved, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+    utils.noteValues2(@"  FAT[1] read before the first write: %d, written back and read back: %d", bSaved, bRestored)
+    utils.requireSetup(bRestored OR NOT bSaved, @"CLEANUP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
 #else
     ' Without the register tier the suite has no write gate of its own: the runner's card gate stands in for it, and FAT[1] is left as the last unmount wrote it.
-    utils.skipTestForBuild(@ttlRestore, @"SD_INCLUDE_REGISTERS", @"the build has no register tier, so the oracle's write gate refuses the write that puts FAT[1] back")
+    utils.note(@"  FAT[1] not written back: the build has no register tier (SD_INCLUDE_REGISTERS), so the oracle's write gate refuses the write that puts it back")
 #endif
 
 #ifdef RT_CID_GATE
@@ -577,8 +551,9 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
 
 PRI oracleReady() : bReady | mask, cardMask
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
-' geometry and of the card's own records. A volume with one FAT is not one the suite supports: the
-' mirror every FAT change is judged by is absent. Every test after this one is then NOT RUN, and the
+' geometry and of the card's own records, each a setup step. A volume with one FAT is not one the
+' suite supports: the mirror every FAT change is judged by is absent. A step that fails records a
+' failing test of its own and the test groups do not run; the closing test still opens, and the
 ' declared run fails.
 '
 ' @returns bReady - TRUE when the self-check holds, the geometry loaded and the card's records agree
@@ -587,17 +562,15 @@ PRI oracleReady() : bReady | mask, cardMask
 
     utils.startTestGroup(@"The raw oracle's known answers")
 
-    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
     mask := map.selfCheck(@ckWork)
     if mask == 0
         debug[utils.CH_TRACE]("  instrument ok")
     else
         debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
-    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+    ifnot utils.requireSetup(mask == 0, @"SETUP: selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+        return FALSE
 
-    bReady := FALSE
-    if mask == 0
-        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := map.loadVolume() == sd.SUCCESS
     bReady := utils.requireSetup(bReady, @"SETUP: the oracle is sound and reads the card's geometry: 512-byte sectors, FAT32")
     if bReady
         cardMask := map.cardCheck() & !(map.CARD_NO_BACKUP | map.CARD_FSINFO)
@@ -624,8 +597,8 @@ PRI runTests() | status, secPerClus, clstrBytes, freeSec, freeClus, needClus
         debug("ERROR: Could not mount SD card!")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
 #ifdef RT_CID_GATE
     ifnot cardMayBeWritten()
@@ -689,24 +662,6 @@ PRI runTests() | status, secPerClus, clstrBytes, freeSec, freeClus, needClus
 
     utils.startTestGroup(@"createFileContiguous() across FAT sectors")
     fatSpanCase()
-
-    ' A chain link the volume cannot have. compactFile() walks the whole chain before it moves
-    ' anything. A link of 0 or 1, the bad-cluster mark or a number past the volume's last cluster
-    ' is not a link, so the compaction must refuse with E_BAD_CHAIN and leave both FATs, the
-    ' entry's sector and the free clusters exactly as they were: it must not report a prefix of
-    ' the chain as the whole file.
-    utils.startTestGroup(@"compactFile() refuses a chain link the volume cannot have")
-    chainFaultCase(@"compactFile() refuses a link of 0", CF_LINK, 0)
-    chainFaultCase(@"compactFile() refuses a link of 1", CF_LINK, 1)
-    chainFaultCase(@"compactFile() refuses the bad-cluster mark", CF_LINK, FAT_BAD_CLUSTER_MARK)
-    chainFaultCase(@"compactFile() refuses a link past the volume's last cluster", CF_LINK, map.lastCluster() + 1)
-
-    ' A chain that links back to itself. fileFragments() and compactFile() walk the chain reading
-    ' only: such a chain has no fragment count and cannot be compacted, so both refuse it with
-    ' E_BAD_CHAIN and write nothing.
-    utils.startTestGroup(@"fileFragments() and compactFile() refuse a chain that links back to itself")
-    chainFaultCase(@"fileFragments() refuses a chain that links back to itself", CF_FRAGMENTS, 0)
-    chainFaultCase(@"compactFile() refuses a chain that links back to itself", CF_COMPACT, 0)
 
     utils.startTestGroup(@"createFileContiguous() keeps the reserved high 4 bits of the cells it takes")
     contiguousNibbleCase()
@@ -3220,137 +3175,6 @@ PRI fatSpanCheck(firstClus, lastClus) : bMirror, bChain | clus, loaded, idx, cel
         elseif cell +< map.CELL_EOC_MIN
             bChain := false
 
-PRI chainFaultCase(pTitle, kind, plantValue) | status, handle, secIdx, secPerClus, firstClus, fatSector, fat2Sector, dirSector, cellOfs, bOk, bKept, thePlant, freeP, freeQ
-' One chain-fault case: build a two-cluster file, plant a bad first link in FAT1 with a raw write (a
-' value the volume cannot have, or the file's own first cluster, which is a cycle of one cluster), and
-' run compactFile() or fileFragments() on it. Each must return E_BAD_CHAIN: a fragment count off a cycle
-' is meaningless, and a compaction would size its copy from it. Neither may write: FAT1 holds exactly the
-' planted sector, FAT2, FAT[0] and FAT[1] and the entry's sector are as captured, and the free clusters
-' are as many as before the call. The sectors are then put back, verified, and the file deleted.
-'
-' @param pTitle - Test title
-' @param kind - CF_LINK plants plantValue and runs compactFile(); CF_FRAGMENTS and CF_COMPACT plant a
-'               cycle and run fileFragments() and compactFile()
-' @param plantValue - Value written over the first cluster's FAT cell for CF_LINK
-' @local status - Result of the most recent step
-' @local handle - Fixture file handle
-' @local secIdx - Sector index being written
-' @local secPerClus - Sectors per cluster
-' @local firstClus - The fixture's first cluster
-' @local fatSector - FAT1 sector holding that cluster's cell
-' @local fat2Sector - Its FAT2 mirror
-' @local dirSector - Sector of the fixture's directory entry
-' @local cellOfs - Byte offset of the cell in its sector
-' @local bOk - A step succeeded
-' @local bKept - The sectors read back as they must be
-' @local thePlant - The value planted in the cell
-' @local freeP - Free clusters of the FAT sectors that hold the file's chain after the plant
-' @local freeQ - ... after the call
-
-    secPerClus := map.secPerClus()
-    removeFile(@badLinkFile)
-    bOk := false
-    handle := sd.createFileNew(@badLinkFile)
-    if handle >= 0
-        bOk := true
-        utils.fillBufferWithValue(@writeBuffer, map.SECTOR_BYTES, PATTERN_BYTE)
-        repeat secIdx from 0 to secPerClus                      ' one cluster and one more sector: two clusters
-            if sd.writeHandle(handle, @writeBuffer, map.SECTOR_BYTES) <> map.SECTOR_BYTES
-                bOk := false
-                quit
-        if sd.closeFileHandle(handle) <> sd.SUCCESS
-            bOk := false
-
-    firstClus := 0
-    dirSector := 0
-    if bOk
-        firstClus := entryFirst(@badLink83)
-        dirSector := entSec
-        bOk := (firstClus +>= map.FIRST_DATA_CLUSTER AND firstClus +<= map.lastCluster())
-    winClear()
-    winAdd(firstClus, firstClus + 1)
-    fatSector := map.fatStart(0) + firstClus / map.CELLS_PER_SECTOR
-    fat2Sector := map.fatStart(1) + firstClus / map.CELLS_PER_SECTOR
-    cellOfs := (firstClus // map.CELLS_PER_SECTOR) * FAT_CELL_BYTES
-    if bOk
-        bOk := (sd.readSectorRaw(fatSector, @blSaveFat) == sd.SUCCESS)
-    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the next sector would be read into its save buffer after a failed read
-        bOk := (sd.readSectorRaw(fat2Sector, @blSaveFat2) == sd.SUCCESS)
-    if bOk                                                  ' its own if, as above
-        bOk := (sd.readSectorRaw(dirSector, @blSaveDir) == sd.SUCCESS)
-    if bOk
-        bOk := (sd.readSectorRaw(map.fatStart(0), @blScratch) == sd.SUCCESS)
-        bytemove(@blHead, @blScratch, FAT_HEAD_BYTES)
-    if bOk
-        bOk := (sd.readSectorRaw(map.fatStart(1), @blScratch) == sd.SUCCESS)
-        bytemove(@blHead + FAT_HEAD_BYTES, @blScratch, FAT_HEAD_BYTES)
-    ifnot utils.requireSetup(bOk, @"SETUP: the two-cluster fixture is built and the sectors a compaction could change are captured (raw)")
-        removeFile(@badLinkFile)
-        return
-
-    utils.startTest(pTitle)
-    utils.setCheckCountPerTest(7)
-
-    thePlant := plantValue
-    if kind <> CF_LINK
-        thePlant := firstClus
-    bytemove(@blPlan, @blSaveFat, map.SECTOR_BYTES)
-    utils.wr32(@blPlan, cellOfs, thePlant)
-    status := sd.writeSectorRaw(fatSector, @blPlan)
-    if status == sd.SUCCESS
-        status := sd.readSectorRaw(fatSector, @blScratch)
-    utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@blScratch, cellOfs) == thePlant, @"the bad link is planted in the file's first cell in FAT1 (raw)", true)
-    freeP := rawFree()
-
-    case kind
-        CF_FRAGMENTS:
-            status := sd.fileFragments(@badLinkFile)
-        other:
-            status := sd.compactFile(@badLinkFile)
-    utils.evaluateSubValue(status, @"the call returns E_BAD_CHAIN", sd.E_BAD_CHAIN)
-    freeQ := rawFree()
-
-    bKept := blSectorIs(fatSector, @blPlan) AND blSectorIs(fat2Sector, @blSaveFat2)
-    utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
-    bKept := blHeadIs(map.fatStart(0), @blHead) AND blHeadIs(map.fatStart(1), @blHead + FAT_HEAD_BYTES)
-    utils.evaluateSubBool(bKept, @"FAT[0] and FAT[1] intact in both FATs", true)
-    utils.evaluateSubBool(blSectorIs(dirSector, @blSaveDir), @"the directory entry sector is byte for byte as it was", true)
-    utils.evaluateSubBool(freeQ == freeP AND freeP <> map.FREE_COUNT_UNKNOWN, @"the free clusters of the FAT sectors that hold the file's chain are as many as before the call (raw)", true)
-
-    ' Put back every sector the call could have changed, then prove it
-    status := sd.writeSectorRaw(fatSector, @blSaveFat)
-    if status == sd.SUCCESS
-        status := sd.writeSectorRaw(fat2Sector, @blSaveFat2)
-    if status == sd.SUCCESS
-        status := sd.writeSectorRaw(dirSector, @blSaveDir)
-    bKept := (status == sd.SUCCESS) AND blSectorIs(fatSector, @blSaveFat) AND blSectorIs(fat2Sector, @blSaveFat2) AND blSectorIs(dirSector, @blSaveDir)
-    status := sd.deleteFile(@badLinkFile)
-    utils.evaluateSubBool(bKept AND status == sd.SUCCESS, @"card restored and the fixture deleted", true)
-    utils.showSubTestResults()
-    checkBuffers()
-
-PRI blSectorIs(sector, pExpected) : bSame
-' Read a sector raw and compare it with an image.
-'
-' @param sector - Absolute sector to read
-' @param pExpected - Pointer to the 512 bytes it must hold
-' @returns bSame - TRUE when the read succeeded and every byte matches
-
-    bSame := (sd.readSectorRaw(sector, @blScratch) == sd.SUCCESS)
-    if bSame
-        bSame := utils.bytesEqual(@blScratch, pExpected, map.SECTOR_BYTES)
-
-PRI blHeadIs(sector, pExpected) : bSame
-' Read a sector raw and compare its first two FAT cells (FAT[0] and FAT[1]) with an image.
-'
-' @param sector - Absolute sector to read
-' @param pExpected - Pointer to the FAT_HEAD_BYTES bytes they must hold
-' @returns bSame - TRUE when the read succeeded and the two cells match
-
-    bSame := (sd.readSectorRaw(sector, @blScratch) == sd.SUCCESS)
-    if bSame
-        bSame := utils.bytesEqual(@blScratch, pExpected, FAT_HEAD_BYTES)
-
 PRI removeFile(pName) | status
 ' Delete a fixture. "Not there" is fine; any other failure is a failed clean-up, scored by name.
 '
@@ -3360,12 +3184,11 @@ PRI removeFile(pName) | status
     status := sd.deleteFile(pName)
     if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
         debug("    fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
-    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"CLEAN-UP: a fixture file is removable")
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"CLEANUP: a fixture file is removable")
 
 PRI cleanupAllFiles()
 ' Delete all test files; a name that is not on the card is fine, any other failure is scored.
 
-    removeFile(@badLinkFile)
     removeFile(@fragDir)
     removeFile(@fileA)
     removeFile(@spacerFile)

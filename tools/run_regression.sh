@@ -2097,8 +2097,8 @@ SUITES+=(
     # HEALTH); it honors -D RT_USER_BUILD and the clock symbols, takes no MAX_OPEN_FILES override (pool arms leave it out)
     # and is in no --flags set.
     "SD_RT_hs_integrity_tests.spin2:540"
-    # The defrag silo, estimated. The last measured runs took 87 to 94 s with 41 tests. The suite now
-    # has 49: the compaction failure tests and the unnamed-chain tests add about 16 whole-FAT scans
+    # The defrag silo, estimated. The last measured runs took 87 to 94 s, before the compaction
+    # failure tests and the unnamed-chain tests: those add about 16 whole-FAT scans
     # (freeSpaceExact(), and freeSpace() rescans after each unclean remount; about 14 s each on a
     # 64 GB card, about 220 s), two 129-cluster fixtures of about 4.2 MB with compaction, copy and
     # raw pattern reads (about 65 s), and an unmount and remount per unnamed-chain test (about 25 s).
