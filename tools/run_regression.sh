@@ -1942,9 +1942,9 @@ SUITES+=(
     "SD_RT_file_ops_tests.spin2:600"
     # The file-write silo. The roster is ordered foundational-first, and no suite needs what
     # another left on the card, so a run set or a --from resume can start at any suite. Its 700 s
-    # is estimated and not yet measured. At 64 sectors per cluster: about 75 tests of 300 to 900
-    # raw sector reads each (a snapshot taken and read again) plus the oracle's self-check, about
-    # 100 s. The three MAX_FILE_SIZE tests each plant a legal chain of 2^32 / cluster bytes
+    # is estimated and not yet measured. At 64 sectors per cluster: each test that plants takes a
+    # snapshot of 300 to 900 raw sector reads and reads it again; with the oracle's self-check
+    # that is under about 100 s. The three MAX_FILE_SIZE tests each plant a legal chain of 2^32 / cluster bytes
     # clusters (131,072 at 64 sectors per cluster, 1,048,576 at 8, 8.4 million at 1) in both
     # FATs, 8 FAT sectors a transfer, and open the file, which walks
     # the whole chain: at an estimated 13 us a link (the 9.6 us per link the guard-limb suite
