@@ -19,7 +19,8 @@
 ''   readCardStatusRaw(), the volume's own records where SD_format_card lays them out, and the card's own end
 ''   (its last sector reads, every sector past it is refused). On a card the suite writes it also
 ''   holds the card's first and last sectors to every command the driver addresses a sector with
-''   (THE CARD'S FIRST AND LAST SECTORS, below).
+''   (THE CARD'S FIRST AND LAST SECTORS, below), and writes and reads back every sector of the
+''   volume's last cluster (THE VOLUME'S LAST CLUSTER, below).
 ''
 ''   Test Sectors (five consecutive sectors chosen by utils.scratchRegionRead() from the card's own
 ''   boot records: whole clusters in the data area that the FAT calls free; the suite writes
@@ -73,7 +74,7 @@
 ''   sweep that named too few, too many, only one side, or none cannot pass. It also reads the five
 ''   a second way (CMD18). These checks are made once the
 ''   status-check test (test 19) has made its writes (test 20), and again after the zeroing writes
-''   that end the run (test 33), so a write of the five that landed on one of those sectors is
+''   that end the run (test 34), so a write of the five that landed on one of those sectors is
 ''   seen, whatever it carried, unless it wrote the very bytes the sector already held (zeros onto
 ''   a sector of zeros): no read can see that write, and the run prints how many of the held
 ''   sectors read all zero before the first write.
@@ -102,7 +103,7 @@
 ''   scratchBase on a cluster boundary) delivers one pattern where another is expected and fails
 ''   that check.
 ''
-''   SECTOR $FFFF_FFFF WHEN INIT LEARNED NO CARD SIZE (test 34). A buffer that holds no sector is
+''   SECTOR $FFFF_FFFF WHEN INIT LEARNED NO CARD SIZE (test 35). A buffer that holds no sector is
 ''   tagged -1, the value of sector $FFFF_FFFF, so a read of that sector must never count as a
 ''   cache hit. The driver refuses a sector past the card's end only when it holds a size, and a
 ''   card whose CSD could not be read leaves none, so the test makes the driver forget its size
@@ -111,7 +112,7 @@
 ''   SUCCESS, that the buffer is as given, and, after the size is put back, that sector 0 reads
 ''   and a sector past the end is refused again. The test writes nothing.
 ''
-''   RAW READS WITH THE WORKER RUNNING AND NO SESSION OPEN (test 35). unmount() ends a raw session
+''   RAW READS WITH THE WORKER RUNNING AND NO SESSION OPEN (test 36). unmount() ends a raw session
 ''   and leaves the worker running with the driver in no mode, and no card has been initialised for
 ''   a raw call made then. The test ends the session, reads one sector and two sectors raw, and
 ''   requires E_NOT_MOUNTED from each (ERROR() too), no SPI transfer (getRxCallCount() unmoved)
@@ -198,10 +199,11 @@
 ''   filled with one constant ($C3). Each call's status is checked, singly or as a count, and every
 ''   compare is a check of its own, so a call that returns SUCCESS and leaves the wrong bytes
 ''   fails. The two sectors just outside the spans,
-''   sector 31 and the one before the card's last 33, are never written: they are held by hash from
-''   before the group's first write and checked after every pass and after the restore, so a write
-''   that ran past its span is seen. A CMD18 run whose overrun probe is broken fails a check that
-''   names it.
+''   sector 31 and the one before the card's last 33, are never written by tests 25 to 32: they
+''   are held by hash from before the group's first write and checked after every pass and after
+''   the restore, so a write that ran past its span is seen. (Test 33 writes either of them
+''   when the volume's last cluster holds it, and puts it back.) A CMD18 run whose overrun probe
+''   is broken fails a check that names it.
 ''
 ''   A WEDGED CARD. A card-edge call that returns E_CARD_NEEDS_POWER_CYCLE sets one flag (edgeWedged), and from
 ''   then on every further call would wait out its own timeouts on a card that does not answer, so
@@ -213,7 +215,8 @@
 ''       restore;
 ''     - the restore still runs, the sectors' one more chance, and keeps its own rule: after an
 ''       E_CARD_NEEDS_POWER_CYCLE it makes no further call. A wedge it meets sets the flag too;
-''     - test 33, the scratch zeroing, then makes no card call and scores its 9 checks as failures,
+''     - test 33, the volume's last cluster, makes no card call and scores its 5 checks as failures;
+''     - test 34, the scratch zeroing, then makes no card call and scores its 9 checks as failures,
 ''       so the five scratch sectors keep the patterns tests 9-13 wrote.
 ''   The closing unmount() and stop() test runs as on every card: the template requires it.
 ''
@@ -244,6 +247,24 @@
 ''        which writes the empty plan back.
 ''     4. python3 tools/restore_replay.py verify <step 2's log> --lbas <the owed lbas, comma-separated>.
 ''        Exit 0 means each was written back and read back as saved.
+''
+''   THE VOLUME'S LAST CLUSTER (test 33). Once test 32 has put back every sector it saved, every
+''   sector of the volume's last cluster is written by CMD24 and read back by CMD17, one sector at
+''   a time, whether or not the cluster holds data. The cluster is the data area's last whole one,
+''   worked out from the boot sector's BPB_SecPerClus and BPB_TotSec32 (kept by
+''   scratchRegionStart()) and the data area's first sector (utils.scratchDataStart()), and nothing
+''   is written unless it lies inside the volume and the card's verified size. Each sector is read
+''   twice by CMD17 and kept in the first block of edge_saved only when the two reads agree; its
+''   RESTORE lines are printed; a pattern carrying its sector number is written and read back; and
+''   its saved bytes, hashed again, are written back, read back and closed with its RESTORED line,
+''   all before the next sector is read, so at most one sector is owed at any moment. A sector that
+''   is also one of the card's last 33 gets a fresh record, which tools/restore_replay.py takes as
+''   the latest. A failed save stops the sweep with nothing written to that sector; a failed write,
+''   read-back or compare stops it once the sector is put back, the log saying whether it read back
+''   as saved, and no further sector is written. The test sweeps nothing when test 32 left a sector
+''   owed (edge_saved then still holds it), and fails. The scratch five usually lie in this
+''   cluster: they are saved and put back like every other sector, so test 34 meets them, and the
+''   sectors around them, as they were.
 ''
 ''   The refusing side of the card's end is tests 23 and 24: a read and a write of each sector
 ''   pastEndProbe() names, from cardSizeSectors() on, are refused before anything is sent. A
@@ -338,8 +359,9 @@ CON
     ' utils.scratchRegionRead() choose SCRATCH_SECTORS sectors in whole clusters of the data area
     ' whose FAT cells read free. A card where it cannot fails setup by name, with the reason
     ' printed, and nothing is written. The refusal tests at the card's end write nothing that lands:
-    ' they send only sectors past the card's end, which the driver must refuse. The card's first and
-    ' last sectors are written only by testCardEdges(), which puts them back (EDGE_*, below).
+    ' they send only sectors past the card's end, which the driver must refuse. Apart from the
+    ' scratch sectors, the card's first and last sectors and the volume's last cluster are written
+    ' only by testCardEdges(), which puts them back (EDGE_*, below).
     SCRATCH_A       = 0         ' Sequential pattern
     SCRATCH_B       = 1         ' Alternating AA/55
     SCRATCH_C       = 2         ' All FF
@@ -500,6 +522,8 @@ CON
     BPB_HIDDEN_SECS     = $1C                       ' LONG: the sectors before the volume, its partition start
     BPB_FSINFO          = $30                       ' WORD: the FSInfo sector, relative to the boot sector
     BPB_BK_BOOT_SEC     = $32                       ' WORD: the backup boot sector, relative to the boot sector
+    BPB_SEC_PER_CLUS    = $0D                       ' BYTE: sectors per cluster
+    BPB_TOT_SEC32       = $20                       ' LONG: the sectors in the volume, from the boot sector on
     FSINFO_AT           = 1
     BACKUP_BOOT_AT      = 6
     FSI_COPY_AT         = BACKUP_BOOT_AT + FSINFO_AT
@@ -556,9 +580,11 @@ CON
     PASS_FORGED      = 8                        ' the first forged case's CMD25; case n is PASS_FORGED + n
     PASS_LAST_SECTOR = PASS_FORGED + 6          ' the CMD25 of testEdgeLastSector(), after the six forged cases (FORGE_TOLERATED to FORGE_CMD24)
     PASS_LAST_PLAIN  = PASS_LAST_SECTOR + 1     ' the unforged CMD25 of testEdgeLastSector(), made before the forged one
+    PASS_CLUSTER     = PASS_LAST_PLAIN + 1      ' the CMD24 of each sector of the volume's last cluster (testLastCluster())
 
-    ' The two sectors just outside the saved spans, never written by the group and held by hash
-    ' from before its first write (edgeOutsideLba()): EDGE_START, and the one before the last EDGE_END
+    ' The two sectors just outside the saved spans, never written by tests 25 to 32 and held by
+    ' hash from before the group's first write (edgeOutsideLba()): EDGE_START, and the one before
+    ' the last EDGE_END
     OUTSIDE_FIRST   = 0
     OUTSIDE_LAST    = 1
     OUTSIDE_HELD    = OUTSIDE_LAST + 1
@@ -599,6 +625,7 @@ CON
     FIXTURE_CHECKS  = 3                         ' the CMD24 writes of a CMD18 test
     READ_RUN_CHECKS = 4                         ' each run of a CMD18 test
     RESTORE_CHECKS  = 5                         ' testEdgeRestore()
+    CLUSTER_CHECKS  = 5                         ' testLastCluster()
     ZEROED_CHECKS   = 9                         ' testScratchZeroed()
     NO_SIZE_CHECKS  = 5                        ' testReadOfLastLbaWithNoSize()
 
@@ -668,6 +695,8 @@ VAR
     BYTE    cmd13_pre[7]                                                        ' Buffer for getLastCMD13PreCapture (MISO bytes captured during CMD13 transmission)
     LONG    scratchBase                                                         ' First scratch sector, as scratchRegionStart() chose it
     LONG    bootLba                                                             ' The volume's boot sector, as the MBR names it
+    LONG    clusterSectors                                                      ' The boot sector's sectors per cluster, once scratchRegionRead() accepted it; 0 before
+    LONG    volumeEnd                                                           ' The first sector past the volume: bootLba plus the boot sector's total sectors; 0 before
     LONG    verifiedSectors                                                     ' The card's size in sectors once the CSD and cardSizeSectors() agree; 0 until then
     LONG    csdStatus                                                           ' readCSDRaw()'s status
     LONG    csdSectors                                                          ' The capacity the CSD gives, worked out here; 0 when it could not be
@@ -700,26 +729,29 @@ CON { suite declaration }
   ' status-check skips, 20 where the writes landed, 21 the volume records, 22 the last sector, 23
   ' the reads past the end, 24 the writes past the end, 25 CMD24 and CMD17 at the card's first
   ' and last sectors, 26 the CMD25 runs from sector 0, 27 the CMD25 runs ending on the last
-  ' sector, 28 the CMD25 runs and the CMD24 with a forged CMD13 answer, 29 the CMD18 runs by the CMD23 path, 30
-  ' the CMD18 runs by the CMD12 path, 31 the write and the read that end on the last sector, 32 the
-  ' card's first and last sectors put back, 33 the scratch sectors zeroed, 34 the read of sector
-  ' $FFFF_FFFF when no card size is held, 35 the raw reads with the worker running and no session
-  ' open and 36 the closing test.
+  ' sector, 28 the CMD25 runs and the CMD24 with a forged CMD13 answer, 29 the CMD18 runs by the
+  ' CMD23 path, 30 the CMD18 runs by the CMD12 path, 31 the write and the read that end on the last
+  ' sector, 32 the card's first and last sectors put back, 33 every sector of the volume's last
+  ' cluster written, read back and put back, 34 the scratch sectors zeroed, 35 the read of sector
+  ' $FFFF_FFFF when no card size is held, 36 the raw reads with the worker running and no session
+  ' open and 37 the closing test.
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests (tests 6 and 29
   ' are): 1: 12, 2: 12 probes of 4 = 48, 3: 10, 4: 9, 5: 5, 7: 6, 8: 5, 19: 6, 20: 8,
   ' 21: 6, 22: 9, 23: 8, 24: 9 (141 in all); 25: 2 sectors of SINGLE_CHECKS (4) + 1 = 9; 26: 2
   ' runs of RUN_CHECKS (7) + sector 2 + the far end's re-read = 16; 27: 2 runs of 7 + the far
   ' end's re-read = 15; 28: TOLERATED_CHECKS (7) + 4 cases of FORGED_CHECKS (7) +
   ' CMD24_FORGED_CHECKS (7) = 42; 30: FIXTURE_CHECKS (3) + 4 runs of READ_RUN_CHECKS (4) = 19; 31:
-  ' LAST_SECTOR_CHECKS (17); 32: RESTORE_CHECKS (5); 33: ZEROED_CHECKS (9); 34: NO_SIZE_CHECKS (5);
-  ' 35: 6; 36: 2. 141 + 9 + 16 + 15 + 42 + 19 + 17 + 5 + 9 + 5 + 6 + 2 = 286. A part skipped on a wedged card scores as many failing checks as it declares
-  ' (failWedged()), so no outcome moves either number. The pattern tests score once each and run
-  ' no sub-check. No build arm changes either number.
+  ' LAST_SECTOR_CHECKS (17); 32: RESTORE_CHECKS (5); 33: CLUSTER_CHECKS (5), whatever the cluster
+  ' size; 34: ZEROED_CHECKS (9); 35: NO_SIZE_CHECKS (5); 36: 6; 37: 2.
+  ' 141 + 9 + 16 + 15 + 42 + 19 + 17 + 5 + 5 + 9 + 5 + 6 + 2 = 291. A part skipped on a wedged card
+  ' scores as many failing checks as it declares (failWedged()), so no outcome moves either
+  ' number. The pattern tests score once each and run no sub-check. No build arm changes either
+  ' number.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
   ' no test outside the list makes an assertion (test 6's one is on the list); the five pattern
   ' writes and the five re-reads each score once with a bare recordPass() or recordFail(), 10 in all.
-  EXPECT_TESTS         = 36
-  EXPECT_FIXED_CHECKS  = 286
+  EXPECT_TESTS         = 37
+  EXPECT_FIXED_CHECKS  = 291
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 10
 
@@ -1039,8 +1071,9 @@ PRI runTests() | status, cardIdx, cardHas, cardLacks, bWriteOk, bSnapped, bAllWr
 
     ' ========================================
     ' The card's first and last sectors by every command the driver addresses a sector with,
-    ' saved first and put back. Before the zeroing below, so the zeroing writes stay the run's
-    ' last and the landing checks made after them cover these writes too.
+    ' saved first and put back, then every sector of the volume's last cluster, each saved and put
+    ' back before the next. Before the zeroing below, so the zeroing writes stay the run's last and
+    ' the landing checks made after them cover these writes too.
     ' ========================================
     if verifiedSectors > 0
         utils.startTestGroup(@"The Card's First and Last Sectors by Every Sector Command")
@@ -1295,7 +1328,9 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
 ' leaves a sector that fails the checks (an MBR without its signature, a FAT with no free cell)
 ' and never one that passes them. utils prints the region it chose or why it refused. The
 ' card's size is the one the CSD gave (verifiedSectors): 0 when it is not verified, which
-' refuses every region.
+' refuses every region. Once utils.scratchRegionRead() accepts the boot sector, its sectors per
+' cluster and the volume's end are kept (clusterSectors, volumeEnd) for testLastCluster(), before
+' the FAT reads reuse write_buf.
 '
 ' @param sectorCount - how many consecutive sectors the suite will write
 ' @returns start - the first of them, or a negative status: a SCRATCH_E_* status from utils, or
@@ -1307,6 +1342,8 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
 ' @local twinLba - the FAT2 sector that mirrors FAT1's, 0 when the volume has none
 ' @local twinStatus - the twin read's status
 
+    clusterSectors := 0
+    volumeEnd := 0
     mbrStatus := readPoisoned(0, READ_POISON_A)
     if mbrStatus <> sd.SUCCESS
         debug(zstr_(@qGateMbr))
@@ -1323,6 +1360,8 @@ PRI scratchRegionStart(sectorCount) : start | lba, status, mbrStatus, bootStatus
     start := utils.scratchRegionRead(@read_buf, mbrStatus, @write_buf, lba, bootStatus, verifiedSectors, sectorCount)
     if start < 0
         return
+    clusterSectors := BYTE[@write_buf][BPB_SEC_PER_CLUS]
+    volumeEnd := lba + utils.rd32(@write_buf, BPB_TOT_SEC32)
     lba := utils.scratchFatSector()
     twinLba := utils.scratchFatTwinSector()
     status := readPoisoned(lba, READ_POISON_A)
@@ -2864,19 +2903,22 @@ PRI testWritesPastEnd() | idx, lba, sizeNow, bArmed, bArmedAll, nApplied, nRefus
     utils.evaluateSubBool(lastStatusB == sd.SUCCESS AND lastAfter == lastBefore, @"the card's last sector reads, and is as it was before the writes", true)
     utils.showSubTestResults()
 
-PRI testCardEdges() | bLines, bSaved
+PRI testCardEdges() | bLines, bSaved, bNoneOwed
 ' The card's first EDGE_START and last EDGE_END sectors by every command the driver addresses a
 ' sector with (the file header, THE CARD'S FIRST AND LAST SECTORS). Nothing is written until the
 ' restore record's lines build as tools/restore_replay.py reads them, every sector, and the two
 ' just outside the spans, has been read by two CMD17 reads that agree, and the record of every
 ' saved sector is printed; a setup that fails is scored once (utils.requireSetup()) and nothing is
 ' written. Once anything is written, every test runs, whatever the one before it returned, and
-' the restore runs last. A card-edge call that returns E_CARD_NEEDS_POWER_CYCLE sets edgeWedged: from then
-' the tests before the restore make no call and score each check they did not make as a failure
-' (failWedged()), so the group reaches the restore at once.
+' the restore runs after them. A card-edge call that returns E_CARD_NEEDS_POWER_CYCLE sets
+' edgeWedged: from then the tests before the restore make no call and score each check they did
+' not make as a failure (failWedged()), so the group reaches the restore at once. The group ends
+' with the volume's last cluster (testLastCluster()), which sweeps only when the restore left no
+' sector owed.
 '
 ' @local bLines - the restore line builders and hashBlock() give their known answers
 ' @local bSaved - every sector was read twice alike and saved
+' @local bNoneOwed - the restore read every sector back as saved, so none is owed
 
     edgeWedged := false
     bytefill(@edgeWritten, 0, EDGE_SECTORS)
@@ -2894,7 +2936,8 @@ PRI testCardEdges() | bLines, bSaved
             utils.noteValues2(@"  CMD23 SUPPORT CHANGED: getCmd23Supported() read %d after init and reads %d after the CMD23-path test", cmd23AtInit, sd.getCmd23Supported())
         testEdgeReads(false)
         testEdgeLastSector()
-        testEdgeRestore()
+        bNoneOwed := testEdgeRestore()
+        testLastCluster(bNoneOwed)
     else
         utils.note(@"  the card's first and last sectors are not written: the setup above failed, so nothing could be put back")
 
@@ -2906,11 +2949,11 @@ PRI noteWedge(status)
 
     if status == sd.E_CARD_NEEDS_POWER_CYCLE
         ifnot edgeWedged
-            utils.note(@"  CARD WEDGED: a card-edge call returned E_CARD_NEEDS_POWER_CYCLE. No further card call follows from this point (the restore keeps its own rule), test 33 makes none, and every check not made fails")
+            utils.note(@"  CARD WEDGED: a card-edge call returned E_CARD_NEEDS_POWER_CYCLE. No further card call follows from this point (the restore keeps its own rule), tests 33 and 34 make none, and every check not made fails")
         edgeWedged := true
 
 PRI failWedged(nChecks) | idx
-' Score the checks of a part of a card-edge test, or of test 33, that was not run because the card
+' Score the checks of a part of a card-edge test, or of test 34, that was not run because the card
 ' is wedged (edgeWedged): each a failure, so the test runs the checks it declared
 '
 ' @param nChecks - how many, 1 or more
@@ -2957,7 +3000,7 @@ PRI evaluateOutside()
     if edgeWedged
         failWedged(1)
     else
-        utils.evaluateSubValue(outsideChangedNow(), @"the sectors just outside the spans (sector 31 and the one before the last 33), which the group never writes, hold what they held before its first write (sectors changed or unread)", 0)
+        utils.evaluateSubValue(outsideChangedNow(), @"the sectors just outside the spans (sector 31 and the one before the last 33), which tests 25 to 32 never write, hold what they held before the group's first write (sectors changed or unread)", 0)
 
 PRI lastHeldInto(pBuf, lba) | slot
 ' Fill a buffer with what the group last left in a sector: the content of the pass that last
@@ -3127,7 +3170,7 @@ PRI saveEdges() : bOk | slot, lba, pSaved, st1, st2, nUnread, nUnlike, idx
 ' sector is saved only when both reads return SUCCESS and hold the same 512 bytes, so a read that
 ' delivered nothing (it leaves its fill, and the two fills differ) cannot be saved. The two
 ' sectors just outside the spans (edgeOutsideLba()) are read the same way and held by their hash in
-' outsideHash; the group never writes them. Refused, and nothing read, on a card too small for
+' outsideHash; tests 25 to 32 never write them. Refused, and nothing read, on a card too small for
 ' the spans and the two sectors outside them to be distinct. A read that returns E_CARD_NEEDS_POWER_CYCLE
 ' sets edgeWedged (noteWedge()) and ends the reading: nothing has been written, so nothing is owed.
 '
@@ -3837,7 +3880,7 @@ PRI testEdgeLastSector() | start, tag, nSame, wStatus, nWritten, nForged, state,
         utils.evaluateSubBool(recAfter == recBefore AND procAfter == procBefore AND failAfter == failBefore AND retAfter == retBefore, @"no recovery ran and no operation was repeated (TPC_RECOVER_CARD, getRecoveryCounts())", true)
     utils.showSubTestResults()
 
-PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bWedged, bSrcChanged, nWriteFail, nReadFail, nSrcChanged, nOwed, cell, pOut
+PRI testEdgeRestore() : bNoneOwed | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bWedged, bSrcChanged, nWriteFail, nReadFail, nSrcChanged, nOwed, cell, pOut
 ' Put the card's first EDGE_START and last EDGE_END sectors back as saved, sector 0 first. Each is
 ' written by CMD24 (never CMD25, which tests 26 to 28 may just have found failing) and read back by
 ' CMD17 into read_buf, filled first with the complement of the saved bytes so a read that delivers
@@ -3855,8 +3898,10 @@ PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bW
 ' write, and the run says how to put it back (the file header). Every write and every read-back is
 ' held to SUCCESS, every saved slot to its record and every sector to its saved bytes, and then the
 ' two sectors just outside the spans are checked once more (evaluateOutside()), after the
-' restore's own writes. A wedge the restore meets sets edgeWedged, so test 33 makes no call.
+' restore's own writes. A wedge the restore meets sets edgeWedged, so tests 33 and 34 make no
+' call. Its result tells testLastCluster() whether edge_saved still holds a sector owed.
 '
+' @returns bNoneOwed - every sector read back as saved: none is owed, and edge_saved is free
 ' @local slot - the slot of edge_saved
 ' @local lba - its sector
 ' @local pSaved - its saved bytes
@@ -3929,13 +3974,183 @@ PRI testEdgeRestore() | slot, lba, pSaved, attempt, wStatus, rStatus, bMatch, bW
     if nOwed > 0
         utils.noteValue(@"  %u SECTORS OWED: their RESTORE lines above put them back (the steps are in this suite's header, THE CARD'S FIRST AND LAST SECTORS)", nOwed)
     if bWedged
-        noteWedge(sd.E_CARD_NEEDS_POWER_CYCLE)                                            ' the restore's wedge carries on: test 33 makes no call
+        noteWedge(sd.E_CARD_NEEDS_POWER_CYCLE)                                            ' the restore's wedge carries on: tests 33 and 34 make no call
     utils.evaluateSubValue(nSrcChanged, @"every saved sector still matches the RESTORE lines printed for it (sectors whose saved bytes changed)", 0)
     utils.evaluateSubValue(nWriteFail, @"every restore write (CMD24) returns SUCCESS (writes that did not)", 0)
     utils.evaluateSubValue(nReadFail, @"every restore read-back (CMD17) returns SUCCESS (reads that did not)", 0)
     utils.evaluateSubValue(nOwed, @"every sector reads back as saved (sectors still owed)", 0)
     evaluateOutside()                                                           ' after the restore's 64 writes, as after every pass
     utils.showSubTestResults()
+    bNoneOwed := nOwed == 0
+
+PRI testLastCluster(bEdgesClear) | spc, dataStart, nClusters, first, last, tag, idx, lba, st1, st2, hSaved, line, wStatus, rStatus, firstLong, bNew, bWritten, bBack, bInside, bSwept, nSaved, nWritten, nPutBack, nOwed
+' Every sector of the volume's last cluster, written by CMD24 and read back by CMD17, one sector
+' at a time, whether or not the cluster holds data (the file header, THE VOLUME'S LAST CLUSTER).
+' The cluster is the data area's last whole one: the clusters between the data area's first
+' sector (utils.scratchDataStart()) and the volume's end (volumeEnd), counted by unsigned division
+' by the sectors per cluster (clusterSectors); the count is not held to the FAT's size. Nothing is
+' written unless the cluster lies inside the volume and the card's verified size.
+'
+' Each sector in turn: two CMD17 reads into read_buf, each filled first with another value
+' (readPoisoned()), the first kept in the first block of edge_saved, and the sector kept only
+' when both return SUCCESS and the two agree; the saved bytes' hash, then the sector's RESTORE
+' lines; the pass's content for the sector (fillEdge(), PASS_CLUSTER: long 0 is its sector
+' number) written from write_buf and read back into read_buf (readBackEdge()); then the saved
+' bytes put back (putBackCluster()), which prints its RESTORED line once it reads back as saved.
+' Each sector is closed before the next is read, so at most one sector is owed at any moment.
+'
+' A save that fails stops the sweep with nothing written to that sector. A write, read-back or
+' compare that fails, or a put-back that does not read back as saved, stops it once the sector
+' has been put back or tried, with a line saying whether it reads back as saved, and no further
+' sector is written. After an E_CARD_NEEDS_POWER_CYCLE no further call is made (noteWedge()):
+' the sector being worked stays owed, and its RESTORE lines put it back.
+'
+' It sweeps only when the group's restore left nothing owed, since edge_saved is then free;
+' otherwise nothing is written and the checks of the sweep fail. On a card already wedged
+' (edgeWedged) it makes no call and scores its CLUSTER_CHECKS checks as failures (failWedged()).
+'
+' @param bEdgesClear - testEdgeRestore() read every sector back as saved: none is owed
+' @local spc - the volume's sectors per cluster
+' @local dataStart - the data area's first sector
+' @local nClusters - the whole clusters of the data area
+' @local first - the last cluster's first sector
+' @local last - its last sector
+' @local tag - the pass's tag (edgeTag())
+' @local idx - the sector of the cluster, 0 to spc - 1
+' @local lba - its sector number
+' @local st1 - the first save read's return
+' @local st2 - the second save read's return
+' @local hSaved - the hash of the saved bytes, taken from the bytes the RESTORE lines print
+' @local line - the line of the sector's record
+' @local wStatus - the pattern write's return, 0 when none was made
+' @local rStatus - the pattern read-back's return, 0 when none was made
+' @local firstLong - the first long of the read-back that differs from the pattern, -1 for none,
+'                    NOT_READ when no read-back was made
+' @local bNew - the pattern differs from the saved bytes, so its read-back shows the write landed
+' @local bWritten - the sector read back as written
+' @local bBack - the sector read back as saved once put back
+' @local bInside - the cluster lies inside the volume and the card's verified size
+' @local bSwept - the sweep was started: the cluster lies inside and nothing was owed before it
+' @local nSaved - sectors saved by two reads that agree
+' @local nWritten - sectors read back as written
+' @local nPutBack - sectors read back as saved once put back
+' @local nOwed - sectors left owed
+
+    utils.startTest(@"Every sector of the volume's last cluster is written by CMD24, read back by CMD17 as written, and put back as saved, one sector at a time")
+    utils.setCheckCountPerTest(CLUSTER_CHECKS)
+    if edgeWedged
+        failWedged(CLUSTER_CHECKS)
+    else
+        spc := clusterSectors
+        dataStart := utils.scratchDataStart()
+        nClusters := 0
+        first := 0
+        last := 0
+        bInside := false
+        if spc > 0 AND dataStart <> 0 AND volumeEnd +> dataStart
+            nClusters := (volumeEnd - dataStart) +/ spc
+            if nClusters <> 0
+                first := dataStart + (nClusters - 1) * spc
+                last := first + spc - 1
+                bInside := last +< volumeEnd AND last +< verifiedSectors
+        utils.noteValues6(@"  last cluster: cluster %u, sectors %u..%u, %u sectors per cluster (data area from %u, volume end %u)", nClusters + 1, first, last, spc, dataStart, volumeEnd)
+        nSaved := 0
+        nWritten := 0
+        nPutBack := 0
+        nOwed := 0
+        bSwept := bInside AND bEdgesClear
+        ifnot bEdgesClear
+            utils.note(@"  the last cluster is not written: the card's first and last sectors are still owed, and edge_saved holds them")
+        elseifnot bInside
+            utils.note(@"  the last cluster is not written: it does not lie inside the volume and the card's verified size")
+        if bSwept
+            tag := edgeTag(PASS_CLUSTER)
+            repeat idx from 0 to spc - 1
+                lba := first + idx
+                st1 := readPoisoned(lba, READ_POISON_A)
+                noteWedge(st1)
+                bytemove(@edge_saved, @read_buf, BLOCK_BYTES)
+                st2 := sd.E_CARD_NEEDS_POWER_CYCLE
+                ifnot edgeWedged
+                    st2 := readPoisoned(lba, READ_POISON_B)
+                    noteWedge(st2)
+                if st1 <> sd.SUCCESS OR st2 <> sd.SUCCESS OR NOT utils.bytesEqual(@edge_saved, @read_buf, BLOCK_BYTES)
+                    utils.noteValues3(@"  LAST CLUSTER SWEEP STOPPED: sector %u read %d then %d, or the two reads differ; nothing is written to it", lba, st1, st2)
+                    quit
+                nSaved++
+                hSaved := hashBlock(@edge_saved)
+                repeat line from 0 to RESTORE_LINES - 1
+                    buildRestoreLine(lba, line, @edge_saved)
+                    utils.note(@restoreLine)
+                fillEdge(@write_buf, lba, tag, false)
+                bNew := NOT utils.bytesEqual(@write_buf, @edge_saved, BLOCK_BYTES)
+                wStatus := sd.writeSectorRaw(lba, @write_buf)
+                noteWedge(wStatus)
+                rStatus := 0
+                firstLong := NOT_READ
+                if wStatus == sd.SUCCESS
+                    rStatus, firstLong := readBackEdge(lba, tag)
+                bWritten := bNew AND wStatus == sd.SUCCESS AND rStatus == sd.SUCCESS AND firstLong == -1
+                if bWritten
+                    nWritten++
+                bBack := putBackCluster(lba, hSaved)
+                if bBack
+                    nPutBack++
+                else
+                    nOwed++
+                if NOT bWritten OR NOT bBack
+                    utils.noteValues6(@"  LAST CLUSTER SWEEP STOPPED: sector %u write %d, read-back %d, first long unlike %d, content new %s; reads back as saved: %s (no: owed, its RESTORE lines above)", lba, wStatus, rStatus, firstLong, bNew ? @"yes" : @"no", bBack ? @"yes" : @"no")
+                    quit
+        utils.noteValues5(@"  last cluster: %u of %u sectors saved by two reads alike, %u read back as written, %u read back as saved, %u owed", nSaved, spc, nWritten, nPutBack, nOwed)
+        utils.evaluateSubBool(bInside, @"the volume's last cluster lies inside the volume and the card's verified size", true)
+        utils.evaluateSubBool(bSwept AND nSaved == spc, @"every sector of the last cluster is saved by two CMD17 reads that agree", true)
+        utils.evaluateSubBool(bSwept AND nWritten == spc, @"every sector of the last cluster reads back by CMD17 as CMD24 wrote it", true)
+        utils.evaluateSubBool(bSwept AND nPutBack == spc, @"every sector of the last cluster reads back as saved once put back", true)
+        utils.evaluateSubBool(bSwept AND nOwed == 0, @"no sector of the last cluster is left owed", true)
+    utils.showSubTestResults()
+
+PRI putBackCluster(lba, hSaved) : bBack | attempt, wStatus, rStatus, cell, pOut
+' Put a sector of the volume's last cluster back as saved in the first block of edge_saved: CMD24
+' writes it and CMD17 reads it back into read_buf, filled first with the complement of the saved
+' bytes so a read that delivers nothing cannot match; one that does not read back as saved is
+' written once more (EDGE_TRIES writes in all). Before each write the saved bytes are hashed
+' again: bytes that no longer match the RESTORE lines printed for them are not written, a
+' "RESTORE SOURCE CHANGED" line names the sector, and it stays owed. A sector that reads back as
+' saved prints its RESTORED line. No call is made once the card is wedged (edgeWedged).
+'
+' @param lba - the sector
+' @param hSaved - the hash of the saved bytes, taken from the bytes its RESTORE lines print
+' @returns bBack - the sector reads back as saved, and its RESTORED line is printed
+' @local attempt - the write being made, 1 to EDGE_TRIES
+' @local wStatus - the write's return
+' @local rStatus - the read-back's return
+' @local cell - the long of read_buf being filled
+' @local pOut - the end of the line being built in restoreLine
+
+    bBack := false
+    repeat attempt from 1 to EDGE_TRIES
+        if edgeWedged
+            quit
+        if hashBlock(@edge_saved) <> hSaved
+            pOut := putText(@restoreLine, @"RESTORE SOURCE CHANGED lba=")
+            pOut := putDecimal(pOut, lba)
+            BYTE[pOut] := 0
+            utils.note(@restoreLine)
+            quit
+        wStatus := sd.writeSectorRaw(lba, @edge_saved)
+        noteWedge(wStatus)
+        ifnot edgeWedged
+            repeat cell from 0 to BLOCK_LONGS - 1
+                LONG[@read_buf][cell] := !LONG[@edge_saved][cell]
+            utils.initGuard(@read_buf_guard)
+            rStatus := sd.readSectorRaw(lba, @read_buf)
+            utils.checkGuard(@read_buf_guard, @"read_buf guard")
+            noteWedge(rStatus)
+            bBack := rStatus == sd.SUCCESS AND utils.bytesEqual(@read_buf, @edge_saved, BLOCK_BYTES)
+        if bBack
+            quit
+    if bBack
+        printRestored(lba)
 
 PRI buildRestoreLine(lba, line, pSector) | pOut
 ' Build line number line of a sector's restore record in restoreLine, zero-ended:
