@@ -1880,8 +1880,11 @@ SUITES+=(
 # free-cluster scans from cluster 2, and two erases with a read of every sector of the erase block
 # (240 s budgeted before), plus the clock, idle-worker, busy-hold, pre-mount and stager groups,
 # the residue controls and a raw FAT1 count before the scan: about 286 s typical and 344 s worst
-# case (an unsettled clock, a two-pass FAT scan, and every hook control at its stall expiry),
-# estimated, not yet measured; 600 s is 2.1 times the typical and 1.7 times the worst
+# case (an unsettled clock, a two-pass FAT scan, and every hook control at its stall expiry).
+# The setup also counts the FAT once, so the starting free count is a known one: 10 to 14 s on a
+# 64 GB card and about 27 s on the 8 GB card at 8 sectors per cluster. With it, about 300 s
+# typical and 371 s worst case, estimated, not yet measured; 600 s is 2.0 times the typical and
+# 1.6 times the worst
 SUITES+=(
     "SD_RT_test_hooks_tests.spin2:600"
 )
@@ -2072,25 +2075,25 @@ SUITES+=(
     # calendar, session and round-trip tests 50 s. Date requests behind holds, on a settled clock (settle <= 15.4 s): refused
     # getDate() 1 s, getDate() behind a 17 s hold 18 s, setDate() behind holds of 3.3 s, 18.4 s and 2 x 13.42 + 5 = 31.8 s, wrap-phase
     # hold 13.42 + 1.5 = 14.9 s (75 s at its 5 tries), record test 10.5 s: 113 s with one wrap-phase try, 173 s with five.
-    # Simulated starts: idle 22 s, across a 16 s scan 35 s, across a 16 s hold 25 s, the larger-reading test 2 settles 37 s,
+    # Simulated starts: across a 16 s scan 35 s, across a 16 s hold 25 s, the larger-reading test 2 settles 37 s,
     # straddle 15 s. Stale-group getDate() 3 x 13.42 = 40 s + settle 15.4 s = 56 s. setDate() refused behind a 1 s hold: 1 s.
     # Sum, as the suite's header gives it (the 1 s refused setDate() counted with the holds, 113 + 1 = 114):
-    # 50 + 114 + 22 + 35 + 25 + 37 + 15 + 56 = 354 s; three times is 1,062 s. The suite passes the same 1,062 s to its own
-    # observer (SUITE_LIMIT_MS), which is past the framework's 900 s.
+    # 50 + 114 + 35 + 25 + 37 + 15 + 56 = 332 s; three times is 996 s, under the 1,062 s given. The suite passes the same
+    # 1,062 s to its own observer (SUITE_LIMIT_MS), which is past the framework's 900 s.
     "SD_RT_clock_start_tests.spin2:1062"
     # The clock-rate suite: the driver's clock and bus rate across a clkfreq change it makes itself, between the build's
     # clock and one other (200 MHz, or 320 MHz for a build at 200 or 201 MHz), declared to the framework, the build's clock
     # set back before it scores. An estimate, as its header gives it at 320 MHz (wrap 13.42 s): the mount,
     # the identity gate and the reference read 3 s; the change at once 5 s; the bus rate measured by the bus monitor (cog 7)
-    # over three raw reads 2 s; the follow switched off 4.5 s; the idle worker's follow, its settle at most one wrap and 2 s,
+    # over three raw reads 2 s; the idle worker's follow, its settle at most one wrap and 2 s,
     # 21.1 s; the write flushed across a clock change 2 s; the last test and the closing unmount() and stop() 1 s. Sum
-    # 38.6 s; three times is 116 s, so 120 s. A build clock below 320 MHz stretches the settle (one wrap is 21.47 s at 200 MHz). After
+    # 34.1 s; three times is 102 s, under the 120 s given. A build clock below 320 MHz stretches the settle (one wrap is 21.47 s at 200 MHz). After
     # clock_start, so the clock is certified at one rate before it is held across a change, and in a suite of its own, so a
     # failed restore of the build's clock takes down no other suite's run.
     "SD_RT_clock_rate_tests.spin2:120"
     "SD_RT_stress_tests.spin2:300"                # the main cog keeps working until the worker finishes, each phase bounded by its 30 s budget
     "SD_RT_async_tests.spin2:300"
-    "SD_RT_session_tests.spin2:300"              # start, stop, the worker's death and the lock pair's return, 27 tests that stop and restart the worker
+    "SD_RT_session_tests.spin2:300"              # start, stop, the worker's death and the lock pair's return: its tests stop and restart the worker
     # The high-speed integrity suite, estimated, not yet measured: at most 3 min with the reformat and the
     # audit around it at the slowest clock it runs at (200 MHz; DOCs/Analysis/HS-INTEGRITY-AND-PADMAP-DESIGN-2026-11-20.md
     # section 7), so 540 s is three times that. Built with the flags it names itself (SPEED, REGISTERS, RAW, ASYNC,
