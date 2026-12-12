@@ -276,17 +276,17 @@ first_fail_pos  LONG    0
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens: the worker's cog (1), the reader during the writer (2), the writer's file (3), the
-  ' dual reader (4), the rapid open and close (5), the fixtures' removal (6) and the closing test
-  ' (7). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which is
-  ' all of them: the reader (7), the writer's file (3, and the raw read of it where the build has
-  ' the raw tier: 4), the dual reader (6), the rapid open and close (4), the removal (2) and the
-  ' closing test (2).
-  EXPECT_TESTS         = 7
+  ' suite opens: the reader during the writer (1), the writer's file (2), the dual reader (3), the
+  ' rapid open and close (4) and the closing test (5). The worker's cog and the fixtures' removal
+  ' are setup steps, not tests. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
+  ' cardDependentTests, which is all of them: the reader (7), the writer's file (3, and the raw read
+  ' of it where the build has the raw tier: 4), the dual reader (6), the rapid open and close (4)
+  ' and the closing test (2).
+  EXPECT_TESTS         = 5
 #ifdef STRESS_RAW
-  EXPECT_FIXED_CHECKS  = 25
+  EXPECT_FIXED_CHECKS  = 23
 #else
-  EXPECT_FIXED_CHECKS  = 24
+  EXPECT_FIXED_CHECKS  = 22
 #endif
 
 DAT { suite declaration }
@@ -327,7 +327,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
-    utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
+    utils.declareScores(0, 0)                           ' from a source count: every test scores through its sub-checks
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -424,8 +424,8 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
         debug("ERROR: Could not mount SD card - aborting stress tests!")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
 #ifdef RT_CID_GATE
     ifnot cardMayBeWritten()
@@ -733,14 +733,18 @@ PRI runRapidOpenClose() | iter, handle, mainErrors, outcome, closeStatus, tStart
     stopWorkerCogs()
 
 
-PRI runFixtureRemoval()
-    ' The fixtures are deleted, scored: a file the card still holds, or a delete refused, is a failure
+PRI runFixtureRemoval() | readStatus, writeStatus
+    ' The fixtures are deleted, as a clean-up step: a delete refused is a failed step, and the
+    ' suite goes on
+    '
+    ' @local readStatus - The delete of STRESS_R.TXT's status
+    ' @local writeStatus - The delete of STRESS_W.TXT's status
 
-    utils.startTest(@"CLEAN-UP: the stress fixtures are deleted")
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(sd.deleteFile(@stressReadFile), @"delete STRESS_R.TXT", sd.SUCCESS)
-    utils.evaluateSubValue(sd.deleteFile(@stressWriteFile), @"delete STRESS_W.TXT", sd.SUCCESS)
-    utils.showSubTestResults()
+    readStatus := sd.deleteFile(@stressReadFile)
+    writeStatus := sd.deleteFile(@stressWriteFile)
+    utils.noteValues2(@"  delete STRESS_R.TXT: %d, delete STRESS_W.TXT: %d", readStatus, writeStatus)
+    utils.requireSetup(readStatus == sd.SUCCESS, @"CLEANUP: STRESS_R.TXT is deleted")
+    utils.requireSetup(writeStatus == sd.SUCCESS, @"CLEANUP: STRESS_W.TXT is deleted")
     debug[utils.CH_TRACE]("  Stress test files cleaned up")
 
 

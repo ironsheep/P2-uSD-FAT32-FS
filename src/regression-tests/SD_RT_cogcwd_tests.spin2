@@ -349,17 +349,18 @@ CON { suite declaration }
   ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
   ' same checks on every card. A test added to or removed from the suite, or a check added to or
   ' removed from one of those tests, changes the run's count and fails the run until the number
-  ' here is counted again. The numbers are a count of this source. The tests are the worker's cog (1), the
-  ' two-cog tests (2 to 6), the stopped-cog tests (7 and 8), the stopped-caller tests (9 to 11), the
-  ' held-directory test (12), the many-cogs test (13), the consumers test (14), the cleanup test
-  ' (15) and the closing test (16), with 8, 8, 11, 6, 7, 3, 3, 3, 3, 5, 5, 4, 9, 4 and 2 checks.
-  ' The user build (-D RT_USER_BUILD) has no worker queue block to read, so tests 7 and 9 are NOT RUN
-  ' in it and are listed there, and the fixed checks are the other tests'.
-  EXPECT_TESTS         = 16
+  ' here is counted again. The numbers are a count of this source. The tests are the two-cog
+  ' tests (1 to 5), the stopped-cog tests (6 and 7), the stopped-caller tests (8 to 10), the
+  ' held-directory test (11), the many-cogs test (12), the consumers test (13) and the closing
+  ' test (14), with 8, 8, 11, 6, 7, 3, 3, 3, 3, 5, 5, 4, 9 and 2 checks. The worker's cog and the
+  ' cleanup are setup steps, not tests. The user build (-D RT_USER_BUILD) has no worker queue
+  ' block to read, so tests 6 and 8 are NOT RUN in it and are listed there, and the fixed checks
+  ' are the other tests'.
+  EXPECT_TESTS         = 14
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 75
+  EXPECT_FIXED_CHECKS  = 71
 #else
-  EXPECT_FIXED_CHECKS  = 81
+  EXPECT_FIXED_CHECKS  = 77
 #endif
 
 DAT { suite declaration }
@@ -369,10 +370,11 @@ DAT { suite declaration }
 ' (utils.NEEDS_BUILD, through recordNotRunForBuild() naming SD_INCLUDE_STACK_CHECK). The list exists
 ' only in the build that lacks it, where the two never run, so no run of them is declared
 ' (utils.declareListedChecks()); in any other build they are fixed tests of 3 checks each:
-'   7   A caller stopped inside a command moves no other cog's directory (needs the worker's queue block)
-'   9   A caller stopped while queued: its command is not run (the same)
+'   6   A caller stopped inside a command moves no other cog's directory (needs the worker's
+'       queue block)
+'   8   A caller stopped while queued: its command is not run (the same)
                 ALIGNL
-cardDependentTests LONG 7 + utils.NEEDS_BUILD, 9 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 6 + utils.NEEDS_BUILD, 8 + utils.NEEDS_BUILD, 0
 #else
 ' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
                 ALIGNL
@@ -411,7 +413,7 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
-    utils.declareScores(1, 0)                           ' from a source count: test 1's one evaluateSingleValue(); every other test scores through its sub-checks
+    utils.declareScores(0, 0)                           ' from a source count: no test makes a single score; every test scores through its sub-checks
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
@@ -437,7 +439,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
 ' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
 ' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
 ' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. The
-' cleanup test that ends runTests() asserts SUCCESS from its own unmount, which a worker that
+' cleanup step that ends runTests() requires SUCCESS from its own unmount, which a worker that
 ' stopped on its own would not return. stop() halts the worker and returns the status of its own
 ' final unmount, which is only a real unmount when a volume is still mounted; it is expected to
 ' return SUCCESS, and E_NOT_MOUNTED only when the worker ran before the closing unmount() and is
@@ -525,8 +527,8 @@ PRI runTests() | status
         utils.note(@"ERROR: Could not mount SD card - aborting CWD tests!")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
     debug("* SPI SAMPLING: hp=", udec_(sd.debugGetCurrentHp()), " miso_wxpin=", ubin_byte_(sd.debugGetEffectiveSampleMode()), " (%1_00111 on-edge, %0_00111 pre-edge)")
 
@@ -538,7 +540,7 @@ PRI runTests() | status
 #endif
 
     ' Leftovers of an earlier run go first, and the card's free count is taken once they are gone, so the
-    ' cleanup test can show the run left the card as it found it.
+    ' cleanup step can show the run left the card as it found it.
     ifnot utils.requireSetup(cleanupTestDirectories(), @"SETUP: files and directories an earlier run left are removed")
         return
     scrub_removed := 0                                  ' what the pre-clean removed is an earlier run's, not this run's
@@ -1290,26 +1292,28 @@ PRI runTestConsumers() | mainSec, rootSec, bStaged, list1, list2, renameStatus, 
     sd.changeDirectory(@rootPath)
 
 
-PRI runTestCleanup() | bClean, freeAtEnd, rootGrowth
+PRI runTestCleanup() | bClean, freeAtEnd, rootGrowth, balance, status
     ' The run leaves the card as it found it: every file and directory it made is removed, nothing it
     ' did not make was in its directories, the card's free sectors equal what they were before the first
     ' fixture less the clusters the root directory grew by (a directory only grows, so the growth is
     ' measured from the root's cluster chain, read raw, at the start and the end), no close or delete the
-    ' tests made failed, and the volume unmounts.
+    ' tests made failed, and the volume unmounts. Each is a clean-up step, and every step runs.
     '
     ' @local bClean - Every deletion succeeded (or the name was not there)
     ' @local freeAtEnd - freeSpaceExact() after the cleanup
     ' @local rootGrowth - Clusters the root directory's chain grew by, or a value that fails the check when it could not be read
-    utils.startTest(@"The run's files and directories are removed, the card's free sectors are as found, and the volume unmounts")
-    utils.setCheckCountPerTest(4)
+    ' @local balance - The free sectors after the cleanup plus the root's growth in sectors
+    ' @local status - unmount()'s status
     bClean := cleanupTestDirectories()
     freeAtEnd := sd.freeSpaceExact()
     rootGrowth := rootChainLength() - root_chain_start
-    utils.evaluateSubBool(bClean AND scrub_removed == 0, @"every file and directory the run made is deleted, and none it did not make was in its directories", true)
-    utils.evaluateSubValue(freeAtEnd + rootGrowth * sd.sectorsPerCluster(), @"free sectors after the cleanup, plus the root's growth in sectors, equal those before the first fixture", free_at_start)
-    utils.evaluateSubValue(housekeeping_failures, @"closes and deletes the tests made that did not succeed", 0)
-    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
-    utils.showSubTestResults()
+    balance := freeAtEnd + rootGrowth * sd.sectorsPerCluster()  ' before unmount(): sectorsPerCluster() is 0 with no volume mounted
+    status := sd.unmount()
+    utils.noteValues4(@"   cleanup: free sectors plus root growth %u, as found %u, housekeeping failures %d, unmount() %d", balance, free_at_start, housekeeping_failures, status)
+    utils.requireSetup(bClean AND scrub_removed == 0, @"CLEANUP: every file and directory the run made is deleted, and none it did not make was in its directories")
+    utils.requireSetup(balance == free_at_start, @"CLEANUP: free sectors after the cleanup, plus the root's growth in sectors, equal those before the first fixture")
+    utils.requireSetup(housekeeping_failures == 0, @"CLEANUP: no close or delete the tests made failed")
+    utils.requireSetup(status == sd.SUCCESS, @"CLEANUP: unmount() returns SUCCESS")
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
@@ -1871,7 +1875,8 @@ PRI showWorkerFailure()
 
 PRI closeH(handle) | status
     ' Close a handle the test is finished with, and count the close when it did not succeed (the
-    ' cleanup test judges the count). A negative value is the status of an open that failed: nothing to close.
+    ' cleanup step judges the count). A negative value is the status of an open that failed:
+    ' nothing to close.
     '
     ' @param handle - A handle, or the negative status of an open that failed
     ' @local status - closeFileHandle()'s
@@ -1884,7 +1889,7 @@ PRI closeH(handle) | status
 
 PRI removeFile(pPath) | status
     ' Delete a file a test made, and count the delete when it failed for any reason but the file not
-    ' being there (the cleanup test judges the count).
+    ' being there (the cleanup step judges the count).
     '
     ' @param pPath - The file's path
     ' @local status - deleteFile()'s
@@ -2128,7 +2133,7 @@ PRI cleanupTestDirectories() : bOk
     bOk := cleanOne(@absSubA) AND bOk
     bOk := cleanOne(@absSubB) AND bOk
     ' What the lists above did not name and the directories still hold is removed, not left to refuse
-    ' the directory's own delete (and the next run's pre-clean); the cleanup test counts it
+    ' the directory's own delete (and the next run's pre-clean); the cleanup step counts it
     scrubDirectory(@absMoved)
     bOk := cleanOne(@absMoved) AND bOk                  ' before CWDTEST2's scrub: MOVED is this suite's own directory, not a stray
     scrubDirectory(@absDir1)

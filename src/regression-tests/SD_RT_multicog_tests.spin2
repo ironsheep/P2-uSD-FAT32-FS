@@ -17,7 +17,8 @@
 '' reads fail while another cog's calls succeed (the per-cog error group). The failure latches the
 '' volume's I/O-failed flag, and the unmount that ends the session then clears the hard-error bit of
 '' FAT[1] in both FATs, which only a repair sets back. The suite saves FAT[1] of both FATs before its
-'' first write and puts it back raw after the last unmount (isp_rt_filemap), and scores the write-back.
+'' first write and puts it back raw after the last unmount (isp_rt_filemap), and requires the
+'' write-back.
 ''
 '' THE WRITE GATE. Every build of this suite carries the card registers (REGISTERS, below), reads the
 '' card's CID raw before its first write and refuses a card that must never be written.
@@ -203,8 +204,6 @@ DAT
 
 ' Test files - created during test setup
 testfile1       BYTE    "MCOG1.TXT", 0
-testfile2       BYTE    "MCOG2.TXT", 0
-testfile3       BYTE    "MCOG3.TXT", 0
 testContent     BYTE    "Multi-cog test content 12345", 0
 rootPath        BYTE    "/", 0
 missingFile     BYTE    "NOFILE.TXT", 0                 ' a name no directory holds: opening it is refused E_FILE_NOT_FOUND
@@ -358,18 +357,18 @@ lock_base       LONG    0                       ' free hardware locks with no se
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
-  ' suite opens, a NOT RUN one included. The tests are the three start() and worker-cog tests
-  ' (1 to 3), start() from other cogs (4 to 6), the concurrent reads (7), the stress test (8),
-  ' the per-cog results (9) and their handles (10), the enumeration (11), the error slots (12 to 14),
-  ' the concurrent writers (15), the cross-cog file (16, 17), the two-cog mount (18), stop() under
-  ' load (19), the racing start() calls (20), ten arrival-queue tests (21 to 30), the cleanup (31),
-  ' the FAT[1] write-back (32) and the closing test (33). EXPECT_FIXED_CHECKS is the sub-checks of
-  ' the tests not in cardDependentTests: test 2 has 2, tests 6 to 31 in order 2, 2, 5, 6, 1, 4, 6, 6,
-  ' 7, 7, 8, 6, 6, 6, 6, 6, 8, 5, 10, 6, 5, 6, 5, 6, 3 and 3, and the closing test 2 (the
-  ' single-score tests 1, 3, 4, 5 and 32 have none). A build with -D RT_USER_BUILD has no worker
-  ' queue block, so four arrival-queue tests (22 to 25: 8, 5, 10 and 6 checks) are NOT RUN there and
+  ' suite opens, a NOT RUN one included. The tests are the two start() tests (1, 2),
+  ' start() from other cogs (3 to 5), the concurrent reads (6), the stress test (7),
+  ' the per-cog results (8) and their handles (9), the enumeration (10), the error slots (11 to 13),
+  ' the concurrent writers (14), the cross-cog file (15, 16), the two-cog mount (17), stop() under
+  ' load (18), the racing start() calls (19), ten arrival-queue tests (20 to 29), the cleanup (30)
+  ' and the closing test (31). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
+  ' cardDependentTests: test 2 has 2, tests 5 to 30 in order 2, 2, 5, 6, 1, 4, 6, 6, 7, 7, 8, 6,
+  ' 6, 6, 6, 6, 8, 5, 10, 6, 5, 6, 5, 6, 3 and 3, and the closing test 2 (the
+  ' single-score tests 1, 3 and 4 have none). A build with -D RT_USER_BUILD has no worker
+  ' queue block, so four arrival-queue tests (21 to 24: 8, 5, 10 and 6 checks) are NOT RUN there and
   ' are listed. The numbers are a count of the source.
-  EXPECT_TESTS         = 33
+  EXPECT_TESTS         = 31
 #ifdef RT_USER_BUILD
   EXPECT_FIXED_CHECKS  = 116
 #else
@@ -377,10 +376,10 @@ CON { suite declaration }
 #endif
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
-  ' tests that always run, counted from the source. The first start(), the worker's cog, the other
-  ' cogs' start() ids and its success score one each (4), and the FAT[1] write-back one: 5. No other
+  ' tests that always run, counted from the source. The first start(), the other
+  ' cogs' start() ids and its success score one each: 3. No other
   ' test scores a single; the suite makes no recordPass() or recordFail() call.
-  SCORES_ASSERTS       = 5
+  SCORES_ASSERTS       = 3
 
 DAT { suite declaration }
 
@@ -389,11 +388,11 @@ DAT { suite declaration }
 ' SD_INCLUDE_STACK_CHECK). The list exists only in a build with -D RT_USER_BUILD, which has no
 ' worker queue block and where the four never run, so no run of them is declared
 ' (utils.declareListedChecks()); in any other build they are fixed tests:
-'   22 to 25  The arrival-queue tests that read the queue block (the ring, a cog that asks again,
+'   21 to 24  The arrival-queue tests that read the queue block (the ring, a cog that asks again,
 '             stop() with cogs queued, the answer order)
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 25 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 0
 #endif
@@ -447,7 +446,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
+PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRaw, bRestored
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out. FAT[1] is written
@@ -468,6 +467,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerNow - the worker's cog was running just before stop()
+' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bRestored - map.restoreFat1()'s answer
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -480,10 +480,13 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, bRestored
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     if map.fat1Saved()
         bRestored := FALSE
-        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+        bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        ' Its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the
+        ' card is not in raw mode.
+        if bRaw
             bRestored := map.restoreFat1()
-        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
-        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+        utils.noteValues2(@"  CLEANUP: FAT[1] write-back: raw mode %d, written back and read back %d", bRaw, bRestored)
+        utils.requireSetup(bRestored, @"CLEANUP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
@@ -544,7 +547,7 @@ PRI sweepQuietly() | dirIdx, fileIdx, pDir
             sd.deleteFile(@enum_path)
         sd.deleteFile(pDir)
 
-PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa, wkCog, wkBefore, freeAtEnd, bCleaned
+PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa, wkCog, wkBefore, freeAtEnd, bCleaned, mappedCog
 '' The test groups, in order. An early return leaves its fixtures to runTests().
 
     debug(" ")
@@ -588,8 +591,10 @@ PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors
         return
 
     ' The worker was launched by the first start() above
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(firstCogId, @"worker cog", utils.workerCog())
+    mappedCog := utils.workerCog()
+    utils.noteValues2(@"  worker cog: the first start() returned %d, the mapped cog is %d", firstCogId, mappedCog)
+    ifnot utils.requireSetup(firstCogId == mappedCog, @"SETUP: driver worker runs on its mapped cog")
+        return
 
     ' Every worker test reads or writes files, so the card is gated first, and FAT[1] is kept before
     ' the session's first write so the cleanup can put it back as found.
@@ -2348,8 +2353,7 @@ PRI createTestFiles() : bOk | handle, contentLen, written, closed, got
     ' this cog alone before any worker starts.
     '
     ' Only MCOG1.TXT is ever READ by the worker groups: every worker deliberately hammers the same
-    ' file (single-file contention is what the stress test exercises). MCOG2.TXT and MCOG3.TXT are
-    ' names the cleanup deletes; neither is created.
+    ' file (single-file contention is what the stress test exercises).
     '
     ' A single-cog read-back here separates two hypotheses for a failure in the first worker test:
     ' if THIS read fails, no concurrency is involved; if it passes and the worker test still
@@ -2425,8 +2429,6 @@ PRI cleanupTestFiles() : bOk
     ' @returns bOk - TRUE when every delete succeeded or found nothing to delete
 
     bOk := deleteIfThere(@testfile1)
-    bOk := deleteIfThere(@testfile2) AND bOk
-    bOk := deleteIfThere(@testfile3) AND bOk
     bOk := deleteIfThere(@resFile0) AND bOk
     bOk := deleteIfThere(@resFile1) AND bOk
     bOk := deleteIfThere(@resFile2) AND bOk

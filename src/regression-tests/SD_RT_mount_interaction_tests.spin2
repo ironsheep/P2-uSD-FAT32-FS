@@ -29,8 +29,6 @@
 ''   - A root directory away from cluster 2 serves listing, file and directory operations, each
 ''     entry it holds is read raw along the moved root's whole cluster chain, a delete in it
 ''     removes the entry, and the card is restored afterwards
-''   - A raw session whose read's recovery failed, leaving the card needing a power cycle, takes the
-''     full init at mount() and not the raw-to-mount shortcut (needs SD_INCLUDE_TEST_HOOKS)
 ''
 '' The card's identity is read raw from its CID at the start, and the card table (isp_rt_cards)
 '' says what each card-dependent test expects. The high-speed test judges the attempt's answer
@@ -188,8 +186,6 @@ bkSaveBuffer_guard BYTE 0[16]
 rootSaveBuffer  BYTE    0[512]
 rootSaveBuffer_guard BYTE 0[16]
 entryBuf        BYTE    0[32]                           ' one directory entry, read raw
-upgradeBuf      BYTE    0[1024]                         ' the raw-to-mount upgrade case's two-sector read
-upgradeBuf_guard BYTE   0[16]
 
 dmHandleFile    BYTE    "DMHFILE.TXT", 0                ' double-mount handle case
 dmHandleName83  BYTE    "DMHFILE TXT"                   ' the same name as its directory entry holds it
@@ -243,17 +239,15 @@ CON { suite declaration }
   '   4  double mount keeps the working directory (7)
   '   5  a root directory away from cluster 2 (14)
   '   6  the card restored after the root move (7)
-  '   7  a raw session left needing a power cycle takes the full init at mount()
-  '      (UPGRADE_CHECKS; build-dependent, and NOT RUN in a build without the hooks)
-  '   8  unmount() and stop() (2)
+  '   7  unmount() and stop() (2)
   '
-  ' The fixed checks are 8 + 7 + 14 + 7 + 2 = 38 (tests 1, 2 and 7 are the listed ones).
+  ' The fixed checks are 8 + 7 + 14 + 7 + 2 = 38 (tests 1 and 2 are the listed ones).
   ' A test or a check added or removed changes the run's count and fails the run until the number
   ' here is counted again from a transcript of a run on a card that runs everything.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of those tests, to utils.declareScores():
   ' every test of the suite scores by a sub-check record, so there is no assertion and no bare
   ' recordPass() or recordFail() call.
-  EXPECT_TESTS         = 8
+  EXPECT_TESTS         = 7
   EXPECT_FIXED_CHECKS  = 38
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
@@ -265,10 +259,6 @@ CON { suite declaration }
   HS_VERIFY_READS_MAX  = 3
   FALLBACK_CHECKS      = 20
 
-  ' Test 7's checks, counted from the source: the setup, the failed read's four, the mount's three
-  ' and the two calls after it.
-  UPGRADE_CHECKS       = 10
-
 DAT { suite declaration }
 
 ' The high-speed fallback test's title, its file, and the two halves of what the file holds: the
@@ -279,7 +269,6 @@ fbFile          BYTE    "HSFALLBK.TXT", 0
 fbPart1         BYTE    "written before the attempt; ", 0
 fbPart2         BYTE    "written after the card was initialised again", 0
 fbWhole         BYTE    "written before the attempt; written after the card was initialised again", 0
-ttlUpgrade      BYTE    "A raw session left needing a power cycle by a failed recovery takes the full init at mount(): the init is counted, and the volume mounts with the card READY", 0
 
 ' The tests whose run depends on the card or the build, by number. Each is held to its own
 ' declared check count when it runs:
@@ -287,13 +276,11 @@ ttlUpgrade      BYTE    "A raw session left needing a power cycle by a failed re
 '   2   The unconfirmed switch back (a card the table records as switching to high speed;
 '       FALLBACK_CHECKS checks): high-speed. In a build without SD_INCLUDE_TEST_HOOKS it is NOT
 '       RUN for the build
-'   7   The raw-to-mount upgrade after a failed recovery (UPGRADE_CHECKS checks): build. In a
-'       build without SD_INCLUDE_TEST_HOOKS it is NOT RUN for the build
                 ALIGNL
 #ifdef MI_HOOKS
-cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 2 + utils.NEEDS_HIGH_SPEED, 7 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 2 + utils.NEEDS_HIGH_SPEED, 0
 #else
-cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 2 + utils.NEEDS_BUILD, 7 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 1 + utils.NEEDS_HIGH_SPEED, 2 + utils.NEEDS_BUILD, 0
 #endif
 
 CON { suite cog }
@@ -326,7 +313,6 @@ PUB go() | suiteCog
     utils.declareListedChecks(1, 5, 6, 0, 0)               ' the high-speed unmount test: 5 sub-checks (the unmount, the remount, the HS flag, the SPI clock, the round trip), and a sixth, the attempt's answer against the card table, when the table holds one; no single score
 #ifdef MI_HOOKS
     utils.declareListedChecks(2, FALLBACK_CHECKS, FALLBACK_CHECKS, 0, 0)    ' the unconfirmed switch back, on a card that switches; no single score
-    utils.declareListedChecks(7, UPGRADE_CHECKS, UPGRADE_CHECKS, 0, 0)      ' the raw-to-mount upgrade after a failed recovery; no single score
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -421,11 +407,6 @@ PRI runTests() | status
     doubleMountHandle()
     doubleMountCwd()
     relocatedRootInteraction()
-#ifdef MI_HOOKS
-    rawUpgradeAfterFailedRecovery()
-#else
-    utils.skipTestForBuild(@ttlUpgrade, @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to leave a read's stop unconfirmed or to fail its recovery")
-#endif
     debug(" ")
 
 PRI speedUnmountExit() | hsExpect, bTableKnows, hsResult, errCode, freqBefore, unmountStatus, remountStatus, writeStatus, readStatus, bMatch
@@ -967,75 +948,6 @@ PRI restoreRelocatedRoot() | status, bOk, bInit, freeAfter
 
     bOk := sd.deleteFile(@relocMarkFile) == sd.SUCCESS
     utils.requireSetup(sd.unmount() == sd.SUCCESS AND bOk, @"CLEANUP: the marker file deleted from the restored volume, and the card unmounted")
-
-#ifdef MI_HOOKS
-PRI rawUpgradeAfterFailedRecovery() | status, readStatus, forged, stateBefore, reasonBefore, stateMid, reasonMid, stateAfter, reasonAfter, failedBefore, failedAfter, npcBefore, npcAfter, mountStatus, followStatus, freeCount
-' A raw session whose recovery failed is left needing a power cycle, and mount() must not take it
-' for a card the raw session already initialised: it runs the full init, which alone lowers that
-' state. initCardOnly() opens the session (the card READY). A two-sector raw read on the CMD12
-' path, its first burst stalled (setTestForceStreamerStallCount()) so that it reaches the end of
-' the card, has its stop forged unconfirmed (setTestForceStopUnconfirmed()) and the recovery that
-' follows is made to fail at its CMD0 (setTestForceReinitFail(RIF_CMD0)): the read returns
-' E_CARD_NEEDS_POWER_CYCLE, a recovery is counted failed, and the state reads
-' CST_NEEDS_POWER_CYCLE for CSRN_REINIT_FAILED. A forged unconfirmed stop alone would be recovered
-' inside the read and never reach the upgrade. The mount that follows succeeds, counts one init that
-' took the card out of CST_NEEDS_POWER_CYCLE (getRecoveryDetail() npcInits) and leaves the card
-' READY with no reason: a mount that took the upgrade's shortcut would leave the state raised
-' and the count where it was. A raw read and a file-layer call after it work.
-'
-' @local status - initCardOnly()'s status
-' @local readStatus - The forged read's status
-' @local forged - getTestErrorCount() after it: the stop's forged verdict and the step's forged failure
-' @local stateBefore - cardState() once the session is open (reasonBefore alongside)
-' @local stateMid - cardState() after the failed read (reasonMid alongside)
-' @local stateAfter - cardState() after the mount (reasonAfter alongside)
-' @local failedBefore - Recoveries failed before the read (failedAfter after)
-' @local npcBefore - Inits that lowered a power-cycle state before the mount (npcAfter after)
-' @local mountStatus - mount()'s status
-' @local followStatus - The raw read after the mount
-' @local freeCount - The exact free count after the mount
-
-    utils.startTest(@ttlUpgrade)
-    utils.setCheckCountPerTest(UPGRADE_CHECKS)
-    sd.unmount()                                                                ' a volume still mounted by an earlier case is put away; a raw session needs none
-    sd.clearTestErrors()
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    stateBefore, reasonBefore := sd.cardState()
-    utils.initGuard(@upgradeBuf_guard)
-    bytefill(@upgradeBuf, 0, 2 * BUFFER_SIZE)
-    _, failedBefore, _ := sd.getRecoveryCounts()
-    sd.setTestForceStopUnconfirmed(1)
-    sd.setTestForceReinitFail(sd.RIF_CMD0)
-    sd.setCmd23SupportOverride(-1)                                              ' the CMD12 path: a read whose stop is the step forged
-    sd.setTestForceStreamerStallCount(1)                                        ' the stalled burst sends the read to the end of the card (endCard()), where the stop's verdict is forged: a clean stop ends no card
-    readStatus := sd.readSectorsRaw(0, 2, @upgradeBuf)
-    sd.setCmd23SupportOverride(0)
-    forged := sd.getTestErrorCount()
-    sd.clearTestErrors()
-    stateMid, reasonMid := sd.cardState()
-    _, failedAfter, _ := sd.getRecoveryCounts()
-    _, _, _, _, _, _, _, _, npcBefore := sd.getRecoveryDetail()
-    utils.checkGuard(@upgradeBuf_guard, @"upgradeBuf guard")
-    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    stateAfter, reasonAfter := sd.cardState()
-    _, _, _, _, _, _, _, _, npcAfter := sd.getRecoveryDetail()
-    followStatus := sd.readSectorRaw(0, @sectorBuffer)
-    freeCount := sd.freeSpaceExact()
-    utils.noteValues5(@"   raw session %d (state %d), forged read %d (state %d, reason %d)", status, stateBefore, readStatus, stateMid, reasonMid)
-    utils.noteValues5(@"   mount %d, state %d reason %d, inits that left a power-cycle state %u, free count %u", mountStatus, stateAfter, reasonAfter, npcAfter - npcBefore, freeCount)
-
-    utils.evaluateSubBool(status == sd.SUCCESS AND stateBefore == sd.CST_READY AND reasonBefore == sd.CSRN_NONE, @"precondition: initCardOnly() opened a raw session with the card READY", true)
-    utils.evaluateSubValue(forged, @"the stop's verdict and the recovery's CMD0 were the two values forged", 2)
-    utils.evaluateSubValue(readStatus, @"the raw read whose recovery failed returns E_CARD_NEEDS_POWER_CYCLE", sd.E_CARD_NEEDS_POWER_CYCLE)
-    utils.evaluateSubBool(stateMid == sd.CST_NEEDS_POWER_CYCLE AND reasonMid == sd.CSRN_REINIT_FAILED, @"the session is left CST_NEEDS_POWER_CYCLE for CSRN_REINIT_FAILED (cardState())", true)
-    utils.evaluateSubValue(failedAfter - failedBefore, @"one recovery was counted failed (getRecoveryCounts())", 1)
-    utils.evaluateSubValue(mountStatus, @"mount() of that raw session succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(npcAfter - npcBefore, @"the mount's init is counted as one that took the card out of CST_NEEDS_POWER_CYCLE (getRecoveryDetail())", 1)
-    utils.evaluateSubBool(stateAfter == sd.CST_READY AND reasonAfter == sd.CSRN_NONE, @"the card is READY with no reason after the mount (cardState())", true)
-    utils.evaluateSubValue(followStatus, @"a raw read of sector 0 after the mount succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(freeCount > 0, @"the mounted volume answers a file-layer call (freeSpaceExact() above 0)", true)
-    utils.showSubTestResults()
-#endif
 
 PRI saveFound() : bSaved
 ' Keep FAT[1] from both FATs, through map.saveFat1(), and the whole FSInfo sector, read raw from

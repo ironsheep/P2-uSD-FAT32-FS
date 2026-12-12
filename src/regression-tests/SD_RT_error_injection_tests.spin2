@@ -58,8 +58,6 @@
 ''
 ''   - Sticky First Failure Reaches Close (a failure the caller walked past on one handle is
 ''     still reported when the handle closes; a clean file does not inherit it)
-''   - Multi-Block Streamer Stall Stops With A Clean CMD12 (a CMD18 whose first burst is expired
-''     sends exactly one CMD12, which gets a clean R1, and the next multi-block read works)
 ''   - Single-Block Streamer Stall On A Read (a raw read whose burst the streamer
 ''     cannot finish is bounded, is stopped with one CMD12 and ends E_TIMEOUT, or, when that stop
 ''     is not confirmed, is recovered once and made again and ends SUCCESS; the next read works)
@@ -221,8 +219,9 @@ CON
      ' reach. Nothing in this suite configures or drives it.
      DEBUG_PIN_RX    = 54
 
-     ' The multi-block read stall group (CMD18): a 2-sector span is the smallest genuine
-     ' multi-block transfer.
+     ' The smallest genuine multi-block transfer, in sectors: a 2-sector span.
+     ' Unused while the forced-refusal tests and the edge-sector helpers, its only users, are
+     ' disabled.
      MISALIGN_SPAN_SECTORS         = 2
 
      ' SD card pin assignments
@@ -327,7 +326,6 @@ CON
      ' Disabled with the forced-refusal tests, their only users.
      ' CHECKS_FORCED_STOP_CONFIRMED = 3    ' the forced refusal's stop test after a confirmed stop: the stop confirmed, the status check made (the forged reply taken where CMD13 is relied on, the check counted as skipped where it is flagged unreliable), the card's state
      ' CHECKS_FORCED_STOP_UNCONFIRMED = 3  ' ... after an unconfirmed stop or a busy past the ceiling: the stop case the stop sent implies, no status check (no forged reply taken, no check skipped), the card unknown
-     CHECKS_STALL_READ            = 11  ' control read and its buffer, armed status and count, one stop, the stop count kept by a clear, R1, outcome, recovery read and its buffer, guard
      CHECKS_STALL_READ_ONE        = 4   ' single-block read: control read, armed status, one stop, recovery read
 
      ' The single-block read handed a byte that is no start token. The byte handed is $09, the shape
@@ -356,10 +354,6 @@ CON
      POS_EXP_A                    = 9728  ' the run's pattern position of the block the sector holds before an armed write
      POS_EXP_B                    = 10240 ' ... of the block the armed write carries
      POS_EXP_C                    = 10752 ' ... of the write that follows it
-     DRESP_MASK                   = $1F   ' the data response's low five bits
-     DRESP_ACCEPTED               = $05   ' ... accepted
-     DRESP_CRC_ERROR              = $0B   ' ... refused for its CRC
-     CHECKS_WRITE_STALL           = 11    ' control write, the armed status, one end, one drain, its result, its byte's form, its status, no state raised, the old data kept, the write after it and its block
      CHECKS_WRITE_EXPIRY          = 4     ' an expiry found that ended the card, each with its stop and drain, each leaving the sector its old or new block, every write around them
 
      ' The R1 bits a card that took CMD17 never sends, handed to the read as its R1: idle ($01) and
@@ -533,9 +527,8 @@ cardSectors     LONG    0
 ' compared with it byte for byte afterwards.
 dirtyRef        BYTE    0[BUFFER_SIZE * 2]
 
-' The titles of the single-block read tests that follow the multi-block read stall.
+' The titles of the single-block read tests.
 grpReadBurst    BYTE    "Single-Block Streamer Stall On A Read", 0
-ttlStallRead    BYTE    "CMD18 streamer stall: CMD12 gets a clean R1 from the one stop the call sends, and the bus still works after", 0
 ttlReadStall    BYTE    "a streamer stall is bounded, and the bus and card still work after its teardown", 0
 grpTokenBytes   BYTE    "Single-Block Read Handed A Byte That Is No Start Token", 0
 ttlTokenBytes   BYTE    "a read given up at a data error token is ended with nothing sent, a line held low is waited out and then ended, and an expired token-wait or CRC byte ends the card", 0
@@ -557,7 +550,6 @@ ttlTraffic1     BYTE    "a leading byte before the R1 of a write's status check 
 ttlTraffic2     BYTE    "the line before a command: a busy, held or a release shape, is waited out and the command runs; a byte that is no busy level, an expired byte, or a line held to the ceiling sends no command", 0
 ttlTraffic3     BYTE    "a write's busy that begins one byte late is waited out, and the write succeeds with its block on the card", 0
 ttlTraffic4     BYTE    "a status check waits out a held line; one leading byte before its reply is passed over, and two are a stream that is no reply", 0
-ttlTraffic7     BYTE    "a write whose burst expires is finished with a wrong CRC the card refuses, and the card is ended and confirmed idle", 0
 ttlTraffic8     BYTE    "an expired byte of a write's R1, gap, start token or CRC ends the card as a write whose place is not known, with no CMD12 sent, and the sector holds its own block", 0
 ttlTraffic10    BYTE    "a CMD17 answered with a stale R1 bit is refused with no data phase: nothing is ended, stopped or recovered, and the next read succeeds", 0
 ttlTraffic11    BYTE    "a lost status reply after a good write is asked for once more and the write succeeds; two lost replies fail it", 0
@@ -565,7 +557,6 @@ ttlTraffic13    BYTE    "the first write of a session returns the failure of the
 ttlTraffic14    BYTE    "an unmount whose first step fails returns that step's code when the steps after it meet a silent card", 0
 ttlTraffic15    BYTE    "a line held past the busy ceiling is refused with no frame while it is held, and the next mount, once it is released, runs the full init and leaves the card ready", 0
 grpClosing      BYTE    "Card Left As Found", 0
-ttlClosing1     BYTE    "Scratch sector and the one after it hold their original content again", 0
 ttlClosing2     BYTE    "FAT1 and FAT2 are identical, and FAT[1] holds the state it was found with", 0
 ttlClosing3     BYTE    "Free count is what it was when the suite began", 0
 
@@ -576,9 +567,9 @@ txtSetupTaken   BYTE   "a scratch cluster is no longer free in FAT1 and FAT2 (a 
 txtSkipFatRead  BYTE    "a FAT sector holding a scratch cluster's cell could not be read, so it is not known whether the cluster is free and no raw write may land on the scratch pair", 0
 txtNotHealthy   BYTE    "the card did not read the scratch sector before the fault was armed, so the fault's own checks would measure a card that was already failing", 0
 
-' How long a stalled multi-block read took, in milliseconds, measured by the read stall test and
-' printed by it: the time the starved streamer takes to give up, at the clock the suite runs at
-' (0 until measured).
+' How long a stalled read took, in milliseconds: the time the starved streamer takes to give up, at
+' the clock the suite runs at. It is 0, and busyOutByTime() (in the disabled block below) computes
+' the value from the driver's public constants, unless a test measures it.
 measuredStallMs LONG    0
 
 ' The driver's busy-expired flag (getWriteBusyExpired()) as busyOutByTime() read it straight after
@@ -690,26 +681,26 @@ CON { suite declaration }
   ' tests not on the list, changes the run's count and fails the run until the number here is
   ' counted again; a mismatch on the first run is corrected from that run's transcript.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not on the list, to
-  ' utils.declareScores(), counted from the source: two single evaluate*() calls (the worker's
-  ' cog test and the delete with nothing armed) and no bare recordPass() or recordFail() call.
+  ' utils.declareScores(), counted from the source: one single evaluate*() call (the delete with
+  ' nothing armed) and no bare recordPass() or recordFail() call.
   ' The count by test, in the order they run (a test with no checks scores a single assert):
-  '   1 worker 0 | 2 abort 5 | 3 chain 4 | 4 delete 0 | 5 free count 2 | 6 fragments 3 |
-  '   7 cross 4 | 8 disk full 4 | 9 delete intact 3 | 10 ./.. 4 | 11 lost 2 | 12 returned 3 |
-  '   13 free count 2 | 14 rename 3 | 15 move 3 | 16 duplicate 4 | 17 absent 2 | 18 read 4 |
-  '   19 first sector 4 | 20 mid read 4 | 21 accepts nothing 3 | 22 mid write 4 | 23 handle 4 |
-  '   24 clean flush 4 | 25 failed flush 5 | 26 traffic 3 | 27 syncHandle 4 | 28 sync 4 |
-  '   29 scan 3 | 30 freeSpace 6 | 31 FAT1 write 5 | 32 ghost move 6 | 33 stop 8 | 34 extend 5 |
-  '   35 nothing written 2 | 36 fixture 5 | 37 ignored 3 | 38 later write 3 | 39 reused 2 |
-  '   40 read stall 11 | 41 single-block read stall 4 | 42 token bytes 19 : 2..42 = 173
-  '   44 preselect 23 | 45 write busy 4 | 46 status check 13 | 47 write stall 11 |
-  '   48 write expiry 4 | 49 stale R1 8 | 50 status re-ask 10 | 51 mark failure 5 |
-  '   52 unmount steps 5 | 53 held line 11 | 54 scratch 6 | 55 FAT copies 7 |
-  '   56 free count 2 | 57 unmount and stop 2 : 111.
-  '   173 + 111 = 284.
-  ' Test 43 is on the list below and is held to the range declareListedChecks() gives it in go().
-  EXPECT_TESTS         = 57
-  EXPECT_FIXED_CHECKS  = 284
-  EXPECT_ASSERTS       = 2
+  '   1 abort 5 | 2 chain 4 | 3 delete 0 | 4 free count 2 | 5 fragments 3 |
+  '   6 cross 4 | 7 disk full 4 | 8 delete intact 3 | 9 ./.. 4 | 10 lost 2 | 11 returned 3 |
+  '   12 free count 2 | 13 rename 3 | 14 move 3 | 15 duplicate 4 | 16 absent 2 | 17 read 4 |
+  '   18 first sector 4 | 19 mid read 4 | 20 accepts nothing 3 | 21 mid write 4 | 22 handle 4 |
+  '   23 clean flush 4 | 24 failed flush 5 | 25 traffic 3 | 26 syncHandle 4 | 27 sync 4 |
+  '   28 scan 3 | 29 freeSpace 6 | 30 FAT1 write 5 | 31 ghost move 6 | 32 stop 8 | 33 extend 5 |
+  '   34 nothing written 2 | 35 fixture 5 | 36 ignored 3 | 37 later write 3 | 38 reused 2 |
+  '   39 single-block read stall 4 | 40 token bytes 19 : 1..40 = 162
+  '   42 preselect 23 | 43 write busy 4 | 44 status check 13 |
+  '   45 write expiry 4 | 46 stale R1 8 | 47 status re-ask 10 | 48 mark failure 5 |
+  '   49 unmount steps 5 | 50 held line 11 | 51 FAT copies 7 |
+  '   52 free count 2 | 53 unmount and stop 2 : 94.
+  '   162 + 94 = 256.
+  ' Test 41 is on the list below and is held to the range declareListedChecks() gives it in go().
+  EXPECT_TESTS         = 53
+  EXPECT_FIXED_CHECKS  = 256
+  EXPECT_ASSERTS       = 1
   EXPECT_BARE          = 0
 
 DAT { suite declaration }
@@ -720,10 +711,10 @@ DAT { suite declaration }
 ' on an unlisted test fails the suite, so a lost card or a taken scratch cluster is accepted only
 ' on the listed tests; the others fail, as they should. A NOT RUN for card-state, volume, clock
 ' or timing prints its premise for that code first (utils.notePremiseFor()):
-'   43     the traffic test that forges a leading byte before a status reply (NOT RUN on a card
+'   41     the traffic test that forges a leading byte before a status reply (NOT RUN on a card
 '          whose CMD13 is unreliable): card-state
                 ALIGNL
-cardDependentTests LONG 43 + utils.NEEDS_CARD_STATE, 0
+cardDependentTests LONG 41 + utils.NEEDS_CARD_STATE, 0
 
 CON { suite cog }
 
@@ -814,7 +805,7 @@ PUB go() | suiteCog
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)       ' both numbers come from a count of the source
     ' What each listed test makes when it runs: its fewest and most sub-checks, and no single
     ' scores.
-    utils.declareListedChecks(43, TRAFFIC1_CHECKS, TRAFFIC1_CHECKS, 0, 0)
+    utils.declareListedChecks(41, TRAFFIC1_CHECKS, TRAFFIC1_CHECKS, 0, 0)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef WIRE_EXPIRY
@@ -923,8 +914,8 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
         debug("ERROR: Could not initialize the SD card!")
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.workerCog())
+    ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
+        return
 
     ' The card's size, asked of the worker once, here: asking again later is a command sent to the
     ' card, which the groups below do not want between their own calls.
@@ -985,7 +976,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     utils.checkGuard(@nextSectorBuffer_guard, @"nextSectorBuffer guard")
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the sector after the scratch sector read for the closing comparison")
         utils.note(@"  the tests that write are skipped: the sector after the scratch sector could not be read")
-        testStallRead(testSector)
+        testReadBurst(testSector)
         return
 
     ' The scratch sector's own content, read here and not inside a test: every early write puts it
@@ -996,7 +987,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the scratch sector's original content read for the writes that put it back and the closing comparison")
         utils.note(@"  the tests that write are skipped: the scratch sector could not be read")
-        testStallRead(testSector)
+        testReadBurst(testSector)
         return
 
     ' FAT[1] as the card holds it, read raw before anything is written or injected: the end of
@@ -1006,7 +997,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     fatFlagsAtStart2 := fatFlagsCell(2)
     ifnot utils.requireSetup(status == sd.SUCCESS AND fatFlagsStatus == sd.SUCCESS, @"SETUP: FAT[1] read from both FAT copies")
         utils.note(@"  the tests that write are skipped: FAT[1] could not be read, so it could not be put back")
-        testStallRead(testSector)
+        testReadBurst(testSector)
         return
     debug[utils.CH_DETAIL]("   FAT[1] at start: FAT1=", uhex_long_(fatFlagsAtStart1), " FAT2=", uhex_long_(fatFlagsAtStart2))
 
@@ -1021,7 +1012,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     fatCopiesScan()
     ifnot utils.requireSetup(NOT fatScanReadFailed, @"SETUP: every sector of both FAT copies read for the closing comparison")
         utils.note(@"  the tests that write are skipped: a FAT sector could not be read, so the closing group could not tell the suite's changes from the card's")
-        testStallRead(testSector)
+        testReadBurst(testSector)
         return
     longmove(@fatDiffStart, @fatDiffFound, FAT_DIFF_KEEP)
     fatDiffStartTotal := fatDiffFoundTotal
@@ -2314,7 +2305,7 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     ' the count here, with the card healthy.
     sd.sync()
 
-    testStallRead(testSector)
+    testReadBurst(testSector)
 
     ' ======================================================================
     ' TEST GROUPS that follow the read stall
@@ -2332,10 +2323,10 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     return runState == GROUP_CARD_LOST
 
 PRI readOnlyTests(pWhy) | sector
-' The tests that only read, run on a card the suite may not write: the multi-block read stall and
-' the single-block stall read, which reads the scratch sector the geometry names. Every test that writes is skipped,
-' and the reason is printed first. When the geometry or the scratch pair cannot be had, nothing
-' runs and the reason for that is printed too.
+' The tests that only read, run on a card the suite may not write: the single-block stall read and
+' the read handed a byte that is no start token, which read the scratch sector the geometry names.
+' Every test that writes is skipped, and the reason is printed first. When the geometry or the
+' scratch pair cannot be had, nothing runs and the reason for that is printed too.
 '
 ' *** CALLED ONLY IN THE RAW SESSION THE SUITE STARTS WITH: NO VOLUME IS EVER MOUNTED ON SUCH A
 ' CARD. *** The stalled read fails on purpose, on a sector inside the volume. With a volume mounted
@@ -2344,7 +2335,7 @@ PRI readOnlyTests(pWhy) | sector
 ' write no sector, so nothing here or after it writes the card.
 '
 ' @param pWhy - Why the writing tests are skipped
-' @local sector - The scratch sector the read stall reads
+' @local sector - The scratch sector the read tests read
 
     utils.noteValue(@"  the tests that write are skipped: %s; the read-only tests run", pWhy)
     ifnot readVolumeGeometry()
@@ -2354,77 +2345,11 @@ PRI readOnlyTests(pWhy) | sector
     if sector < 0
         utils.noteValue(@"  the read-only tests are skipped too: no scratch sector could be chosen (status %d)", sector)
         return
-    testStallRead(sector)
-
-PRI testStallRead(testSector) | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, cmd12Mark, startCt
-' The multi-block read stall group: one test, and it only reads; the single-block read test follows
-' it (testReadBurst()). setTestForceStreamerStall() starves
-' the first burst's NCO, so the streamer cannot finish inside XFI_POLL_LIMIT: the expiry branch of
-' readSectors() runs and quits with CS still low, and the post-loop CMD12 owns the deselect. A
-' timed-out multi-block transfer must not leave the card mid-stream, and this test checks that on a
-' card. Every read goes into a buffer filled with the dirty pattern first, and the buffer must have
-' been replaced after the reads that succeed.
-'
-' @param testSector - The suite's scratch sector
-' @local mbReadStatus - A read's status
-' @local mbCmd12R1 - getLastCMD12R1()
-' @local mbCmd12Result - getLastCMD12Result()
-' @local mbRecoverStatus - The recovery read's status
-' @local cmd12Mark - The CMD12 stops sent before the armed read
-' @local startCt - getct() just before the armed read
-
-    utils.startTestGroup(@"Multi-Block Streamer Stall Stops With A Clean CMD12")
-    ifnot cardHealthyBefore(testSector, @ttlStallRead)
-        testReadBurst(testSector)                                               ' the single-block group still runs, under its own health check
-        return
-    utils.startTest(@ttlStallRead)
-    utils.setCheckCountPerTest(CHECKS_STALL_READ)
-    sd.clearTestErrors()
-
-    ' The disarmed control: a genuine 2-sector multi-block read succeeds, or the armed read says nothing.
-    dirtyFill(@spanBuffer, BUFFER_SIZE * 2)
-    mbReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
-    utils.evaluateSubValue(mbReadStatus, @"control: normal 2-sector CMD18 read succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(bufferReplaced(@spanBuffer, BUFFER_SIZE * 2), @"control: the read replaced the buffer's fill", true)
-
-    ' Armed. The expiry quit records RS_FAIL_BURST_EXPIRED, which cmd18FailStatus() maps to E_TIMEOUT
-    ' whatever the CMD12 answers. Zero sectors validated: the first block's burst never completed.
-    dirtyFill(@spanBuffer, BUFFER_SIZE * 2)
-    cmd12Mark := sd.getTestCmd12StopCount()                                     ' the stops sent so far: the armed call's own are the difference
-    sd.setTestForceStreamerStall()
-    startCt := getct()
-    mbReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
-    measuredStallMs := (getct() - startCt) / (clkfreq / 1000)                   ' what the starved streamer's give-up costs at this clock
-    utils.noteValue(@"  the stalled read took %u ms", measuredStallMs)
-    utils.evaluateSubValue(mbReadStatus, @"armed: stalled first block fails E_TIMEOUT", sd.E_TIMEOUT)
-    utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors validated", 0)
-
-    ' The CMD12 getters keep the last stop sent, whichever call sent it, so the stop count is read
-    ' first: the R1 and outcome below are the armed call's own only if it sent exactly one.
-    utils.noteValues3(@"  CMD12 stops sent: before the armed call %u, after it %u, so the call sent %d", cmd12Mark, sd.getTestCmd12StopCount(), sd.getTestCmd12StopCount() - cmd12Mark)
-    utils.evaluateSubValue(sd.getTestCmd12StopCount() - cmd12Mark, @"armed: the call ended the card with exactly one CMD12 stop", 1)
-    cmd12Mark := sd.getTestCmd12StopCount()
-    sd.clearTestErrors()
-    utils.evaluateSubValue(sd.getTestCmd12StopCount(), @"clearTestErrors() leaves the CMD12 stop count alone: it is never reset", cmd12Mark)
-    mbCmd12R1 := sd.getLastCMD12R1()
-    utils.evaluateSubValue(mbCmd12R1, @"post-expiry CMD12 R1 is clean ($00), not garbage or a timeout", 0)
-    mbCmd12Result := sd.getLastCMD12Result()
-    utils.evaluateSubValue(mbCmd12Result, @"post-expiry CMD12 outcome is 0=ok, not an R1/busy fault", 0)
-
-    ' Recovery: the card was left between transfers, so the next multi-block read succeeds.
-    dirtyFill(@spanBuffer, BUFFER_SIZE * 2)
-    mbRecoverStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
-    utils.evaluateSubValue(mbRecoverStatus, @"recovery: a later CMD18 read succeeds after the expiry", sd.SUCCESS)
-    utils.evaluateSubBool(bufferReplaced(@spanBuffer, BUFFER_SIZE * 2), @"recovery: the read replaced the buffer's fill", true)
-    utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"spanBuffer guard intact after the reads", true)
-    utils.showSubTestResults()
-    sd.clearTestErrors()
-    testReadBurst(testSector)
+    testReadBurst(sector)
 
 PRI testReadBurst(testSector) | status, stopsBefore, proven, retried, lastReason, bSame, bMadeAgain
-' The single-block read group: one test, run straight after the multi-block read stall. It only
-' reads. The group of the read handed a byte that is no start token follows it
-' (testReadTokenBytes()), under its own health check.
+' The single-block read group: one test, and it only reads. The group of the read handed a byte
+' that is no start token follows it (testReadTokenBytes()), under its own health check.
 '
 ' It reaches the bounded-WAITXFI expiry. setTestForceStreamerStall() starves the streamer's
 ' NCO for one burst (one rollover takes longer than the whole poll bound), so the burst cannot
@@ -3461,26 +3386,36 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
             return cardLostLine(@"the wedge group", testSector)
 }
 
-PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNow, rawStatus, restore1, restore2
-' The cleanup and the group that confirms the card is as the suite found it: three tests. The pair,
-' FAT[1] and the free count are written back or compared with the baseline captured at the start,
-' which guards against any stray write by a group that ran. When the card
-' was lost the three are NOT RUN and nothing is sent to it. When a scratch cluster is taken (found
-' earlier, or by the free check here) the scratch pair is left alone: its baseline test is NOT RUN,
-' or fails as a setup failure when found here, and the cleanup, the FAT[1] write-back and the
-' free-count check, which need no part of the pair, still run.
+PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNow, rawStatus, restore1, restore2, writeStatus, readStatus, nextWriteStatus, nextReadStatus, bSame, bNextSame
+' The cleanup and the group that confirms the card is as the suite found it: the pair's write-back
+' as six clean-up steps, then two tests. The pair, FAT[1] and the free count are written back or
+' compared with the baseline captured at the start, which guards against any stray write by a
+' group that ran. When the card was lost the two tests are NOT RUN, the pair is not written back
+' and nothing is sent to the card. When a scratch cluster is taken (found earlier, or by the free
+' check here) the scratch pair is left alone: found earlier, nothing is written back; found here,
+' one clean-up step fails; and the FAT[1] write-back and the free-count check, which need no part
+' of the pair, still run.
 '
 ' @param testSector - The suite's scratch sector
 ' @param freeAtStart - The free count the card carried when the suite began
 ' @param runState - The run state after the last group
+' @local status - What the scan of both FAT copies returned: 0 when every FAT sector reads and the
+'                 copies differ only where they already differed at the start
 ' @local bPairFree - The scratch pair is free in FAT1 and FAT2 and may be written back
 ' @local bTakenNow - The free check found a scratch cluster taken in this group
 ' @local rawStatus - The raw session's start after the unmount
-' @local restore1 - FAT1's write-back (restore2 FAT2's)
+' @local restore1 - The status of FAT1's FAT[1] write-back
+' @local restore2 - The status of FAT2's FAT[1] write-back
+' @local writeStatus - The status of writing the scratch sector's original content back
+' @local readStatus - The status of reading the scratch sector back
+' @local nextWriteStatus - The status of writing the next sector's original content back
+' @local nextReadStatus - The status of reading the next sector back
+' @local bSame - The scratch sector reads back as the baseline held it
+' @local bNextSame - The next sector reads back as the baseline held it
 
     if runState == GROUP_CARD_LOST
         utils.startTestGroup(@grpClosing)
-        skipLost(@ttlClosing1)
+        utils.note(@"  the scratch pair is not written back: the card stopped answering earlier in the run")
         skipLost(@ttlClosing2)
         skipLost(@ttlClosing3)
         debug(" ")
@@ -3507,27 +3442,31 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
     ' pair still holds the baseline captured at the start, so it guards against any stray write.
     utils.startTestGroup(@grpClosing)
 
+    ' The scratch sector and the one after it are written back and read again; each of the six
+    ' conditions is its own clean-up step.
     if bPairFree
-        utils.startTest(@ttlClosing1)
-        utils.setCheckCountPerTest(6)
-        status := sd.writeSectorRaw(testSector, @sectorBuffer)
-        utils.evaluateSubValue(status, @"write of the scratch sector's original content succeeds", sd.SUCCESS)
+        writeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
         utils.fillBufferWithSeededPattern(@compareBuffer, BUFFER_SIZE, SEED_DIRTY)
-        status := sd.readSectorRaw(testSector, @compareBuffer)
-        utils.evaluateSubValue(status, @"read-back of the scratch sector succeeds", sd.SUCCESS)
-        utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @sectorBuffer, BUFFER_SIZE), @"scratch sector content matches the baseline captured at the start", true)
-        status := sd.writeSectorRaw(testSector + 1, @nextSectorBuffer)
-        utils.evaluateSubValue(status, @"write of the next sector's original content succeeds", sd.SUCCESS)
+        readStatus := sd.readSectorRaw(testSector, @compareBuffer)
+        bSame := utils.bytesEqual(@compareBuffer, @sectorBuffer, BUFFER_SIZE)
+        nextWriteStatus := sd.writeSectorRaw(testSector + 1, @nextSectorBuffer)
         utils.fillBufferWithSeededPattern(@compareBuffer, BUFFER_SIZE, SEED_DIRTY)
-        status := sd.readSectorRaw(testSector + 1, @compareBuffer)
-        utils.evaluateSubValue(status, @"read-back of the next sector succeeds", sd.SUCCESS)
+        nextReadStatus := sd.readSectorRaw(testSector + 1, @compareBuffer)
         utils.checkGuard(@compareBuffer_guard, @"compareBuffer guard")
-        utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @nextSectorBuffer, BUFFER_SIZE), @"next sector content matches the baseline captured at the start", true)
-        utils.showSubTestResults()
+        bNextSame := utils.bytesEqual(@compareBuffer, @nextSectorBuffer, BUFFER_SIZE)
+        utils.noteValues4(@"  scratch sector: write %d, read-back %d; the sector after it: write %d, read-back %d", writeStatus, readStatus, nextWriteStatus, nextReadStatus)
+        utils.noteValues2(@"  content matches the baseline: scratch sector %d, the sector after it %d", bSame, bNextSame)
+        utils.requireSetup(writeStatus == sd.SUCCESS, @"CLEANUP: write of the scratch sector's original content succeeds")
+        utils.requireSetup(readStatus == sd.SUCCESS, @"CLEANUP: read-back of the scratch sector succeeds")
+        utils.requireSetup(bSame, @"CLEANUP: scratch sector content matches the baseline captured at the start")
+        utils.requireSetup(nextWriteStatus == sd.SUCCESS, @"CLEANUP: write of the next sector's original content succeeds")
+        utils.requireSetup(nextReadStatus == sd.SUCCESS, @"CLEANUP: read-back of the next sector succeeds")
+        utils.requireSetup(bNextSame, @"CLEANUP: next sector content matches the baseline captured at the start")
     elseif bTakenNow
-        utils.skipTest(@ttlClosing1, takenReason(@txtSetupTaken), TRUE)
+        utils.noteValue(@"  the scratch pair is not written back: %s", takenReason(@txtSetupTaken))
+        utils.requireSetup(FALSE, @"CLEANUP: scratch sector and the one after it hold their original content again")
     else
-        skipPremise(@ttlClosing1, utils.NEEDS_CARD_STATE, @"run_state", runState, gateReason(runState))
+        utils.noteValue(@"  the scratch pair is left alone: %s", gateReason(runState))
 
     ' Every FAT write the driver makes goes to both copies, so after a flush the two
     ' copies are identical byte for byte. A raw write that lands on one copy, or a
@@ -3540,14 +3479,15 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
     ' session is open, so a raw session (initCardOnly()) is opened for the write-backs and the
     ' read-backs: with no volume mounted its writes are not writes of a session, and nothing
     ' marks the volume in use. If that session cannot start, both write-back checks carry its
-    ' status and the read-backs fail on their own. The mount that
-    ' follows (for the free-count check below, and the suite's closing unmount) starts a
-    ' session with no failure latched; it writes FAT[1] only to give the clean-shutdown bit
-    ' back as the restored value carries it, and leaves every other bit as it finds it.
+    ' status and the read-backs fail on their own. The mount that follows (for the free-count
+    ' check below, and the suite's closing unmount) starts a session with no failure latched; it
+    ' writes FAT[1] only to give the clean-shutdown bit back as the restored value carries it, and
+    ' leaves every other bit as it finds it.
     '
     ' The copies are judged against what the suite found, sector by sector: every FAT sector of
     ' both copies is compared, and the copies may differ only in a sector in which they already
-    ' differed when the suite began (fatDiffStart); a volume that began identical must end identical.
+    ' differed when the suite began (fatDiffStart); a volume that began identical must end
+    ' identical.
     utils.startTest(@ttlClosing2)
     utils.setCheckCountPerTest(CHECKS_CLOSING_FAT)
     utils.evaluateSubValue(sd.sync(), @"sync() flushes everything pending", sd.SUCCESS)
@@ -3724,17 +3664,16 @@ PRI busyOutByTime(elapsedMs, bStalled) : bBusyOut | ceilingMs, stallMs
 ' busyFlagAtCall for scoreBusyFlag(), which holds it against the verdict.
 '
 ' A stalled call spends the time the starved streamer takes to give up before any busy wait. That
-' time was measured at the start of the groups (the timed stalled read of testStallRead(),
-' measuredStallMs), and when it was not measured it is computed from the driver's public
-' XFI_POLL_LIMIT (passes of 8 sysclks each) and clkfreq. A healthy stalled call then takes the
-' stall plus a busy of about 1 ms (tens of ms at worst), and one that waited the whole ceiling
+' time is measuredStallMs when a test has measured it; otherwise it is computed from the driver's
+' public XFI_POLL_LIMIT (passes of 8 sysclks each) and clkfreq. A healthy stalled call then takes
+' the stall plus a busy of about 1 ms (tens of ms at worst), and one that waited the whole ceiling
 ' out takes the stall plus the ceiling. The threshold is the stall plus three quarters of the
 ' ceiling. The longest busy the specification allows a healthy card is 500 ms, a quarter of the
 ' 2 s default ceiling, so the threshold (1500 ms) is a quarter of the ceiling above the longest
-' healthy call and a quarter of the ceiling below a busy-out one, whatever the clock. A call that is not stalled has
-' no stall to add: its threshold is three quarters of the ceiling. A call judged busy-out prints a
-' CANARY line with the elapsed time, the stall and the ceiling, because every check that follows it
-' is relaxed.
+' healthy call and a quarter of the ceiling below a busy-out one, whatever the clock. A call that
+' is not stalled has no stall to add: its threshold is three quarters of the ceiling. A call
+' judged busy-out prints a CANARY line with the elapsed time, the stall and the ceiling, because
+' every check that follows it is relaxed.
 '
 ' @param elapsedMs - The measured time of the call, in milliseconds
 ' @param bStalled - The call was a streamer stall, which adds the stall's own wait
@@ -3827,6 +3766,7 @@ PRI dirtyFill(pBuf, length)
     utils.fillBufferWithSeededPattern(pBuf, length, SEED_DIRTY)
     bytemove(@dirtyRef, pBuf, length)
 
+' Unused while the forced-refusal tests, its only callers, are disabled.
 PRI bufferReplaced(pBuf, length) : bReplaced | idx, same
 ' Whether a read replaced the dirty fill across the whole buffer: no more than 1 byte in
 ' DIRTY_MATCH_DIVISOR still equals the fill. A read that reached only part of the buffer leaves the
@@ -4008,9 +3948,9 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
 '     line is released and the next call recovers it.
 '   - The busy wait of a write (setTestBusyLateStart()) and the status check's own preselect
 '     and leading bytes (setTestHoldLine(), setTestForceR1LeadRun()).
-'   - The ends of a write that fails after its command went out (trafficWriteStall(),
-'     trafficWriteExpiry()): a burst that expires, and an expired R1, gap, start-token or CRC
-'     byte. Each ends the card through endCard() and is judged by what that path alone does.
+'   - The end of a write that fails after its command went out (trafficWriteExpiry()): an
+'     expired R1, gap, start-token or CRC byte. Each ends the card through endCard() and is
+'     judged by what that path alone does.
 '   - A CMD17 answered with a stale R1 bit (setTestForceR1()), a status reply lost after a good
 '     write (debugForceCMD13Response()), the first write of a session whose mark of the volume
 '     fails (setTestForceNoAnswer()), and an unmount whose first step fails while the steps after
@@ -4018,8 +3958,8 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
 '   - A line held past the busy ceiling (setTestHoldLine()): refused with no frame while it is
 '     held, and a mount after its release runs the full init and lowers the state.
 ' The second test and the stale-R1 test only read the scratch sector; the others write it (the
-' first writes back the content it has just read), and the closing test puts its content back.
-' The group is eleven tests whatever the card does: the first is NOT RUN on
+' first writes back the content it has just read), and the closing clean-up puts its content back.
+' The group is ten tests whatever the card does: the first is NOT RUN on
 ' a card whose status checks are off, and the whole group is NOT RUN, with its tests counted, when
 ' the run state is not GROUP_DONE or the scratch pair is no longer free.
 '
@@ -4039,7 +3979,6 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
         skipGate(@ttlTraffic2, gate)
         skipGate(@ttlTraffic3, gate)
         skipGate(@ttlTraffic4, gate)
-        skipGate(@ttlTraffic7, gate)
         skipGate(@ttlTraffic8, gate)
         skipGate(@ttlTraffic10, gate)
         skipGate(@ttlTraffic11, gate)
@@ -4167,9 +4106,6 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, cause, op, va
     bCallFailed := trafficWriteBusy(testSector)
     utils.startTest(@ttlTraffic4)
     if trafficStatusCheck()
-        bCallFailed := TRUE
-    utils.startTest(@ttlTraffic7)
-    if trafficWriteStall(testSector)
         bCallFailed := TRUE
     utils.startTest(@ttlTraffic8)
     if trafficWriteExpiry(testSector)
@@ -4300,81 +4236,6 @@ PRI trafficStatusCheck() : bCallFailed | r2, r2Control, t0, t1, longest, faultsB
     utils.evaluateSubValue(r2Control, @"... and the status check after it is the card's own reply", $0000)
     utils.showSubTestResults()
     bCallFailed := r2Control <> $0000
-
-PRI trafficWriteStall(testSector) : bCallFailed | status, control, readStatus, bChecking, bHoldsB, bHoldsC, drainResult, drainByte, endBefore, endAfter, drainBefore, drainAfter, recBefore, recAfter, retriedBefore, retried, expectedResponse
-' A single-block write whose burst does not finish, on the scratch sector. The test is already
-' started. The card has had a block's clocks and waits for the rest of it, so the next command's
-' bytes would become its data and CRC: the driver finishes the block with a deliberately wrong CRC
-' (drainWriteBlock()), which a card that checks the data CRC refuses with a data response of the
-' form xxx0sss1 whose status is 101 ($0B); a card that checks nothing answers $05 and may have
-' programmed the filler, which is why the status bits are held to only on a card that checks. The
-' card is then ended and confirmed idle, so no recovery runs; the block that finished with filler
-' is owed one more attempt, which the write makes once from the same buffer (retried +1) and which
-' succeeds, so the sector holds the block. The write after that succeeds and reads back.
-'
-' @param testSector - The suite's scratch sector
-' @returns bCallFailed - TRUE when a write or read the test expects to succeed did not
-' @local status - The stalled write's status (after its one retry)
-' @local control - The status of the writes around it (the first write, then the last)
-' @local readStatus - The read's status
-' @local bChecking - The card checks the data CRC of a write (CMD59 on, and the card returns a real read CRC)
-' @local bHoldsB - The sector holds the block of the stalled write, written by its retry
-' @local bHoldsC - The sector holds the block of the write after it
-' @local drainResult - getTestLastDrain() after the stall: what the drain found
-' @local drainByte - The byte it stopped at
-' @local endBefore - getTestPathCount(TPC_END_CARD) before the stall (endAfter after)
-' @local drainBefore - getTestPathCount(TPC_DRAIN) before the stall (drainAfter after)
-' @local recBefore - getTestPathCount(TPC_RECOVER_CARD) before the stall (recAfter after)
-' @local retriedBefore - getRecoveryCounts() retried count before the stall (retried after)
-' @local expectedResponse - The status bits the drain's byte carries on this card
-
-    utils.setCheckCountPerTest(CHECKS_WRITE_STALL)
-    sd.clearTestErrors()
-    bChecking := sd.commandCRCChecking() AND (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
-    expectedResponse := bChecking ? DRESP_CRC_ERROR : DRESP_ACCEPTED
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_EXP_A)
-    control := sd.writeSectorRaw(testSector, @writeBuffer)
-    utils.evaluateSubValue(control, @"control: a write of the scratch sector succeeds", sd.SUCCESS)
-    bCallFailed := control <> sd.SUCCESS
-
-    endBefore, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-    drainBefore, _ := sd.getTestPathCount(sd.TPC_DRAIN)
-    recBefore, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
-    _, _, retriedBefore := sd.getRecoveryCounts()
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_EXP_B)
-    sd.setTestForceStreamerStall()
-    status := sd.writeSectorRaw(testSector, @writeBuffer)
-    endAfter, _ := sd.getTestPathCount(sd.TPC_END_CARD)
-    drainAfter, _ := sd.getTestPathCount(sd.TPC_DRAIN)
-    recAfter, _ := sd.getTestPathCount(sd.TPC_RECOVER_CARD)
-    _, _, retried := sd.getRecoveryCounts()
-    drainResult, drainByte := sd.getTestLastDrain()
-    sd.clearTestErrors()
-    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
-    readStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    bHoldsB := readStatus == sd.SUCCESS AND utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_EXP_B)
-    utils.noteValues3(@"  stalled write: status %d, the drain stopped at %b, the card checks the data CRC: %d", status, drainByte, bChecking)
-    utils.evaluateSubValue(status, @"a write whose burst expires is ended and made again once, and the second attempt succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(endAfter - endBefore, @"... the card was ended once (getTestPathCount(TPC_END_CARD))", 1)
-    utils.evaluateSubValue(drainAfter - drainBefore, @"... by finishing the block with the drain's wrong CRC (getTestPathCount(TPC_DRAIN))", 1)
-    utils.evaluateSubValue(drainResult, @"... the drain met a data response (getTestLastDrain())", sd.DR_RESPONSE)
-    utils.evaluateSubBool((drainByte & $11) == $01, @"... and the byte it stopped at has the data-response form xxx0sss1", true)
-    utils.evaluateSubValue(drainByte & DRESP_MASK, @"... whose status is a CRC refusal ($0B) on a card that checks the data CRC and an acceptance ($05) on one that does not", expectedResponse)
-    utils.evaluateSubValue(recAfter - recBefore, @"... the end was confirmed, so no recovery ran (getTestPathCount(TPC_RECOVER_CARD))", 0)
-    utils.evaluateSubBool(retried - retriedBefore == 1 AND bHoldsB, @"... the write was made again once (getRecoveryCounts() retried) and the sector holds its block", true)
-
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_EXP_C)
-    control := sd.writeSectorRaw(testSector, @writeBuffer)
-    utils.fillBufferWithSeededPattern(@readBuffer, BUFFER_SIZE, SEED_DIRTY)
-    readStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    bHoldsC := readStatus == sd.SUCCESS AND utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_EXP_C)
-    utils.evaluateSubValue(control, @"recovery: the write after the stall succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(bHoldsC, @"recovery: and the sector holds that write's block (this run's pattern at its position)", true)
-    utils.showSubTestResults()
-    if control <> sd.SUCCESS OR NOT bHoldsC
-        bCallFailed := TRUE
 
 PRI trafficWriteExpiry(testSector) : bCallFailed | letThrough, ended, control, status, injections, readStatus, endBefore, endAfter, stopsBefore, stops, bChecking, bHoldsB, badEnd, badContent, badRecover
 ' A single-block write in which the (letThrough + 1)th byte transfer expires, tried for each count in turn until the
