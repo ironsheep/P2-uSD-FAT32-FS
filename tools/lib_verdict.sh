@@ -420,8 +420,21 @@ function isPremiseToken(t) { return t == "volume" || t == "card-state" || t == "
 # The -D symbols under which isp_rt_utilities holds a cog for its own use (RT_HELD_COGS there).
 function isHoldingSymbol(s) { return s == "RT_WATCH" || s == "RT_MEM_WATCH" }
 function inList(t, list,   parts, k, m) { m = split(list, parts, ","); for (k = 1; k <= m; k++) if (parts[k] == t) return 1; return 0 }
+# The keys of a[], as numbers, ascending in out[1..]; returns how many. A walk over the tests a log
+# names goes through this, never from 1 up to a number the log printed: that number may be anything.
+# An insertion sort: a log names a few hundred tests at most.
+function ascending(a, out,   k, v, i, cnt) {
+    cnt = 0
+    for (k in a) {
+        v = k + 0
+        for (i = cnt; i >= 1 && out[i] > v; i--) out[i + 1] = out[i]
+        out[i + 1] = v
+        cnt++
+    }
+    return cnt
+}
 # The balance of a green totals line, declared or not (see THE BALANCE below).
-function balance(   n, nrHeads, heads, missing, nMissing) {
+function balance(   n, nrHeads, heads, missing, nMissing, order, cnt, j) {
     if (totalsSeen == 0 || totalsFail != 0) return
     if (totalsPass + nrLine != totalsTests) why("the totals line reads " totalsTests " tests, Pass: " totalsPass " and Fail: 0, with " nrLine " NOT RUN: when nothing failed, the passes and the NOT RUN tests add up to the tests")
     nrHeads = 0; for (n in notRun) nrHeads++
@@ -429,8 +442,10 @@ function balance(   n, nrHeads, heads, missing, nMissing) {
     heads = 0; for (n in seenHeader) heads++
     if (heads != totalsTests) why(heads " test header(s) under a totals line of " totalsTests " tests that reads Fail: 0")
     missing = ""; nMissing = 0
-    for (n = 1; n <= maxHeader; n++) {
-        if ((n in seenHeader) && !(n in scored) && !(n in notRun)) { nMissing++; if (nMissing <= 8) missing = missing " #" n }
+    cnt = ascending(seenHeader, order)
+    for (j = 1; j <= cnt; j++) {
+        n = order[j]
+        if (n >= 1 && !(n in scored) && !(n in notRun)) { nMissing++; if (nMissing <= 8) missing = missing " #" n }
     }
     if (nMissing > 0) why(nMissing " test(s) print no score line and no NOT RUN line under a totals line that reads Fail: 0:" missing (nMissing > 8 ? " and more" : ""))
     if (preScores > 0) why(preScores " score line(s) before the first test header under a totals line that reads Fail: 0")
@@ -583,8 +598,14 @@ END {
         else if (probeSym in defSet) why("the card probe is reported absent for build symbol " probeSym ", which the build defines")
     }
     # Every entry names what its NOT RUN stands for, and a run is declared only for a listed test,
-    # once. In test order, so the reasons read the same on every awk.
-    for (n = 1; n <= expTests; n++) {
+    # once. In test order, so the reasons read the same on every awk, over the tests either names
+    # that the declared count covers.
+    for (key in listed) declWalk[key] = 1
+    for (key in runsDecl) declWalk[key] = 1
+    walkN = ascending(declWalk, walkOrder)
+    for (walkI = 1; walkI <= walkN; walkI++) {
+        n = walkOrder[walkI]
+        if (n < 1 || n > expTests) continue
         if ((n in listed) && !(n in needsDecl)) why("card-dependent test #" n " names no NEEDS_* token, so a NOT RUN of it could not be judged")
         if ((n in runsDecl) && !(n in listed)) why("a run is declared for test #" n ", which is not card-dependent")
         if ((n in runsDecl) && runsDecl[n] > 1) why("the run of test #" n " is declared " runsDecl[n] " times")
@@ -592,7 +613,14 @@ END {
     # Each listed test that ran is held to its declared run; each NOT RUN is judged by what it
     # stands for (see the rules above).
     unjudged = 0; unjudgedList = ""
-    for (n = 1; n <= maxHeader; n++) {
+    for (key in seenHeader) runWalk[key] = 1
+    for (key in late) runWalk[key] = 1
+    for (key in notRun) runWalk[key] = 1
+    for (key in listed) runWalk[key] = 1
+    walkN = ascending(runWalk, walkOrder)
+    for (walkI = 1; walkI <= walkN; walkI++) {
+        n = walkOrder[walkI]
+        if (n < 1 || n > maxHeader) continue
         if (n in late && !(n in listed)) why("test #" n " changed its check count after its checks began and is not card-dependent")
         if ((n in listed) && (n in seenHeader) && !(n in notRun)) {
             if (!(n in runsDecl)) why("card-dependent test #" n " ran, and no \"runs\" line declares its run (declareListedChecks())")
@@ -1738,14 +1766,16 @@ rr_score_suite() {
 #                   "declared": the line must read "<T> Tests - Pass: <T - N>, Fail: 0", T the
 #                   suite's own "* EXPECT: tests=<T>" head, N the tests on its "* NOT RUN:" line,
 #                   with an "* EXPECT MET:" line present. The count then has one owner, the
-#                   declaration, and the card decides N                                REQUIRED
+#                   declaration, and the card decides N; or the relative form below   REQUIRED
 #   bad_counts      present | absent: the framework's BAD TEST COUNTS line             REQUIRED
 #   scored_nothing  the test numbers on the SCORED NOTHING line, ascending, space
 #                   separated, with " and <n> more" after them when the line says its list was
-#                   cut; empty when the log must carry no such line                    REQUIRED
+#                   cut; empty when the log must carry no such line. A test number may be
+#                   relative (below)                                                   REQUIRED
 #   hang            the letter of the last HANG SIGNATURE line, or "none"              REQUIRED
 #   failed_tests    the test numbers whose own score line reads FAIL, ascending; a re-scored
-#                   test counts as failed. Optional: when absent it is not compared
+#                   test counts as failed; a number may be relative (below). Optional: when
+#                   absent it is not compared
 #   not_run         the test numbers on the "* NOT RUN:" line, ascending, space separated;
 #                   empty when the log must carry no such line. Optional: when absent it is
 #                   not compared
@@ -1754,7 +1784,45 @@ rr_score_suite() {
 #                   when the log must carry no such line. Optional: when absent it is not compared
 #   lines           text each of which must appear in the log, '|' separated. Optional
 # A required key that is not stated is a mismatch: an expectation that says nothing certifies
-# nothing. Other keys (run_apparatus.sh's source, defines, timeout) are not read here.
+# nothing. Other keys (run_apparatus.sh's defines, timeout) are not read here; source= is read
+# only for the declared count of a relative expectation (below).
+#
+# RELATIVE TO THE DECLARED COUNT. An arm whose run differs from its suite's declaration by a fixed
+# amount states its numbers against that declaration, so a change to the suite's count moves them
+# without an edit here. A term is either a number, which is absolute and compared as it stands, or
+# one of "declared", "declared+<k>" and "declared-<k>" (no space inside, <k> of 1 to 9 digits),
+# which is the declared count, plus or minus <k>:
+#   totals          "<opened> Tests - Pass: <pass>, Fail: <f>": <opened> and <pass> each a term,
+#                   <f> always a number. "totals=declared" alone keeps the meaning above
+#   scored_nothing, failed_tests
+#                   each test number a term: one fixed by the tests before it is absolute, one
+#                   that follows the tests after it is relative ("16" and "declared-1" may sit in
+#                   one list); "and", "more" and the count between them stay as they stand
+# Every term is resolved to its number before the compare, which then holds the log to exactly
+# that text, as for an absolute expectation: the form moves the number, never loosens the match.
+# The relative form asks for no "EXPECT MET" line and does not allow for NOT RUN tests: an arm
+# stated in it assumes a card that leaves none of its tests NOT RUN, and a NOT RUN lowers Pass,
+# so the arm fails, never passes.
+# THE DECLARED COUNT, from one of two sources, chosen by the log and never by the expectation:
+#   the log         when it holds a "* EXPECT: tests=<T>" head, T, of 1 to 9 digits as printed
+#                   (underscores apart) and at least 1. One head only: two or more are refused
+#                   (the run declared twice)
+#   the source      when it holds none (an arm built so as not to declare), the suite source
+#                   source= names, relative to the .expect's directory (rv_compare_expect's fourth
+#                   argument moves that directory): the one line that defines EXPECT_TESTS
+#                   ("EXPECT_TESTS = <decimal literal>", in any letter case, after optional
+#                   indentation and an optional "CON", the literal of 1 to 9 digits as written),
+#                   outside every #ifdef, #ifndef or #if arm, so every build of the source shares
+#                   it. Read by RV_EXPECT_TESTS_AWK, whose comment says what may follow the literal
+# REFUSED, each a mismatch whatever the log holds, its message naming the field (and, for the
+# count, the source): a term that is not one of the forms above; a totals value not of the shape
+# above, or whose Fail is not a number; a relative term below 1; and a declared count that cannot
+# be read -- two or more heads in the log; a head whose count is 0, has no digit or has more than
+# 9; no head and no source=; a source= that names no readable file; a source with no EXPECT_TESTS
+# definition, with more than one (a definition in each of two arms counts), with its one inside a
+# conditional arm, whose value is not one decimal literal of at most 9 digits or is 0, whose #ifdef
+# arms do not balance, or that holds a definition or a conditional line after a "{" not yet closed
+# (it may be a comment, and this reader does not parse comments).
 #
 # Every fact is read the way the runners read it: totals, BAD TEST COUNTS, SCORED NOTHING, score
 # lines and the lines= text from _clean_log output (logical lines rebuilt on "Cog"), the hang
@@ -1853,35 +1921,286 @@ rv_probe_facts() {
 
 # _rv_declared_totals -- the totals line a declared run must print, from RV_P_CLEAN and the NOT RUN
 # count rv_probe_facts read: "<T> Tests - Pass: <T - N>, Fail: 0", T from the one "* EXPECT: tests=<T>"
-# head and N from the "* NOT RUN:" line. A head that is missing or printed twice, or a transcript with
-# no "* EXPECT MET:" line, yields text no totals line can equal, naming the reason.
+# head and N from the "* NOT RUN:" line, each read as decimal. A head that is missing or printed
+# twice, a transcript with no "* EXPECT MET:" line, or a T or N that is not 1 to 9 digits, yields
+# text no totals line can equal, naming the reason.
 _rv_declared_totals() {
-    local heads n_heads t re='tests=([0-9_]+)'
-    heads="$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE '\* EXPECT: tests=[0-9_]+')"
-    n_heads=0
-    [[ -n "$heads" ]] && n_heads="$(printf '%s\n' "$heads" | wc -l | tr -d ' ')"
-    if [[ "$n_heads" -ne 1 ]]; then
-        printf 'declared: %s "* EXPECT: tests=" head line(s), one is required' "$n_heads"
+    local nr="$RV_NOT_RUN_COUNT" digits='^[0-9]+$'
+    _rv_head
+    if [[ "$RV_HEAD_LINES" -ne 1 ]]; then
+        printf 'declared: %s "* EXPECT: tests=" head line(s), one is required' "$RV_HEAD_LINES"
         return 0
     fi
     if ! printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aqE '\* EXPECT MET'; then
         printf 'declared: no "* EXPECT MET:" line'
         return 0
     fi
-    [[ "$heads" =~ $re ]]
-    t="$(_ungroup "${BASH_REMATCH[1]}")"
-    printf '%s Tests - Pass: %s, Fail: 0' "$t" "$((t - RV_NOT_RUN_COUNT))"
+    if [[ -z "$RV_HEAD_N" ]]; then
+        printf 'declared: the "* EXPECT: tests=" head does not declare a count of 1 to 9 digits'
+        return 0
+    fi
+    if ! [[ "$nr" =~ $digits ]] || [[ "${#nr}" -gt 9 ]]; then
+        printf 'declared: the "* NOT RUN:" line does not state a count of 1 to 9 digits'
+        return 0
+    fi
+    printf '%s Tests - Pass: %s, Fail: 0' "$RV_HEAD_N" "$((RV_HEAD_N - 10#$nr))"
 }
 
-# rv_compare_expect <log or ""> <expect file> <run_test.sh exit>
+# _rv_head -- the log's "* EXPECT: tests=<T>" head, read in one place for every expectation stated
+# against the declaration, from RV_P_CLEAN (rv_probe_facts). Sets RV_HEAD_LINES (how many head
+# lines the log holds) and, when it holds one, RV_HEAD_RAW (T as printed) and RV_HEAD_N (T as a
+# number; empty when T has no digit, or more than 9 once its underscores are removed).
+_rv_head() {
+    local heads n re='tests=([0-9_]+)' digits='^[0-9]+$'
+    RV_HEAD_LINES=0
+    RV_HEAD_RAW=""
+    RV_HEAD_N=""
+    heads="$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE '\* EXPECT: tests=[0-9_]+')"
+    [[ -n "$heads" ]] && RV_HEAD_LINES="$(printf '%s\n' "$heads" | wc -l | tr -d ' ')"
+    [[ "$RV_HEAD_LINES" -eq 1 ]] || return 0
+    [[ "$heads" =~ $re ]]
+    RV_HEAD_RAW="${BASH_REMATCH[1]}"
+    n="$(_ungroup "$RV_HEAD_RAW")"
+    if [[ "$n" =~ $digits ]] && [[ "${#n}" -le 9 ]]; then
+        RV_HEAD_N=$((10#$n))
+    fi
+    return 0
+}
+
+# The declared test count a suite source defines, for an arm that prints no declaration (see
+# RELATIVE TO THE DECLARED COUNT). Prints "ok <n>", or "refuse <why>". Conditional arms are counted
+# by their #ifdef, #ifndef and #if lines and closed by #endif; #else and #elseif lines stay inside
+# the arm. A definition is a line that begins, after indentation and an optional CON, with
+# EXPECT_TESTS and one "=", in any letter case; a comment line begins with a quote and is none. Its
+# value is one decimal literal of at most 9 digits as written, and after it the line may hold only
+# { } comments, each closed by the first "}" after its "{" (or left open to the line's end), and
+# then a quote comment; a nested or doubled brace there refuses the source.
+# A { } comment is not parsed, it is bounded: every "{" counts as open until a "}" closes it,
+# wherever it stands (in a string, after a quote), and a "{{" also stays open until a "}}", so
+# whether braces nest, and whether a lone "}" closes a "{{", need not be known: under either rule
+# the reader holds a comment open at least as long as the compiler does. A definition or a
+# conditional line met while one is held open may be commented text, and the source is refused; one
+# that only looks open (a lone "{" in a string) is refused the same way.
+RV_EXPECT_TESTS_AWK='
+{
+    sub(/\r$/, "")
+    line = tolower($0)
+    lead = line
+    sub(/^[ \t]+/, "", lead)
+    if (braces == 0 && doc == 0 && substr(lead, 1, 1) == "\047") next
+    opened = braces + doc
+    if (line ~ /[{}]/) {
+        len = length(line)
+        for (i = 1; i <= len; i++) {
+            pair = substr(line, i, 2)
+            if (pair == "{{") doc = 1
+            else if (pair == "}}") doc = 0
+            ch = substr(pair, 1, 1)
+            if (ch == "{") braces++
+            else if (ch == "}" && braces > 0) braces--
+        }
+    }
+    if (line ~ /^[ \t]*#(ifdef|ifndef|if)([ \t]|$)/) {
+        if (opened > 0 && braced == 0) braced = NR
+        depth++
+        next
+    }
+    if (line ~ /^[ \t]*#endif([ \t]|$)/) {
+        if (opened > 0 && braced == 0) braced = NR
+        depth--
+        if (depth < 0 && unbalanced == 0) unbalanced = NR
+        next
+    }
+    if (line ~ /^[ \t]*(con[ \t]+)?expect_tests[ \t]*=([^=]|$)/) {
+        if (opened > 0 && bracedDef == 0) bracedDef = NR
+        defs++
+        defLines = defLines (defs > 1 ? ", " : "") NR
+        if (defs == 1) { defLine = NR; defDepth = depth; defText = line }
+    }
+}
+END {
+    if (bracedDef > 0) { print "refuse holds an EXPECT_TESTS definition after an opening brace that is not yet closed, at line " bracedDef ", so it may be a comment"; exit }
+    if (braced > 0) { print "refuse holds a conditional line after an opening brace that is not yet closed, at line " braced ", so its arms cannot be told"; exit }
+    if (unbalanced > 0) { print "refuse has an #endif with no arm open, at line " unbalanced; exit }
+    if (depth != 0) { print "refuse ends with " depth " conditional arm(s) open"; exit }
+    if (defs == 0) { print "refuse defines no EXPECT_TESTS"; exit }
+    if (defs > 1) { print "refuse defines EXPECT_TESTS " defs " times (lines " defLines "); one definition, outside every conditional arm, is required"; exit }
+    if (defDepth != 0) { print "refuse defines EXPECT_TESTS inside a conditional arm, at line " defLine ", so a build arm decides it"; exit }
+    t = defText
+    sub(/^[ \t]*(con[ \t]+)?expect_tests[ \t]*=[ \t]*/, "", t)
+    if (!match(t, /^[0-9][0-9_]*/)) { print "refuse defines EXPECT_TESTS as something other than a decimal literal, at line " defLine; exit }
+    v = substr(t, 1, RLENGTH)
+    rest = substr(t, RLENGTH + 1)
+    sub(/^[ \t]+/, "", rest)
+    while (substr(rest, 1, 1) == "{") {
+        shut = index(rest, "}")
+        if (shut == 0) { rest = ""; break }
+        rest = substr(rest, shut + 1)
+        sub(/^[ \t]+/, "", rest)
+    }
+    if (rest != "" && substr(rest, 1, 1) != "\047") { print "refuse defines EXPECT_TESTS as something other than a decimal literal, at line " defLine; exit }
+    gsub(/_/, "", v)
+    if (length(v) > 9) { print "refuse defines EXPECT_TESTS as a number of more than 9 digits, at line " defLine; exit }
+    sub(/^0+/, "", v)
+    if (v == "") { print "refuse defines EXPECT_TESTS as 0, at line " defLine; exit }
+    print "ok " v
+}
+'
+
+# _rv_declared_count <expect file> <source dir> -- the declared count a relative expectation is
+# stated against, from RV_P_CLEAN (rv_probe_facts) or the source (see THE DECLARED COUNT). Sets
+# RV_DECL_N and RV_DECL_FROM (where it was read) and returns 0, or sets RV_DECL_WHY and returns 1.
+_rv_declared_count() {
+    local exp="$1" dir="$2" src path out n digits='^[0-9]+$'
+    RV_DECL_N=""
+    RV_DECL_FROM=""
+    RV_DECL_WHY=""
+    _rv_head
+    if [[ "$RV_HEAD_LINES" -gt 1 ]]; then
+        RV_DECL_WHY="declared: $RV_HEAD_LINES \"* EXPECT: tests=\" head lines in the log; one, or none and a source=, is required"
+        return 1
+    fi
+    if [[ "$RV_HEAD_LINES" -eq 1 ]]; then
+        if [[ -z "$RV_HEAD_N" ]]; then
+            RV_DECL_WHY="declared: the log's \"* EXPECT: tests=\" head does not declare a count of 1 to 9 digits (tests=$RV_HEAD_RAW)"
+            return 1
+        fi
+        if [[ "$RV_HEAD_N" -lt 1 ]]; then
+            RV_DECL_WHY="declared: the log's \"* EXPECT: tests=\" head declares 0 tests"
+            return 1
+        fi
+        RV_DECL_N="$RV_HEAD_N"
+        RV_DECL_FROM="the log's head"
+        return 0
+    fi
+    if ! src="$(rv_expect_get "$exp" source)" || [[ -z "$src" ]]; then
+        RV_DECL_WHY='declared: the log holds no "* EXPECT: tests=" head, and the expectation names no source='
+        return 1
+    fi
+    path="$dir/$src"
+    if [[ ! -f "$path" || ! -r "$path" ]]; then
+        RV_DECL_WHY="declared: the log holds no \"* EXPECT: tests=\" head, and source= names no readable file ($path)"
+        return 1
+    fi
+    out="$(LC_ALL=C awk "$RV_EXPECT_TESTS_AWK" "$path" 2>/dev/null)" || out=""
+    n="${out#ok }"
+    if [[ "$out" == "ok "* ]] && [[ "$n" =~ $digits ]] && [[ "${#n}" -le 9 ]]; then
+        RV_DECL_N="$n"
+        RV_DECL_FROM="EXPECT_TESTS in $path"
+        return 0
+    fi
+    if [[ "$out" == "refuse "* ]]; then
+        RV_DECL_WHY="declared: the log holds no \"* EXPECT: tests=\" head, and the source ${out#refuse } ($path)"
+    else
+        RV_DECL_WHY="declared: the log holds no \"* EXPECT: tests=\" head, and EXPECT_TESTS could not be read from $path"
+    fi
+    return 1
+}
+
+# _rv_rel_term_ok <term> -- 0 when the term is a number or one of the relative forms.
+_rv_rel_term_ok() {
+    local re='^(declared([+-][0-9]{1,9})?|[0-9]+)$'
+    [[ "$1" =~ $re ]]
+}
+
+# _rv_rel_term <label> <term> -- the number a well-formed term stands for at RV_DECL_N. Sets
+# RV_REL_TERM and returns 0, or sets RV_REL_WHY (naming <label>) and returns 1 when a relative term
+# comes to less than 1. A number is returned as it stands.
+_rv_rel_term() {
+    local label="$1" term="$2" v re='^declared([+-])([0-9]+)$'
+    RV_REL_TERM=""
+    case "$term" in
+        declared) v=$RV_DECL_N ;;
+        declared*)
+            [[ "$term" =~ $re ]]
+            if [[ "${BASH_REMATCH[1]}" == "+" ]]; then
+                v=$((RV_DECL_N + 10#${BASH_REMATCH[2]}))
+            else
+                v=$((RV_DECL_N - 10#${BASH_REMATCH[2]}))
+            fi ;;
+        *) RV_REL_TERM="$term"; return 0 ;;
+    esac
+    if [[ "$v" -lt 1 ]]; then
+        RV_REL_WHY="${label:+$label }$term is $v at a declared $RV_DECL_N, below 1"
+        return 1
+    fi
+    RV_REL_TERM="$v"
+    return 0
+}
+
+# _rv_relative <key> <value> <expect file> <source dir> -- one relative expectation resolved (see
+# RELATIVE TO THE DECLARED COUNT): <value> is totals= with its underscores removed, or the words of
+# scored_nothing= or failed_tests=. Sets RV_REL_VALUE and returns 0; or sets RV_REL_WHY and returns
+# 1, a refusal, with RV_REL_MALFORMED 1 when the expectation itself is at fault and 0 when the
+# declared count could not be read.
+_rv_relative() {
+    local key="$1" value="$2" exp="$3" dir="$4" opened pass fail word out=""
+    local re='^([^ ]+) Tests - Pass: ([^ ,]+), Fail: ([^ ]+)$'
+    local -a words
+    RV_REL_VALUE=""
+    RV_REL_WHY=""
+    RV_REL_MALFORMED=1
+    if [[ "$key" == "totals" ]]; then
+        if ! [[ "$value" =~ $re ]]; then
+            RV_REL_WHY="[$value] is not \"<opened> Tests - Pass: <pass>, Fail: <n>\""
+            return 1
+        fi
+        opened="${BASH_REMATCH[1]}"; pass="${BASH_REMATCH[2]}"; fail="${BASH_REMATCH[3]}"
+        if ! _rv_rel_term_ok "$opened"; then
+            RV_REL_WHY="the opened count [$opened] is neither a number nor declared, declared+<k> or declared-<k>"
+            return 1
+        fi
+        if ! _rv_rel_term_ok "$pass"; then
+            RV_REL_WHY="Pass [$pass] is neither a number nor declared, declared+<k> or declared-<k>"
+            return 1
+        fi
+        if ! [[ "$fail" =~ ^[0-9]+$ ]]; then
+            RV_REL_WHY="Fail [$fail] is not a number; Fail is always stated absolute"
+            return 1
+        fi
+        RV_REL_MALFORMED=0
+        _rv_declared_count "$exp" "$dir" || { RV_REL_WHY="$RV_DECL_WHY"; return 1; }
+        RV_REL_MALFORMED=1
+        _rv_rel_term "the opened count" "$opened" || return 1
+        opened="$RV_REL_TERM"
+        _rv_rel_term "Pass" "$pass" || return 1
+        RV_REL_VALUE="$opened Tests - Pass: $RV_REL_TERM, Fail: $fail"
+        return 0
+    fi
+    read -r -a words <<< "$value" || true
+    for word in "${words[@]}"; do
+        case "$word" in
+            *declared*)
+                if ! _rv_rel_term_ok "$word"; then
+                    RV_REL_WHY="[$word] is neither a number nor declared, declared+<k> or declared-<k>"
+                    return 1
+                fi ;;
+        esac
+    done
+    RV_REL_MALFORMED=0
+    _rv_declared_count "$exp" "$dir" || { RV_REL_WHY="$RV_DECL_WHY"; return 1; }
+    RV_REL_MALFORMED=1
+    for word in "${words[@]}"; do
+        _rv_rel_term "" "$word" || return 1
+        out="${out}${out:+ }$RV_REL_TERM"
+    done
+    RV_REL_VALUE="$out"
+    return 0
+}
+
+# rv_compare_expect <log or ""> <expect file> <run_test.sh exit> [<source dir>]
 # Compares one probe run with its .expect. Sets RV_CMP_DIFF (empty on a match, else every
-# disagreement as "<key>: got [..] expected [..]", '; ' separated) and RV_CMP_GOT (what the run
-# showed, one line). Returns 0 on a match, 1 otherwise. A run with no readable log never matches.
+# disagreement as "<key>: got [..] expected [..]", '; ' separated, and every refused relative
+# value as "<key>: refused, malformed: .." or "<key>: refused: declared: ..") and RV_CMP_GOT (what
+# the run showed, one line, with the declared count and where it was read when a relative value
+# used it). Returns 0 on a match, 1 otherwise. A run with no readable log never matches. <source
+# dir> is the directory source= is read relative to (default: the .expect's own directory).
 rv_compare_expect() {
-    local log="$1" exp="$2" got_exit="$3" key want got needle
+    local log="$1" exp="$2" got_exit="$3" src_dir="${4:-}" key want got needle rel decl_note=""
     local -a needles
     RV_CMP_DIFF=""
     RV_CMP_GOT=""
+    [[ -n "$src_dir" ]] || src_dir="$(dirname "$exp")"
     if [[ ! -r "$exp" ]]; then
         RV_CMP_DIFF="cannot read the expectation $exp"
         return 1
@@ -1899,17 +2218,37 @@ rv_compare_expect() {
     rv_probe_facts "$log"
     for key in rt_exit totals bad_counts scored_nothing failed_tests not_run hang oracle; do
         want="$(rv_expect_get "$exp" "$key")" || continue
+        rel=0
         case "$key" in
             oracle)         got="$RV_P_ORACLE" ;;
             rt_exit)        got="$got_exit" ;;
             totals)         got="$RV_P_TOTALS"; want="${want//_/}"
-                            [[ "$want" == "declared" ]] && want="$(_rv_declared_totals)" ;;
+                            if [[ "$want" == "declared" ]]; then
+                                want="$(_rv_declared_totals)"
+                            elif [[ "$want" == *declared* ]]; then
+                                rel=1
+                            fi ;;
             bad_counts)     got="$RV_P_BAD" ;;
-            scored_nothing) got="$RV_P_NOTHING"; want="$(_rv_words "$want")" ;;
-            failed_tests)   got="$RV_P_FAILED"; want="$(_rv_words "$want")" ;;
+            scored_nothing) got="$RV_P_NOTHING"; want="$(_rv_words "$want")"
+                            if [[ "$want" == *declared* ]]; then rel=1; fi ;;
+            failed_tests)   got="$RV_P_FAILED"; want="$(_rv_words "$want")"
+                            if [[ "$want" == *declared* ]]; then rel=1; fi ;;
             not_run)        got="$RV_P_NOT_RUN"; want="$(_rv_words "$want")" ;;
             hang)           got="$RV_P_HANG" ;;
         esac
+        # A relative value (RELATIVE TO THE DECLARED COUNT) becomes its numbers here, or is refused.
+        if [[ "$rel" -eq 1 ]]; then
+            if ! _rv_relative "$key" "$want" "$exp" "$src_dir"; then
+                if [[ "$RV_REL_MALFORMED" -eq 1 ]]; then
+                    RV_CMP_DIFF="${RV_CMP_DIFF}${RV_CMP_DIFF:+; }$key: refused, malformed: $RV_REL_WHY"
+                else
+                    RV_CMP_DIFF="${RV_CMP_DIFF}${RV_CMP_DIFF:+; }$key: refused: $RV_REL_WHY"
+                fi
+                continue
+            fi
+            want="$RV_REL_VALUE"
+            decl_note=", declared $RV_DECL_N from $RV_DECL_FROM"
+        fi
         if [[ "$got" != "$want" ]]; then
             RV_CMP_DIFF="${RV_CMP_DIFF}${RV_CMP_DIFF:+; }$key: got [$got] expected [$want]"
         fi
@@ -1923,7 +2262,7 @@ rv_compare_expect() {
             fi
         done
     fi
-    RV_CMP_GOT="run_test.sh exit $got_exit, totals [$RV_P_TOTALS], BAD TEST COUNTS $RV_P_BAD, scored nothing [$RV_P_NOTHING], failed [$RV_P_FAILED], not run [$RV_P_NOT_RUN], hang $RV_P_HANG"
+    RV_CMP_GOT="run_test.sh exit $got_exit, totals [$RV_P_TOTALS], BAD TEST COUNTS $RV_P_BAD, scored nothing [$RV_P_NOTHING], failed [$RV_P_FAILED], not run [$RV_P_NOT_RUN], hang $RV_P_HANG$decl_note"
     [[ -z "$RV_CMP_DIFF" ]]
 }
 

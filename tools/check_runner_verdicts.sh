@@ -22,6 +22,7 @@
 #               rv_compare_expect judges that log and exit against the probe keys in the same
 #               .expect (rt_exit totals bad_counts scored_nothing hang failed_tests not_run
 #               lines, as lib_verdict.sh defines them), and its result must be the stated compare.
+#               A relative expectation's source= names a suite-shaped source beside the case.
 #   kind=cache  the cleaned-text cache: log= and log2= (equal size) are written in turn into one file
 #               with one modification time and scanned; first_markers= and second_markers= are the counts.
 #   kind=digest  what the framework digest covers: covers= lists paths ('|' separated) that
@@ -255,7 +256,8 @@ check_one() (
             has_key "$exp" clock_lines_ok && RV_CLOCK_LINES_REQUIRED=0
             local pnut tmp="" compared sil_stopped sil_withdrawn sil_silent sil_limit flagtext
             run_as_run_test
-            if rv_compare_expect "$tmp" "$exp" "$RV_EXIT"; then compared=match; else compared=mismatch; fi
+            # source= names a file in the fixture directory, also when the .expect judged is a scratch copy.
+            if rv_compare_expect "$tmp" "$exp" "$RV_EXIT" "$FIXTURES"; then compared=match; else compared=mismatch; fi
             want compare "$compared"
             if says="$(get_key "$exp" diff_has)"; then
                 case "$RV_CMP_DIFF" in
