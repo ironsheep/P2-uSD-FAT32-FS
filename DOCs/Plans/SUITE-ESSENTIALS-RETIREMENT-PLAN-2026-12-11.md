@@ -1049,9 +1049,31 @@ Each line: the date, what changed, and its one cause code (`sprint-plan` §6).
   carries it before that suite's task closes. (c) An agent's report is its reply, kept short, and is filed as
   returned; a finding for a later task is noted once, and that task's text is corrected when it opens.
   Sections 12 and 19; «#328» to «#337».
+- **R10, 2026-12-13, cause 6 (owner ruling on order).** Stephen, after the four reds' causes were read from logs
+  the tree already held: *"yes, small visit now for the bench. Gather all the information we can so we can tell
+  what we have to do for the driver."* The retirement itself is done («#322» to «#341»). (a) Section 19's
+  evidence runs go first, alone, as a small visit on cards 3, 25 and 11 («#346», read by «#348»). (b) Section
+  12's other rows (sets A, B and C, the apparatus, the seeded-fault runs, the 2 GB card, the stack report) move
+  to the certifying visit of the three-cards plan, after the driver fix set. (c) The style gate, the stale-number
+  sweep and the md5 table run once before that visit's seal («#344», which takes in «#345»). (d) The
+  documentation and punch-list work follows the small visit («#343», which takes in «#342» and «#347»).
+  (e) Carried to the certifying visit's sheet, from the wave's closes:
+  - card probes no longer made: mount 48, file_write 88, seek 29, directory 84, dirhandle 36, file_ops 63,
+    volume 64, stress 4, cogcwd 13; moved: directory 30, volume 4, 55 and 26, error_injection 50,
+    mount_interaction 6, multicog 2;
+  - volume's growth clean-up on the refused-writes session; volume no longer remounts between old 61 and 63;
+  - seeded mutations new or now must-fail: write-floor-store-sector-removed, write-floor-handle-write-removed,
+    raw-sector-last-cluster-write-fails, rework-recover-proof-read-not-judged, rework-read-token-floor-removed,
+    rework-handback-line-sample-ignored, rework-stop-final-unmount-no-gate, coherence-neighbour-copy-damaged;
+  - clock_start's 40.3 s wait; test_hooks' new failing step; raw_sector test 34 after the sweep; recovery test
+    20's note line on card 3; lifecycle test 35 plain and seeded on card 3; error_injection test 51's recovery
+    count up by one.
+  (f) For «#343»: the theory document lists seek's retired cases; hooks no suite arms:
+  setTestCmd13CaptureOffset, testRateFollowOff, testFinishOutsideSection, testStartPauseAfterSessionMs,
+  TF_SESSION_WRITTEN. Sections 12 and 19; «#342» to «#348».
 
 R4 and R5 are corrections of fact, and R6 of what a number counts. R7 widens a test-side fix to its class. R8
-corrects section 9 from the gates' own bodies. R9 is his ruling on method. R1 to R3 were decided by the author as engineering (how a verify case is
+corrects section 9 from the gates' own bodies. R9 is his ruling on method, and R10 his ruling on order. R1 to R3 were decided by the author as engineering (how a verify case is
 proved), by one rule: a named case is
 proved on hardware under the seal where a route exists, and the cheapest such route is taken. R3's narrowing for
 the fsck suites is shown to Stephen at the hand-back of the task set.

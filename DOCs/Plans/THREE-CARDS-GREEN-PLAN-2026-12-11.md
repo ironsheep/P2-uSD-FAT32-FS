@@ -6,8 +6,10 @@ Which issues do we still have to chase to root cause?"* He then said: *"write th
 doing."*
 
 **Standing orders that bind this plan:**
-- **No code change of any kind until Stephen picks** (12-11). He chooses which changes go in before the next bench.
-- **Driver changes are held until card testing motivates them** (12-11).
+- **A small visit first** (Stephen, 12-13): *"small visit now for the bench. Gather all the information we can so
+  we can tell what we have to do for the driver."* Test-side changes for it go ahead.
+- **Driver changes are held until card testing motivates them** (12-11). He picks the driver fixes after the small
+  visit is read.
 - **The correctness bar:** sound transactions in the best order, and fsck cleans up the rest (overlay D5).
 
 **Sources:**
@@ -30,16 +32,17 @@ doing."*
 
 - **The bench:** shut down at Stephen's word (12-11, about 21:25Z; `.claude/rig-state`). Card 11 is seated and the
   board is powered off. The container holds the baton (crossings 253).
-- **Waiting on Stephen:** the plan below was given to him, with one question, unanswered at the exit: *"Should I
-  build visit 1 as above, including the two extra cards? If yes, which two?"* The container's suggestion was one card
-  from a different maker than 3, 11 and 25, plus the new PNY 32 GB at holder #23, which has no history yet.
-- **Next step:** ask that question again at resume. Build nothing until he answers and picks the changes.
+- **Since crossing 198:** the suite-essentials sprint removed about 210 tests and landed the test-side fixes for reds
+  1, 2 and 3 with the note lines and recording windows (`7c84c449`, `e59a960f`). None has run on a card yet.
+- **Nothing waits on Stephen.** The question about two extra cards is withdrawn: the small visit runs the three
+  cards only.
+- **Next step:** the small visit (task 346), then its reading (task 348), then his pick of the driver fixes.
 
 ## What "all three green" means
 
-One seal; all 42 suites green on each of cards 3, 25 and 11; APP green on the same framework. Today only card 3 has
-had a full sweep at `202d3eb`; cards 25 and 11 ran 13 suites. So even with every red fixed, two more full sweeps are
-owed, about 70 min each.
+One seal; run sets A and B green on each of cards 3, 25 and 11, and set C green once; APP green on the same
+framework. (The sets are the suite-essentials sprint's split of the roster; before it this line read "all 42
+suites".)
 
 ## The eight reds and what closes each
 
@@ -63,56 +66,57 @@ CRC. Under the "every transaction is sound" standard, that question is its own i
 - `stack_neg.expect:16`: `scored_nothing=108`.
 - `stack_neg.expect:17`: `failed_tests=109`.
 
-## Root causes still to chase
+## Root causes: what the logs show
 
-### RC1: card 3 goes silent after it refuses a write for a bad CRC (reds 4 and 5)
+Read from the existing logs on 2026-12-13 by two read-only passes, their key lines checked at the desk. Each
+statement is marked traced (shown in code or a log line), inferred, or unknown. Test numbers are the suites' numbers
+at crossing 198; the sprint has renumbered some since.
 
-**What we know:**
-- In both tests, the command after the `$0B` refusal gets no R1, so the driver recovers the card.
-- In crc #34, write result 8 means the re-sent CMD24 drew no R1. The fault hook's count is not cleared by the
-  recovery, so the retry is refused again. That gives CSRN_RETRY_FAILED, then NEEDS_POWER_CYCLE, and the suite stops.
-- It was identical at crossing 197 (`…162247:300`), so the reduction did not cause it.
-- In multiblock #28 the earlier symptom (the drain) is fixed. Only "no recovery ran" fails: the end after the refused
-  block was unconfirmed.
+### RC1: card 3 after it refuses a write for a bad CRC (reds 4 and 5)
 
-**The question:** does the driver send the next command while card 3 is still busy (our defect), or is the card at
-fault?
+**crc_validation #34** (log `261211-122515:296-316`):
+- **Traced:** the whole failing call takes 17 ms, so the re-send did not wait out a lost reply (that takes a full
+  second). The recovery reason is "phase unknown", status 0: the recovery ran and proved the card good.
+- **Traced, a test defect:** the fault hook's count is not cleared by a recovery, so the test corrupts the retry
+  again (driver `:25442`, `:25566`, `:25661-25682`). That turns a recovered write into "needs power cycle".
+- **Inferred:** the first failure is the driver withholding the re-sent CMD24 because the byte before it was neither
+  `$FF` nor busy (`:23325-23336`). Two other sites raise the same reason and the log cannot separate them.
+- **Traced:** card 3 answered this re-send differently from the Lexar and SanDisk on 12-01 too (-7 against -5).
 
-**The evidence:**
-- crc_validation already has a recording build for this window, `-D WIRE_34 -D W34_REFUSED`. It records CS, SCK, MOSI
-  and MISO at system clock (isp_bus_monitor, capture cog 7) around the write after the refusal. Read it with
-  `tools/rec_extract.py`.
-- multiblock #28 needs one note line right after the write: `getLastCMD12R1()`, `getLastUnconfirmedStop()` and
-  `getLastRecovery()`, to show whether the stop reply or the CMD13 failed. multiblock also has BUS_INSTRUMENT.
+**multiblock #28** (log `261211-122446:333-340`):
+- **Traced:** the data is good and reads back. The only failing check is "no recovery ran"; one ran.
+- **Unknown:** which step triggered the recovery, the stop's reply or the CMD13 after it. The note line that prints
+  it landed after that run.
+- **A spec reading, not a trace:** after a refused block the card is back in its transfer state, where a stop is not
+  a legal command and the reply is undefined. Card 3 answers such a stop with silence (lifecycle log
+  `261210-162130:219-224`). So "no recovery ran" may ask more than the spec promises. Relaxing it is Stephen's ruling.
+- This test was added on 12-08 and has never passed on card 3.
 
-**Driver candidates, held:**
-- In the PH_WRITE_REFUSED branch of `endCard`, leave a stop that drew no R1 to the CMD13, as PH_READ_STREAM now does
-  (`last_cmd12_r1 <> $FF`). Unproven until the note line prints.
-- Or a fix to the busy wait before the re-send, if the capture shows the card still busy.
+**When it started:** green on 11-30 and 12-01, not run until 12-10, red since. Five driver commits lie between
+(`db5c6872`, `340e8a29`, `0d444148`, `5997ba26`, `ee8a02c2`); not bisected.
 
-### RC2: a read whose burst expired is not ended cleanly any more (reds 6 and 7)
+### RC2: a read that lost a byte is not recovered any more (reds 6 and 7)
 
-**What we know:**
-- **Card 25:** it was green at crossing 197 with the same 3/1/17 counts. Now 2 forced-expiry probes read the sector
-  back wrong.
-- **Card 11:** the first expiry probe ends with the recovery's CMD0 failing (reason 4, step 1). The line samples
-  afterwards are not `$FF` (`$0035 $0039 $000F`), so the card is still sending when CMD0 lands.
-- **The container's own miss:** the independent audit predicted this before the bench ran, as its finding 6. An
-  expired burst stops SCK where it is, possibly mid-byte. The removed CS pulse in `endCard(PH_READ_STREAM)`, and the
-  removed init drain, were what put the card back on the byte grid afterwards. The container set the finding aside.
+- **Traced:** the hook (`setTestForceRxExpiry`, driver `:10394`) clocks the byte in full and discards it. The clock
+  does not stop mid-byte, and the wire stays byte-aligned. The earlier note here described the stall test.
+- **Traced by timeline, the cause on card 25:** green on 12-09 and 12-10, red on 12-11 at `202d3eb0`, with nothing
+  else changed. Two follow-up reads return the wrong sector (log `261211-134112:314-318`); which two is unknown.
+- **What `202d3eb0` removed on this path:** the drain in `initCardStartup`; the "phase unknown" end of the card
+  (drain, `$FD`, stop) that recovery called first; the CS pulse and second stop at the end of a read.
+- **Card 11** (log `261211-140137:345-570`): the recovery's CMD0 fails, and the line samples are data bytes stepping
+  forward probe by probe, so the card is still sending its block. **Inferred:** the removed drain was what finished
+  that block before the CMD0.
+- The independent audit of the reduction predicted this, as its finding 6, and the container set it aside.
 
-**The question:** which removal matters, and on which card.
+**The fix is a driver change, and it is Stephen's pick.** The spec is silent on what a card does when the host
+stops clocking a block, so a drain is not a sanctioned send, yet card 11 needs its block finished before a CMD0.
 
-**The evidence:**
-- error_injection has no recorder. Add a recording window around #42's first expiry probe. That is test-side
-  instrumentation, like crc's WIRE_34.
-- Note lines: which probe failed and how (card 25: `letThrough`, `bForce`, `recoverStatus` and `outcome` at the
-  `exBadRecover++` site, test :2476), and the init's replies after the first probe (card 11:
-  `getInitCmdReplies()` and `last_init_error`).
+### Are the injections valid by the spec?
 
-**Likely fix, held, and a ruling for Stephen against the spec rule:**
-- restore the realignment after an expired burst only; or
-- clock out the card's block, as a read, before the init's CMD0 when the line is not `$FF`.
+Yes, for the tests behind these four reds: a lost received byte keeps alignment; a read may be aborted at any time
+by CMD12 (`Part1PhysicalLayer.txt:6107`); a data-CRC refusal is a defined token (`:29045`), and the forced bad CRC
+was ruled in on 12-01. Two narrow parts go past the spec: the crc hook replaying after a recovery, and multiblock's
+"no recovery" check.
 
 ### RC3: card 11 answers our CMD12 after a stall with "command CRC error" (red 8)
 
@@ -121,8 +125,10 @@ fault?
 - The same card answers the same stop frame `$00` in 54 of 54 ordinary multi-block stops.
 - The stall's SCK teardown (`XSTOP`, `DIRL _sck`, `DRVL _sck`) is the only non-byte-aligned clock event on that path.
 
-**The evidence:** the same error_injection recorder, around #41's stop. MOSI shows whether our frame was intact.
-RC3 is probably RC2's mechanism seen from the other side: a frame that starts off the byte grid.
+- The `$08` is there on 12-09, 12-10 and 12-11, with and without the removed CS pulse, so the reduction did not
+  cause it. It is unexplained.
+
+**The evidence:** the error_injection recording build, around #41's stop. MOSI shows whether our frame was intact.
 
 ### RC4 (low): which suite leaves card 3's FSInfo free count unknown
 
@@ -139,31 +145,27 @@ hiding an unmount problem.
 - README test counts: at closeout only.
 - Long-name orphans: parked (`PC-LONG-NAME-CLEANUP-LEAVES-AN-ORPHAN-ON-A-CUT`).
 
-## The bench plan: two visits, discovery and then certification
+## The bench plan: a small visit, then certification
 
-### Visit 1: discovery (about 1 h 40 min, two swaps)
+### The small visit (task 346; two card changes)
 
-**Its changes are test-side only:**
-- the fixes for reds 1, 2 and 3;
-- the RC1 note line in multiblock #28;
-- the RC2 note lines in error_injection #42;
-- a recorder window in error_injection, for #41's stop and #42's first expiry probe.
+The driver is unchanged. The only new edit is test-side: two getters on the crc suite's refused-write note line
+(`getCmdPreselectByte()`, `getLastReplyFault()`), to show the byte before the re-send.
 
-**The runs:**
-- **Card 11:** error_injection in the recording build, once with the #41 window and once with the #42 window (≈4 min
-  each), then the 13 suites (15 min) to confirm the test fixes.
-- **Card 25:** error_injection with the #42 notes and the #42 window (≈5 min), then the 13 suites (13 min).
-- **Card 3:** crc_validation `-D WIRE_34 -D W34_REFUSED` (≈2 min); multiblock with notes (≈1 min); then the full sweep
-  with `--audit-each` (≈90 min).
-- APP once (24 min).
-- **Optional, offered to Stephen:** error_injection, multiblock and crc_validation on two more cards (≈10 min each),
-  to see whether card 3's silence and card 11's `$08` are card classes or single cards.
+- **Card 11 (seated):** error_injection with its notes, and its recording build for the stall-stop window (RC3)
+  and the expired-read window (RC2). It also confirms the stall-test fix.
+- **Card 25:** error_injection with its notes, to name the two failing reads (RC2).
+- **Card 3:** multiblock with its note line (which reply triggered the recovery); crc_validation plain and in its
+  recording build (the byte before the re-send); file_write (confirms the setup fix).
 
-### Between the visits, at the desk
+No full sweep, no apparatus run and no seeded-fault run rides along.
 
-Read the captures and name RC1–RC3 with evidence. Bring Stephen the driver fixes they call for; he chooses which to
-accept.
+### Between the visits, at the desk (task 348)
 
-### Visit 2: certification
+Name each cause with its evidence. Bring Stephen the driver fixes they call for; he chooses which to accept, and
+they land as one set.
 
-One seal; APP; full sweeps on cards 3, 25 and 11 (≈4 h with swaps).
+### The certifying visit
+
+One seal; APP; sets A and B on cards 3, 25 and 11, set C once. It also carries what the suite-essentials sprint
+still owes the bench (that plan's section 12 and revision R10).
