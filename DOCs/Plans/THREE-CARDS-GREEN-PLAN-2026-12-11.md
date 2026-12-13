@@ -77,10 +77,19 @@ at crossing 198; the sprint has renumbered some since.
 **crc_validation #34** (log `261211-122515:296-316`):
 - **Traced:** the whole failing call takes 17 ms, so the re-send did not wait out a lost reply (that takes a full
   second). The recovery reason is "phase unknown", status 0: the recovery ran and proved the card good.
-- **Traced, a test defect:** the fault hook's count is not cleared by a recovery, so the test corrupts the retry
-  again (driver `:25442`, `:25566`, `:25661-25682`). That turns a recovered write into "needs power cycle".
-- **Inferred:** the first failure is the driver withholding the re-sent CMD24 because the byte before it was neither
-  `$FF` nor busy (`:23325-23336`). Two other sites raise the same reason and the log cannot separate them.
+- **Traced in code, not shown to be what failed here:** the fault hook's count is cleared only by
+  `clearTestErrors()`, never by a recovery (driver `:25444`, `:10078`), so a retry after a recovery can be corrupted
+  again. The log shows 2 corrupted attempts of 3, which fits the retry dying at its CMD24 with or without one more
+  corrupted attempt.
+- **Traced:** write result 8 is the retry's CMD24 whose frame was never sent (`:25132`): the byte before it was
+  not one the driver sends after.
+- **Traced in the log:** the call holds two raises. The first (reason 2) is recovered, status 0. The second, in
+  the retry, is the one that fails the call; its own reason is overwritten by reason 6 (retry failed), and the
+  final state is "needs power cycle".
+- **Unknown, and the small visit's question:** which driver step made each raise. Several steps raise the same
+  reason (the busy wait `:26794`, the byte before a command `:23507`, an expired command argument `:23348`, the
+  end-of-transaction verdict and its status command), and no record the driver keeps survives the recovery and
+  retry to tell them apart. The step is read from the wire: two recordings, one frozen at each raise.
 - **Traced:** card 3 answered this re-send differently from the Lexar and SanDisk on 12-01 too (-7 against -5).
 
 **multiblock #28** (log `261211-122446:333-340`):
@@ -128,7 +137,8 @@ was ruled in on 12-01. Two narrow parts go past the spec: the crc hook replaying
 - The `$08` is there on 12-09, 12-10 and 12-11, with and without the removed CS pulse, so the reduction did not
   cause it. It is unexplained.
 
-**The evidence:** the error_injection recording build, around #41's stop. MOSI shows whether our frame was intact.
+**The evidence:** the 12-10 stop capture (ledger S60: 62 stops recorded; this stop is `$FF $84 $7F`, 8 of 8, and
+the host's clock counts are whole bytes). Read at the desk for whether our stop frame is intact on MOSI.
 
 ### RC4 (low): which suite leaves card 3's FSInfo free count unknown
 
@@ -149,14 +159,18 @@ hiding an unmount problem.
 
 ### The small visit (task 346; two card changes)
 
-The driver is unchanged. The only new edit is test-side: two getters on the crc suite's refused-write note line
-(`getCmdPreselectByte()`, `getLastReplyFault()`), to show the byte before the re-send.
+The driver is unchanged. The only new edit is test-side, in the crc suite: two recording windows, frozen as the
+driver's card state rises the first time and the second time inside the refused write (`-D WIRE_34 -D W34_RAISE`,
+`-D W34_RAISE_B`), and a note line with the byte before the last command frame and the call's re-send count. The
+visit also carries the framework's proof run, which the sheet check requires of any visit on a changed framework.
 
-- **Card 11 (seated):** error_injection with its notes, and its recording build for the stall-stop window (RC3)
-  and the expired-read window (RC2). It also confirms the stall-test fix.
-- **Card 25:** error_injection with its notes, to name the two failing reads (RC2).
-- **Card 3:** multiblock with its note line (which reply triggered the recovery); crc_validation plain and in its
-  recording build (the byte before the re-send); file_write (confirms the setup fix).
+- **Card 11 (seated):** error_injection with its notes, and its recording build for the expired-read window
+  (RC2). The plain run also confirms the stall-test fix. No new recording of the stall's stop (RC3): the 12-10
+  stop capture already holds it, and it is read at the desk for whether our stop frame is intact.
+- **Card 25:** error_injection with its notes, to name the two failing reads, and the expired-read recording (RC2).
+- **Card 3:** multiblock with its note line (which reply triggered the recovery); crc_validation plain and in the
+  state-raise recording build (the byte that made the driver raise the state); file_write (confirms the setup
+  fix).
 
 No full sweep, no apparatus run and no seeded-fault run rides along.
 

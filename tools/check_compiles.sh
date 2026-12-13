@@ -64,6 +64,8 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silent" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silentb" \
          "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34refused" \
+         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34raise" \
+         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34raiseb" \
          "$ROOT/src/regression-tests/SD_RT_error_injection_tests.spin2#wxstop" \
          "$ROOT/src/regression-tests/SD_RT_error_injection_tests.spin2#wxprobe" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#rec" \
@@ -99,9 +101,9 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # symbols (04) and one at the order's last read (48). The plain entry builds the vehicle's default arm; the arm's refusals (a missing,
     # doubled, out-of-range or excluded symbol) stop the build by #error and have no entry, because
     # every entry here must compile.
-    # "#w34zero", "#w34silent", "#w34silentb" and "#w34refused" are the crc validation suite's recording
+    # "#w34zero", "#w34silent", "#w34silentb", "#w34refused", "#w34raise" and "#w34raiseb" are the crc validation suite's recording
     # build (src/regression-tests/SD_RT_crc_validation_tests.spin2, -D WIRE_34), one build for each of
-    # its windows W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED, which no other target compiles;
+    # its windows W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B, which no other target compiles;
     # their binaries go to a scratch directory as the vehicle's arms' do. Bus capture is built with NEIGHBOUR_56, so each
     # carries it; the recorder defines it unless MON_LANDED_PADS is exported, so no arm needs it to compile.
     # "#wxstop" and "#wxprobe" are the error injection suite's recording build
@@ -210,6 +212,14 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#w34refused"}"
             DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED"
             SCRATCH_BIN="SD_RT_crc_validation_tests_w34refused" ;;
+        *"#w34raise")
+            f="${f%"#w34raise"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_RAISE"
+            SCRATCH_BIN="SD_RT_crc_validation_tests_w34raise" ;;
+        *"#w34raiseb")
+            f="${f%"#w34raiseb"}"
+            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_RAISE_B"
+            SCRATCH_BIN="SD_RT_crc_validation_tests_w34raiseb" ;;
         *"#wxstop")
             f="${f%"#wxstop"}"
             DEFS="-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_STALL_STOP"

@@ -159,6 +159,24 @@
 ''   -D W34_SILENT_B  the suite cog freezes it as the forced read returns (id W2b, FULL)
 ''   -D W34_REFUSED   the watcher freezes it 400 us after a stamp taken just before the write that
 ''                    follows the refused one (id W0, TIME)
+''   -D W34_RAISE     the poller (cog 3) freezes it as the driver's card state first rises above what it
+''                    was at a stamp taken just before the refused write (id W3, EVENT); the suite cog
+''                    closes the window as that write returns
+''   -D W34_RAISE_B   the same, frozen at the state's second rise: the first raise was recovered and
+''                    the state lowered, and a later step of the same call raised it again (id W3b,
+''                    EVENT)
+''
+'' The freeze of these two is made by an event and not by a time: the call is long (many
+'' milliseconds) and the ring holds about 1.5 ms of an active bus, so the capture has to end on the
+'' bytes that raised the state. The poller waits for the stamp, then reads sd.cardState() and counts
+'' the state's rises (a raise counts once; a raise after the driver lowered the state is a new one),
+'' and at the rise the window names it freezes the recorder (mon.freeze() from a cog that is not
+'' the owner). Of the driver it only reads that state, in its own hub slot, and queues no driver
+'' command. The suite cog, as the call returns, stands the poller down and freezes; a freeze the
+'' poller made first is kept (BY_WATCHER). When the state never makes that rise, the suite cog's
+'' freeze is the window's end, and the ring then holds the last of the call's traffic. Several
+'' driver steps raise the state with the same reason, so the step is read from the capture: what
+'' the wire holds just before the freeze.
 ''
 '' After the closing test the suite finishes the recording (mon.finish()) and the instrument prints
 '' the capture's REC CAPTURE, REC READING and REC HEALTH lines and dumps REC META and REC RING
@@ -174,10 +192,10 @@
 '' A reading whose segs_in_call and guard_joined cannot be computed (the window opened too far before
 '' the newest stop, the segment table wrapped inside it, or the recording ran longer than the system
 '' counter's signed span) prints them as na. The build adds no test and no check to a healthy run,
-'' and every other build is unchanged; a watcher stack that reportWorkerStacks() finds damaged, or a
-'' cog 3 that is not free for the watcher, is a scored failure. Each window takes a stamp as its call
-'' starts: mon.mark() for the two the suite cog freezes, mon.freezeAfter()'s for the two the watcher
-'' freezes. The build takes -D NEIGHBOUR_56 on the run
+'' and every other build is unchanged; a watcher or poller stack that reportWorkerStacks() finds
+'' damaged, or a cog 3 that is not free for the watcher or poller, is a scored failure. Each window
+'' takes a stamp as its call starts: mon.mark() for the two the suite cog freezes and for the
+'' event window, mon.freezeAfter()'s for the two the watcher freezes. The build takes -D NEIGHBOUR_56 on the run
 '' line, as every recording does, and is refused with RT_USER_BUILD (a recording is of the suite as
 '' it was run with the stack check, the default build, and its captures are graded against that build
 '' only), with SD_PINS_EXTERNAL (the recorder watches the Edge socket's pins) and with any
@@ -210,8 +228,8 @@ CON
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
      ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
-     ' A WIRE_34 build adds the wire watcher on cog 3 (W34_SILENT and W34_REFUSED only) and the
-     ' bus recorder on cog 7; neither prints, so the mask is the same.
+     ' A WIRE_34 build adds the wire watcher on cog 3 (W34_SILENT and W34_REFUSED) or the wire
+     ' poller on cog 3 (W34_RAISE and W34_RAISE_B) and the bus recorder on cog 7; neither prints, so the mask is the same.
      DEBUG_COGS      = %0000_0011
 
      ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
@@ -354,29 +372,41 @@ CON
 #endif
 #ifdef W34_SILENT
 #ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED"
+#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
 #endif
 #define WIRE_WINDOW
 #endif
 #ifdef W34_SILENT_B
 #ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED"
+#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
 #endif
 #define WIRE_WINDOW
 #endif
 #ifdef W34_REFUSED
 #ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED"
+#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
+#endif
+#define WIRE_WINDOW
+#endif
+#ifdef W34_RAISE
+#ifdef WIRE_WINDOW
+#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
+#endif
+#define WIRE_WINDOW
+#endif
+#ifdef W34_RAISE_B
+#ifdef WIRE_WINDOW
+#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
 #endif
 #define WIRE_WINDOW
 #endif
 #ifdef WIRE_WINDOW
 #ifndef WIRE_34
-#error "W34_ZERO, W34_SILENT, W34_SILENT_B and W34_REFUSED are the windows of the recording build: add -D WIRE_34"
+#error "W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B are the windows of the recording build: add -D WIRE_34"
 #endif
 #else
 #ifdef WIRE_34
-#error "WIRE_34 needs exactly one window: add -D W34_ZERO, -D W34_SILENT, -D W34_SILENT_B or -D W34_REFUSED"
+#error "WIRE_34 needs exactly one window: add -D W34_ZERO, -D W34_SILENT, -D W34_SILENT_B, -D W34_REFUSED, -D W34_RAISE or -D W34_RAISE_B"
 #endif
 #endif
 #ifdef WIRE_34
@@ -411,6 +441,12 @@ CON
 #endif
 #ifdef W34_REFUSED
 #define WIRE_WATCHED
+#endif
+#ifdef W34_RAISE
+#define WIRE_POLLED
+#endif
+#ifdef W34_RAISE_B
+#define WIRE_POLLED
 #endif
 #endif
 
@@ -579,6 +615,20 @@ CON { recording build }
   WIRE_DT_US       = 0
 #endif
 
+#ifdef WIRE_POLLED
+  ' The poller's stack, its requests, and the wait for it to stand down
+  WIRE_POLL_STACK_LONGS = 160
+  WIRE_POLL_IDLE   = 0                          ' wirePollReq: no window open; the poller waits
+  WIRE_POLL_GO     = 1                          ' ... the stamp is taken: freeze when the card state rises
+  WIRE_POLL_STAND_DOWN = 2                      ' ... the suite cog closes the window: freeze nothing
+  WIRE_JOIN_MS     = 100                        ' the longest wait for the poller to stand down
+#ifdef W34_RAISE_B
+  WIRE_POLL_NTH    = 2                          ' the rise that freezes: the second, after the state was lowered
+#else
+  WIRE_POLL_NTH    = 1                          ' the rise that freezes: the first
+#endif
+#endif
+
 DAT { recording build }
 
 #ifdef W34_REFUSED
@@ -590,6 +640,12 @@ wireWin         BYTE    "FULL", 0
 #elseifdef W34_SILENT
 wireId          BYTE    "W2", 0
 wireWin         BYTE    "TIME", 0
+#elseifdef W34_RAISE
+wireId          BYTE    "W3", 0
+wireWin         BYTE    "EVENT", 0
+#elseifdef W34_RAISE_B
+wireId          BYTE    "W3b", 0
+wireWin         BYTE    "EVENT", 0
 #else
 wireId          BYTE    "W2b", 0
 wireWin         BYTE    "FULL", 0
@@ -602,6 +658,15 @@ wireTailBuf     BYTE    0[WIRE_TAIL_MAX]        ' the label's own words, built b
                 ALIGNL
 #ifdef WIRE_WATCHED
 wireRegistered  LONG    0                       ' the watcher's stack was registered with the framework
+#endif
+#ifdef WIRE_POLLED
+wirePollRegistered LONG 0                       ' the poller's stack was registered with the framework
+wirePollCog     LONG    -1                      ' the cog the poller runs on, -1 when none was started
+wirePollReq     LONG    0                       ' WIRE_POLL_*: written by the suite cog, set back to WIRE_POLL_IDLE by the poller
+wirePollFrom    LONG    0                       ' the card state as the stamp was taken
+wirePollFroze   LONG    0                       ' the poller froze the recorder
+wirePollLate    LONG    0                       ' the poller did not stand down within WIRE_JOIN_MS
+wirePollStatus  LONG    0                       ' the poller's freeze()'s
 #endif
 
 wireArmStatus   LONG    0                       ' arm()'s status
@@ -622,6 +687,10 @@ wireHigh        LONG    0                       ' high speed was active as the w
 #ifdef WIRE_WATCHED
 ' The watcher's stack, with the guard long registered after it
 wire_watch_stack LONG   0[WIRE_WATCH_STACK_LONGS + 1]
+#endif
+#ifdef WIRE_POLLED
+' The poller's stack, with the guard long registered after it
+wire_poll_stack LONG    0[WIRE_POLL_STACK_LONGS + 1]
 #endif
 #endif
 
@@ -2643,7 +2712,7 @@ PRI oddR1Arm(r1, bTarget, bBefore) | status, errCode, used, bAfter, bKnown
     utils.evaluateSubBool(bAfter, @"and checking is as it was before the request: the CMD59 was not recorded", bBefore)
     utils.evaluateSubBool(bKnown, @"and the card's CRC mode is not known: the card was not shown to take the command", false)
 
-PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firstStatus, stopsBefore, stops, secondStatus, forcedStatus, bNoAnswer, stopR1, fired, thirdStatus
+PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firstStatus, stopsBefore, stops, secondStatus, forcedStatus, bNoAnswer, stopR1, fired, thirdStatus, preByte, preOp, reSends, reSendsBefore
 ' One test: the read that follows a write refused on every attempt is not left stranded. Some
 ' cards, after a write whose data CRC they refused on every attempt, accept the next write and
 ' then the CMD17 after it, but send no start token; a card left in that read's data state answers
@@ -2676,6 +2745,9 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
 ' @local stopR1 - getLastCMD12R1() after it
 ' @local fired - Times the forced token wait ran out
 ' @local thirdStatus - The read after the forced one
+' @local preByte - The byte before the last command frame the driver sent inside the refused write's call, a recovery's and a retry's commands included (preOp that command's opcode)
+' @local reSends - The write re-sends the driver counted during the refused write's call
+' @local reSendsBefore - getWriteCRCRetryCount() before that call
 
     utils.startTest(@"A read after a write refused on every attempt is not left stranded: a read whose start token never comes is stopped with CMD12, and the read after it delivers the sector")
     ifnot bScratchOk
@@ -2689,8 +2761,16 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
     wireTrigger()                                                               ' the ring records from here: every window this build names comes after
 #endif
     sd.setTestForceWriteError(WRITE_CRC_ATTEMPTS_DOC)                           ' every attempt of the next write goes out with a wrong CRC-16
+    reSendsBefore := sd.getWriteCRCRetryCount()
+#ifdef WIRE_POLLED
+    wirePostPoll()                                                              ' the stamp: the refused write starts here
+#endif
     refusedStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
-    noteRefusedWriteState()
+#ifdef WIRE_POLLED
+    wireFreeze()                                                                ' the window closes as the refused write returns
+#endif
+    preByte, preOp, reSends := noteRefusedWriteState()
+    reSends -= reSendsBefore
     injected := sd.getTestErrorCount()
     sd.clearTestErrors()
     utils.evaluateSubBool(injected >= 1, @"precondition: the write went out with a wrong CRC-16", true)
@@ -2712,6 +2792,7 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
     firstStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
     stops := sd.getTestCmd12StopCount() - stopsBefore
     utils.noteValues5(@"  [strand] refused write: status %d, %u corrupted attempt(s); next write %d; first read %d, CMD12 stops it sent %d", refusedStatus, injected, writeStatus, firstStatus, stops)
+    utils.noteValues3(@"  [strand] as the refused write returned: the byte before the last command sent in the call %x, op %d; write re-sends in the call %d", preByte, preOp, reSends)
     utils.evaluateSubBool(firstStatus == sd.SUCCESS OR firstStatus == sd.E_TIMEOUT, @"the first read delivers, or times out waiting for its start token (a stranded card)", true)
     utils.evaluateSubValue(stops, @"a CMD12 stop was sent exactly when the start token never came", (firstStatus == sd.E_TIMEOUT) ? 1 : 0)
     poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
@@ -2763,15 +2844,24 @@ PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firs
     utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK), @"forced: and the sector holds the block stored before", true)
     utils.showSubTestResults()
 
-PRI noteRefusedWriteState() | state, reason, rReason, rStep, rStatus, wResult, wR1, wDresp
+PRI noteRefusedWriteState() : preByte, preOp, reSends | state, reason, rReason, rStep, rStatus, wResult, wR1, wDresp
 ' Print what the driver holds straight after the refused write, before the next call changes it:
 ' the card state and its reason, the last recovery (reason, step, status), and the write's own
-' result, R1 and data response.
+' result, R1 and data response. The byte clocked in before the last command frame the driver sent
+' (with that command's opcode; after a recovery and a retry it is the retry's last command, and a
+' command the driver's entry gate turned away is not counted) and the driver's running count of
+' write re-sends are read here too and returned, for the caller to print once the calls that follow
+' the refused write have been made.
 '
+' @returns preByte - getCmdPreselectByte()'s byte
+' @returns preOp - getCmdPreselectByte()'s command opcode
+' @returns reSends - getWriteCRCRetryCount()'s count, a total since the card was started
 ' @local state - cardState()'s state (reason its reason)
 ' @local rReason - getLastRecovery()'s reason (rStep its step, rStatus its status)
 ' @local wResult - getWriteDiag()'s result (wR1 the R1, wDresp the data response)
 
+    preByte, preOp := sd.getCmdPreselectByte()
+    reSends := sd.getWriteCRCRetryCount()
     state, reason := sd.cardState()
     rReason, rStep, rStatus, _ := sd.getLastRecovery()
     wResult, wR1, wDresp, _ := sd.getWriteDiag()
@@ -3086,26 +3176,30 @@ PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
 #ifdef WIRE_34
 ' ---- the recording build ---------------------------------------------------------------------------
 ' Nothing below touches the bus or opens a test, and in a healthy run none of it scores a check; a
-' watcher stack found damaged (reportWorkerStacks) or a cog 3 not free for the watcher is a scored
+' watcher or poller stack found damaged (reportWorkerStacks) or a cog 3 not free for it is a scored
 ' failure. The recording is the instrument's (isp_bus_monitor, THE INSTRUMENT): the suite cog arms it
 ' at the start of the run and is its owner, test 34 triggers it, the window this build names freezes
 ' it, and the closing code finishes it, has the instrument print and dump it, and stops it.
 '
-' Arming at the start puts the capture cog on cog 7, and a timed window's watcher on cog 3, before
+' Arming at the start puts the capture cog on cog 7, and a timed window's watcher or an event window's poller on cog 3, before
 ' the driver starts its worker, so the worker takes its cog with both already running. The trigger waits for test 34 because the instrument compares the recording's system-counter
 ' stamps only while the time from trigger() to the freeze is shorter than the counter's signed span
 ' (6.7 s at 320 MHz); triggered at the start of the run, segs_in_call and guard_joined would print as
 ' na. Every frame a window's checks look for is sent by test 34 after the trigger.
 
 PRI wireStart()
-' Runs on the suite cog before the first test: arm the recording, and start a timed window's watcher.
-' The capture cog then waits for wireTrigger(). A recording the instrument refuses is not retried;
-' the suite runs unrecorded and wireFinish() prints the refusal.
+' Runs on the suite cog before the first test: arm the recording, and start a timed window's watcher
+' or the event window's poller. The capture cog then waits for wireTrigger(). A recording the
+' instrument refuses is not retried; the suite runs unrecorded and wireFinish() prints the refusal.
 
     wireArmStatus := mon.arm(mon.TRIG_CALLER, 0)
 #ifdef WIRE_WATCHED
     ifnot wireArmStatus
         wireStartWatcher()
+#endif
+#ifdef WIRE_POLLED
+    ifnot wireArmStatus
+        wireStartPoller()
 #endif
 
 PRI wireTrigger()
@@ -3141,11 +3235,100 @@ PRI wirePost(dtUs)
         wireReached := TRUE
 #endif
 
+#ifdef WIRE_POLLED
+PRI wireStartPoller()
+' Register the poller's stack with the framework and start the poller on the first helper cog, where
+' it waits for wirePostPoll(). The recording is armed and not yet triggered: the poller only waits for
+' a request. A cog that is not free is a scored failure of the guard; no poller runs then, and the
+' suite cog closes the window as its call returns.
+
+    utils.prepWorkerStacks(@wire_poll_stack, 1, WIRE_POLL_STACK_LONGS)
+    wirePollRegistered := TRUE
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"wire poller")
+        wirePollCog := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, wirePollBody(), utils.workerStack(@wire_poll_stack, 0, WIRE_POLL_STACK_LONGS)))
+
+PRI wirePostPoll()
+' Runs on the suite cog just before the call under study: read the card state the poller watches,
+' take the window's stamp (mon.mark()), and post the poller. The state is read first, so the poller
+' freezes only on a rise the call makes, and the stamp is taken before the post, so no freeze comes
+' before it. With the stamp taken the window counts as reached, so a call that never returns still
+' leaves a capture for the finish to print.
+
+    if wireTriggered
+        wireSnapshot()
+        wirePollFrom := wirePollValue()
+        wireMarkStatus := mon.mark()
+        if wireMarkStatus == 0
+            wireReached := TRUE
+        if wirePollCog >= 0
+            wirePollReq := WIRE_POLL_GO
+
+PRI wireStandDown() | startMs
+' Withdraw a post still outstanding and wait up to WIRE_JOIN_MS for the poller to set its request
+' back to WIRE_POLL_IDLE, so that a freeze it is making has finished before the suite cog freezes.
+' A poller that does not answer is noted at the finish.
+'
+' @local startMs - getms() as the wait began
+
+    if wirePollReq <> WIRE_POLL_IDLE
+        wirePollReq := WIRE_POLL_STAND_DOWN
+        startMs := getms()
+        repeat while wirePollReq <> WIRE_POLL_IDLE AND getms() - startMs < WIRE_JOIN_MS
+        if wirePollReq <> WIRE_POLL_IDLE
+            wirePollLate := TRUE
+
+PRI wirePollBody() | low, value, bRose, rises
+' The poller, on the first helper cog. It prints nothing and never returns; wireFinish() stops it.
+' For each post it reads the card state and counts its rises: a read above the level it follows
+' (wirePollFrom at first; the level steps up with each rise and follows the state down when the
+' driver lowers it, so a raise is counted once and a raise after a recovery is a new one). At rise
+' WIRE_POLL_NTH it freezes the recorder (a freeze from a cog that is not the owner, which the
+' instrument takes only while it records); a stand-down that comes first ends the post with no
+' freeze. Either way the poller sets the request back to WIRE_POLL_IDLE last, which is what the
+' suite cog waits for. Of the driver it only reads the card state, in its own hub slot, so the
+' driver's cog runs as it would without it.
+'
+' @local low - the level a rise is judged against
+' @local value - the card state as last read
+' @local bRose - rise WIRE_POLL_NTH was read while the post stood
+' @local rises - the rises counted since the post
+
+    repeat
+        repeat while wirePollReq == WIRE_POLL_IDLE
+        if wirePollReq == WIRE_POLL_GO
+            low := wirePollFrom
+            rises := 0
+            bRose := FALSE
+            repeat while wirePollReq == WIRE_POLL_GO AND NOT bRose
+                value := wirePollValue()
+                if value > low
+                    rises++
+                    bRose := rises >= WIRE_POLL_NTH
+                    low := value                                                ' one rise is counted once
+                low <#= value
+            if bRose AND wirePollReq == WIRE_POLL_GO
+                wirePollStatus := mon.freeze()
+                wirePollFroze := wirePollStatus == 0
+        wirePollReq := WIRE_POLL_IDLE
+
+PRI wirePollValue() : value
+' The driver record whose rise ends the window: the card state (cardState(), a pure accessor that
+' reads the driver's hub variable and queues no command), CST_READY at the lowest.
+'
+' @returns value - the card state
+
+    value, _ := sd.cardState()
+#endif
+
 PRI wireFreeze()
 ' The call under study has returned: freeze the recording from the suite cog (mon.freeze()). A timed
 ' freeze still outstanding is settled there: the watcher's, if it froze first, and otherwise this
-' cog's, at once (E_JOIN_TIMEOUT when the watcher did not answer).
+' cog's, at once (E_JOIN_TIMEOUT when the watcher did not answer). The event window's poller is
+' stood down first, so that a freeze it is making has finished; a freeze it made first is kept.
 
+#ifdef WIRE_POLLED
+    wireStandDown()
+#endif
     wireFreezeStatus := mon.freeze()
     if wireFreezeStatus == 0 OR wireFreezeStatus == mon.E_JOIN_TIMEOUT
         wireReached := TRUE
@@ -3154,7 +3337,9 @@ PRI wireFreeze()
 PRI wireSnapshot()
 ' What the label says of the bus, taken from the driver's hub variables. A window the suite cog
 ' freezes takes it as the freeze is made; a watcher's window takes it when the call returns, which
-' is after the watcher's freeze.
+' is after the watcher's freeze. An event window takes it at the stamp and again when the call
+' returns, and the label carries the second: the bus as the call left it, which after a recovery
+' may not be the bus at the poller's freeze.
 
     wireHp := wireHpOf(sd.getSPIFrequency())
     wireHigh := sd.isHighSpeedActive()
@@ -3177,9 +3362,10 @@ PRI wireReadAfterReturned(status) | bNoAnswer, stops
 
 PRI wireFinish(bSuiteDone) | status
 ' Runs on the suite cog after the closing test, or on cog 0 when the observer stopped a suite that did
-' not finish, and runs once: a second call returns at once. Cog 0 first adopts the recording, which
-' the stopped suite cog owned. A recording test 34 never triggered is triggered here, so finish()
-' freezes it at once and the window reads as not reached. The recording is then finished
+' not finish, and runs once: a second call returns at once. The event window's poller, when there is
+' one, is stood down and stopped first, so nothing freezes the recording while it is finished. Cog 0
+' then adopts the recording, which the stopped suite cog owned. A recording test 34 never triggered
+' is triggered here, so finish() freezes it at once and the window reads as not reached. The recording is then finished
 ' (mon.finish(): the watcher stopped, the recorder frozen if no window froze it, the readings worked
 ' out, and cog 7 and its lock given back), the watcher's stack judged, and the capture printed and
 ' dumped by the instrument; or, where the recording was refused or the window was never reached,
@@ -3202,12 +3388,24 @@ PRI wireFinish(bSuiteDone) | status
     if wireFinishStarted
         return
     wireFinishStarted := TRUE
+#ifdef WIRE_POLLED
+    if wirePollCog >= 0
+        wireStandDown()
+        cogstop(wirePollCog)
+#endif
     wireHeld(wireArmStatus, @"arm()")
     wireHeld(wireWatchStatus, @"setWatcher()")
     wireHeld(wireTrigStatus, @"trigger()")
     wireHeld(wireMarkStatus, @"mark()")
     wireHeld(wirePostStatus, @"freezeAfter()")
+#ifdef WIRE_POLLED
+    wireHeld(wirePollStatus, @"the poller's freeze()")
+#endif
     wireHeld(wireFreezeStatus, @"freeze()")
+#ifdef WIRE_POLLED
+    if wirePollLate
+        utils.noteValue(@"  wire recording: the poller did not stand down within %u ms", WIRE_JOIN_MS)
+#endif
     status := wireArmStatus
     if status == 0 AND bSuiteDone == 0
         status := wireHeld(mon.adopt(), @"adopt()")
@@ -3223,12 +3421,19 @@ PRI wireFinish(bSuiteDone) | status
     if wireRegistered
         utils.reportWorkerStacks(@wire_watch_stack, 1, WIRE_WATCH_STACK_LONGS)
 #endif
+#ifdef WIRE_POLLED
+    if wirePollRegistered
+        utils.reportWorkerStacks(@wire_poll_stack, 1, WIRE_POLL_STACK_LONGS)
+#endif
     if status
         wireHeld(mon.printNoCapture(WIRE_SEQ, status, wireTail(FALSE)), @"printNoCapture()")
         return
     if wireReached
         wireHeld(mon.printLabel(WIRE_SEQ, wireTail(TRUE)), @"printLabel()")
         utils.note(@"  the suite's stranded-read test, recorded: the window is the one this build names")
+#ifdef WIRE_POLLED
+        utils.noteValue(@"  the poller froze the window %d (0: the suite cog's freeze ended it, or the finish when the call did not return)", wirePollFroze & 1)
+#endif
         wireHeld(mon.printReading(WIRE_SEQ, -1), @"printReading()")
         wireHeld(mon.printHealth(WIRE_SEQ), @"printHealth()")
         wireHeld(mon.dump(WIRE_SEQ, bSuiteDone), @"dump()")

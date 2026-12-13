@@ -734,7 +734,8 @@ else
     # the run that was made for the capture is lost.
     check_file src/regression-tests/SD_RT_crc_validation_tests.spin2 \
         "-D NEIGHBOUR_56 -D WIRE_34 -D W34_ZERO" "-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT" \
-        "-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT_B" "-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED"
+        "-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT_B" "-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED" \
+        "-D NEIGHBOUR_56 -D WIRE_34 -D W34_RAISE" "-D NEIGHBOUR_56 -D WIRE_34 -D W34_RAISE_B"
     check_file src/regression-tests/SD_RT_error_injection_tests.spin2 \
         "-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_STALL_STOP" "-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_FIRST_PROBE"
     # The shipped benchmark: the catalog pass runs it on every card, in the standard and the
