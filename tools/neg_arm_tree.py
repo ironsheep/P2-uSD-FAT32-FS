@@ -37,8 +37,8 @@ tools/logs/f4-neg-shim/ as
     emits no code and no data, so the old driver's code and DAT layout are unchanged by that
     block, so a program built without the DEBUG flag compiles to the same size with it as without.
 
-  * testInvalidateCacheRange() cannot be shimmed: it needs the new worker command. The
-    multihandle suite is therefore built WITHOUT its three sign-bit tests (the method
+  * testInvalidateCacheRange() cannot be shimmed: it needs the new worker command. A
+    multihandle suite that calls it is therefore built WITHOUT its three sign-bit tests (the method
     testCacheRangeSignBit keeps its group line and a note); the titles are printed as
     "argued by reading". The rest of that suite is built and runs. A whole-suite refusal was
     not chosen because the other 90-odd checks of that suite are exactly the ones a negative arm
@@ -297,7 +297,11 @@ def write_bytes_atomic(path, data):
 
 def strip_sign_bit_tests(suite_text):
     """The multihandle suite without the three tests that call testInvalidateCacheRange().
-    Returns (new text, the titles removed). Refused unless the method occurs exactly once."""
+    Returns (new text, the titles removed). A suite that holds no such method and makes no such call is
+    returned as it is, with no title. Refused when the method occurs more than once, or when the call is
+    made with no such method."""
+    if suite_text.count(SIGN_BIT_METHOD_HEAD) == 0 and "testInvalidateCacheRange" not in suite_text:
+        return suite_text, []
     if suite_text.count(SIGN_BIT_METHOD_HEAD) != 1:
         raise Refused("testCacheRangeSignBit occurs %d time(s) in the suite, not exactly once"
                       % suite_text.count(SIGN_BIT_METHOD_HEAD))
@@ -474,6 +478,14 @@ def selftest():
             expect("a method that no longer holds three calls is refused", False)
         except Refused:
             expect("a method that no longer holds three calls is refused", True)
+        plain = "PUB x()\n\nPRI next()\n    x := 1\n"
+        expect("a suite with no sign-bit method and no such call is returned as it is, with no title",
+               strip_sign_bit_tests(plain) == (plain, []))
+        try:
+            strip_sign_bit_tests(plain + "    cleared := sd.testInvalidateCacheRange(1, 2, 3)\n")
+            expect("the call with no sign-bit method is refused", False)
+        except Refused:
+            expect("the call with no sign-bit method is refused", True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print("selftest: %s" % ("all cases behaved" if failures == 0 else "%d case(s) WRONG" % failures))
