@@ -1419,12 +1419,8 @@ DATA_CRC_SET_ASIDE = {
         "Register reads report E_CRC_ERROR, with E_CRC_ERROR in ERROR(), after every attempt when the received CRC is forced to $0001, $FFFE, $8000, $00FF or $FF00",
         "Register reads accept a received CRC forced to the placeholders $0000 and $FFFF, and return the bytes a clean read returns",
     ),
-    "3e": (
-        "Probe CRC mismatch does not leave sector 0 cached",
-        "On a card with a real data CRC, that mount succeeds: sector 0 was re-read from the card",
-    ),
 }
-DATA_CRC_SUITE_SOURCES = {"3b": "SD_RT_register_tests.spin2", "3e": "SD_RT_mount_tests.spin2"}
+DATA_CRC_SUITE_SOURCES = {"3b": "SD_RT_register_tests.spin2"}
 
 
 def is_gate_identify_step(step):

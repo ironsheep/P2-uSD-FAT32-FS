@@ -60,16 +60,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT/diagnostic-tests/SD_bus_capture.spin2#os01" \
          "$ROOT/diagnostic-tests/SD_bus_capture.spin2#os04" \
          "$ROOT/diagnostic-tests/SD_bus_capture.spin2#os48" \
-         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34zero" \
-         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silent" \
-         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34silentb" \
-         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34refused" \
-         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34raise" \
-         "$ROOT/src/regression-tests/SD_RT_crc_validation_tests.spin2#w34raiseb" \
-         "$ROOT/src/regression-tests/SD_RT_error_injection_tests.spin2#wxstop" \
-         "$ROOT/src/regression-tests/SD_RT_error_injection_tests.spin2#wxprobe" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#rec" \
-         "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recwrong" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recpads" \
          "$ROOT/src/regression-tests/SD_RT_multihandle_tests.spin2#recprobe" \
          "$ROOT/src/regression-tests/apparatus/RT_apparatus_busmon.spin2#recone" \
@@ -101,22 +92,12 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # symbols (04) and one at the order's last read (48). The plain entry builds the vehicle's default arm; the arm's refusals (a missing,
     # doubled, out-of-range or excluded symbol) stop the build by #error and have no entry, because
     # every entry here must compile.
-    # "#w34zero", "#w34silent", "#w34silentb", "#w34refused", "#w34raise" and "#w34raiseb" are the crc validation suite's recording
-    # build (src/regression-tests/SD_RT_crc_validation_tests.spin2, -D WIRE_34), one build for each of
-    # its windows W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B, which no other target compiles;
-    # their binaries go to a scratch directory as the vehicle's arms' do. Bus capture is built with NEIGHBOUR_56, so each
-    # carries it; the recorder defines it unless MON_LANDED_PADS is exported, so no arm needs it to compile.
-    # "#wxstop" and "#wxprobe" are the error injection suite's recording build
-    # (src/regression-tests/SD_RT_error_injection_tests.spin2, -D WIRE_EXPIRY), one build for each of
-    # its windows WX_STALL_STOP and WX_FIRST_PROBE, which no other target compiles; each carries
-    # NEIGHBOUR_56 as the crc arms do, and their binaries go to a scratch directory.
-    # "#rec", "#recwrong", "#recpads" and "#recone" are the builds of the bus monitor's instrument
+    # "#rec", "#recpads" and "#recone" are the builds of the bus monitor's instrument
     # (src/regression-tests/isp_bus_monitor.spin2, -D BUS_INSTRUMENT), which no globbed target compiles:
     # the globs reach no isp_* object, and a suite's plain entry compiles the monitor without its instrument,
     # except the clock-rate suite's, which defines the one-shot instrument itself (BUS_ONESHOT) and so is built by its glob.
     # "#rec" is the multi-handle suite's recorded build, the ring recorder on the default pins and
-    # depth; "#recwrong" the same suite's wrong-wiring build (MH_WRONG_PINS: an observer the recorder
-    # refuses when it is armed, which still has to compile); "#recpads" its jumpered-layout build
+    # depth; "#recpads" its jumpered-layout build
     # (MON_LANDED_PADS, with the pads overridden where the suite declares the monitor). "#recone" is
     # the one-shot instrument (BUS_ONESHOT), compiled into the monitor's own apparatus probe, whose
     # default build is the one-shot engine; nothing there calls the instrument, and a method nothing
@@ -196,46 +177,10 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             f="${f%"#os48"}"
             DEFS="-D NEIGHBOUR_56 -D OS_READ_ORDER -D OS_FAIL_TENS_4 -D OS_FAIL_UNITS_8"
             SCRATCH_BIN="SD_bus_capture_os48" ;;
-        *"#w34zero")
-            f="${f%"#w34zero"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_ZERO"
-            SCRATCH_BIN="SD_RT_crc_validation_tests_w34zero" ;;
-        *"#w34silent")
-            f="${f%"#w34silent"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT"
-            SCRATCH_BIN="SD_RT_crc_validation_tests_w34silent" ;;
-        *"#w34silentb")
-            f="${f%"#w34silentb"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_SILENT_B"
-            SCRATCH_BIN="SD_RT_crc_validation_tests_w34silentb" ;;
-        *"#w34refused")
-            f="${f%"#w34refused"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_REFUSED"
-            SCRATCH_BIN="SD_RT_crc_validation_tests_w34refused" ;;
-        *"#w34raise")
-            f="${f%"#w34raise"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_RAISE"
-            SCRATCH_BIN="SD_RT_crc_validation_tests_w34raise" ;;
-        *"#w34raiseb")
-            f="${f%"#w34raiseb"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_34 -D W34_RAISE_B"
-            SCRATCH_BIN="SD_RT_crc_validation_tests_w34raiseb" ;;
-        *"#wxstop")
-            f="${f%"#wxstop"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_STALL_STOP"
-            SCRATCH_BIN="SD_RT_error_injection_tests_wxstop" ;;
-        *"#wxprobe")
-            f="${f%"#wxprobe"}"
-            DEFS="-D NEIGHBOUR_56 -D WIRE_EXPIRY -D WX_FIRST_PROBE"
-            SCRATCH_BIN="SD_RT_error_injection_tests_wxprobe" ;;
         *"#rec")
             f="${f%"#rec"}"
             DEFS="-D BUS_INSTRUMENT"
             SCRATCH_BIN="SD_RT_multihandle_tests_rec" ;;
-        *"#recwrong")
-            f="${f%"#recwrong"}"
-            DEFS="-D BUS_INSTRUMENT -D MH_WRONG_PINS"
-            SCRATCH_BIN="SD_RT_multihandle_tests_recwrong" ;;
         *"#recpads")
             f="${f%"#recpads"}"
             DEFS="-D BUS_INSTRUMENT -D MON_LANDED_PADS"

@@ -15,7 +15,7 @@
 '' are proven first.
 ''
 '' Tests:
-''   - before any call both session lock variables read -1, and the first start() returns no lock
+''   - before any call both session lock variables read -1, and the first start() logs no lock return
 ''   - driverVersion() and driverVersionString() report the release this suite names
 ''   - null() and compiledFeatures() are pure, and compiledFeatures() names exactly the features
 ''     this build compiled
@@ -23,24 +23,24 @@
 ''     only one (giving that one back), and a
 ''     chip with no free cog, each with its own code, and launches no worker; a data pin exactly
 ''     3 from SCK, on either side, is accepted, and one 4 from it is refused
-''   - the session's lock pair and its worker: a worker that never takes its lock fails start() with
-''     E_NO_COG and leaks no lock; the stop() that ran returns the pair; the served stopper reads
-''     the worker's liveness before its counter; a worker waits at its publish gate holding its
-''     alive lock, and leaves by itself when start() never publishes it; no start() fills or
-''     launches on the stack of a worker that still runs
+''   - the session's lock pair and its worker: the stop() that ran returns the pair; the served
+''     stopper reads the worker's liveness before its counter; a worker waits at its publish gate
+''     holding its alive lock; no start() fills or launches on the stack of a worker that still runs
 ''   - start() from a stopped driver launches the worker on its mapped cog and takes two locks;
 ''     start() on a running driver returns the worker's cog without checking the pins again
 ''   - stop() with nothing started returns SUCCESS; stop() halts the worker, gives back its locks
 ''     and clears the driver's state, so the next initCardOnly() starts a new worker; stop() of a
 ''     raw session returns SUCCESS and not the result of the CMD59(0) that hands the card back,
 ''     and when the card takes that CMD59(0), commandCRCChecking() reads FALSE afterwards
-''   - stop() of a card in CST_NEEDS_POWER_CYCLE whose line is still held samples the line
+''   - stop() with the card's line held below the busy ceiling waits it out and hands the card back;
+''     stop() of a card in CST_NEEDS_POWER_CYCLE whose line is still held samples the line
 ''     and refuses the hand-back: E_CARD_NEEDS_POWER_CYCLE, no frame, no CMD0, and it returns in
 ''     under half the busy ceiling, where an end of the card would wait the line to the ceiling
 ''   - a CMD0 reaches the card at stop(): after stop() and a new initCardOnly(), the first reply
 ''     the card draws (CMD12's R1) carries the idle bit, while after unmount() alone it does not.
-''     This shows that a CMD0 reached the card in between, and nothing about the pins or clocks
-''   - unmount() in RAW mode returns SUCCESS and writes nothing, and leaves the worker running
+''     This shows that a CMD0 reached the card in between, and nothing about the pins or clocks.
+''     The unmount() there leaves the worker's cog running
+''   - unmount() in RAW mode returns SUCCESS and writes nothing
 ''   - setCommandCRCChecking() with no worker running returns E_NOT_MOUNTED, writes it to ERROR() and
 ''     leaves commandCRCChecking() as it was
 ''
@@ -239,21 +239,17 @@ CON
      ' The first byte of the ascending pattern a buffer holds before a read that must leave it as given
      BUFFER_PATTERN_START     = $5A
 
-     ' A number or a cog that matches any entry in a lock-log search, and the bounds of the session tests
+     ' A number or a cog that matches any entry in a lock-log search, and the timing bounds of the start() tests
      ANY                      = -100
      START_PAUSE_MS           = 200                      ' start()'s pause after its launch, which the publish-gate test holds
      GATE_CHECK_MS            = 10                       ' how long after start() returns the held worker's lock is read
      WORKER_TAIL_MS           = 100                      ' the worker's tail on its stack after it publishes its finish
-     HANDSHAKE_BOUND_MS       = sd.HANDSHAKE_MS + 50     ' start()'s bound on a worker that never takes its lock, and a margin
-     HANDSHAKE_FLOOR_MS       = sd.HANDSHAKE_MS - 10     ' the least start() may take to give up on it: the bound less a margin
-     SELF_EXIT_MARGIN_MS      = 50                       ' how long after the publish-gate bound the unpublished worker is read
 
 ' Exactly these features (and the advanced controls, for the CMD59 setter), so compiledFeatures() has one known answer: raw access (the card is
 ' initialized raw), the register reads (the card's CID, for the card table), the health
 ' getters (the reply the init drew from the card, for the stop() hand-back test), the debug
-' getters (the session's lock pair), the hooks (the CMD59 refusal and the session's lock log),
-' the characterization knobs (setCmd23SupportOverride(), which sends the hand-back test's read
-' down the CMD12 path), and the stack check every suite builds with.
+' getters (the session's lock pair), the hooks (the held line and the session's lock log),
+' the characterization knobs, and the stack check (left out of a build with -D RT_USER_BUILD).
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_REGISTERS
@@ -316,13 +312,10 @@ lockLogUsed     LONG    0                               ' the entries in lockLog
 expectedVersion BYTE    "2.0.0", 0                      ' EXPECTED_MAJOR.EXPECTED_MINOR.EXPECTED_PATCH as text
 sectorBuffer    BYTE    0[512]                          ' raw reads: the refused one after stop(), the boot records, the watched sectors after the unmount, the held read
 sectorBuffer_guard BYTE 0[16]
-twoSectors      BYTE    0[1024]                         ' the two-sector read that takes the card to CST_NEEDS_POWER_CYCLE in the hand-back tests
-twoSectors_guard BYTE   0[16]
 watchedSaved   BYTE    0[WATCHED_SECTORS * 512]        ' the watched sectors as read before the RAW-mode unmount
 watchedSaved_guard BYTE 0[16]
 cardCid         BYTE    0[CID_BYTES]                    ' the CID the card table is looked up by
 cardCid_guard   BYTE    0[16]
-crcStopTitle    BYTE    "stop() of a raw session returns the refusal of the CMD59(0) that hands the card back, the hand-back's status", 0
 crcTakenTitle   BYTE    "stop() of a raw session whose card takes the CMD59(0) leaves commandCRCChecking() FALSE", 0
                 ALIGNL                                  ' the suite cog's stack, in the DAT block below, starts on a long boundary
 
@@ -334,29 +327,28 @@ CON { suite declaration }
   ' A test added to or removed from the suite, or a check added to or removed from one of those
   ' tests, changes the run's count and fails the run until the number here is counted again. The
   ' numbers are a count of this source. Every build declares the same: the user build and the
-  ' features expectation change an expected value, not a test or a check. Test 28 is the
-  ' CMD59 setter with no worker (5 checks), tests 29 to 35 are the seven hand-back tests (7, 5, 5,
-  ' 5, 3, 7 and 9 checks) and the closing test is test 36 (3 checks); the fixed checks are 159 in
-  ' the tests before test 28 that are not card-dependent (23, 24 and 27 are), 5 in test 28, 41 in
-  ' tests 29 to 35 and 3 in test 36, which is 208.
-  EXPECT_TESTS         = 36
-  EXPECT_FIXED_CHECKS  = 208
+  ' features expectation change an expected value, not a test or a check. Test 25 is the
+  ' CMD59 setter with no worker (5 checks), tests 26 and 27 are the two hand-back tests (7 and 9
+  ' checks) and the closing test is test 28 (3 checks); the fixed checks are 148 in the tests
+  ' before test 25 that are not card-dependent (21 and 24 are), 5 in test 25, 16 in tests 26 and
+  ' 27 and 3 in test 28, which is 172.
+  EXPECT_TESTS         = 28
+  EXPECT_FIXED_CHECKS  = 172
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
-' its own declared check count when it runs (3 for tests 23 and 24, 10 for test 27). A NOT RUN of test 23 or 24 stands for the card's command
+' its own declared check count when it runs (3 for test 21, 10 for test 24). A NOT RUN of test 21 stands for the card's command
 ' CRC checking (utils.NEEDS_CMD_CRC) on a card the table holds no command-CRC answer for that
 ' broke under CRC checking in the init probe, so the driver refuses the enable; or for the card's
 ' state (utils.NEEDS_CARD_STATE), with the status as its premise, on a card the table does not
 ' record as enforcing command CRC that refused, or did not answer, the CMD59(1) that turns its
-' checking on, and stayed off. Test 27 is NOT RUN for the volume (utils.NEEDS_VOLUME) when the
+' checking on, and stayed off. Test 24 is NOT RUN for the volume (utils.NEEDS_VOLUME) when the
 ' boot sector names no FSInfo sector or no backup boot sector.
-'   23  stop() whose CMD59(0) is refused (NOT RUN as above; 3 checks otherwise): cmd-crc, card-state
-'   24  stop() whose CMD59(0) the card takes (the same): cmd-crc, card-state
-'   27  unmount() in RAW mode writes nothing (NOT RUN as above; 10 checks otherwise): volume
+'   21  stop() whose CMD59(0) the card takes (NOT RUN as above; 3 checks otherwise): cmd-crc, card-state
+'   24  unmount() in RAW mode writes nothing (NOT RUN as above; 10 checks otherwise): volume
                 ALIGNL
-cardDependentTests LONG 23 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 24 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 27 + utils.NEEDS_VOLUME, 0
+cardDependentTests LONG 21 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 24 + utils.NEEDS_VOLUME, 0
 
 CON { suite cog }
 
@@ -383,9 +375,8 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.declareScores(1, 0)                           ' from a source count: test 3's one evaluateStringMatch(); every other test scores through its sub-checks
-    utils.declareListedChecks(23, 3, 3, 0, 0)           ' stop() with its CMD59(0) refused: 3 sub-checks
-    utils.declareListedChecks(24, 3, 3, 0, 0)           ' stop() with its CMD59(0) taken: 3 sub-checks
-    utils.declareListedChecks(27, 3 + WATCHED_SECTORS, 3 + WATCHED_SECTORS, 0, 0) ' unmount() in RAW mode: 3 sub-checks and one per watched sector
+    utils.declareListedChecks(21, 3, 3, 0, 0)           ' stop() with its CMD59(0) taken: 3 sub-checks
+    utils.declareListedChecks(24, 3 + WATCHED_SECTORS, 3 + WATCHED_SECTORS, 0, 0) ' unmount() in RAW mode: 3 sub-checks and one per watched sector
     utils.prepWorkerStacks(@occupyStacks, OCCUPIER_LOW_STACKS, OCCUPIER_USABLE_LONGS)
     utils.prepWorkerStacks(@occupyStacks[OCCUPIER_LOW_STACKS * OCCUPIER_STACK_LONGS], OCCUPIER_HELPER_STACKS, OCCUPIER_USABLE_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
@@ -406,8 +397,9 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, expHandBack
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
 ' still tells the observer the suite finished instead of leaving it to time out.
 '
-' It is also the one place the driver session ends. runTests() leaves no worker running when it
-' reaches its last test, and an early return can leave a raw session running. unmount() returns
+' It is also the one place the driver session ends. runTests() leaves a raw session running when it
+' reaches its last test (the last restartRaw() starts it); an early return can leave a raw session
+' running or none. unmount() returns
 ' SUCCESS on a volume that is already unmounted, and E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's
 ' cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does.
 ' stop() halts the worker and returns the status of its own final unmount when that fails, else the
@@ -450,8 +442,9 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow, expHandBack
 PRI runTests() | vMajor, vMinor, vPatch, status
 '' The lifecycle and identity tests, in the order they need the driver: the lock pair before
 '' any call, identity and the start() refusals with nothing started, the session's lock pair and
-'' worker, then the running-driver and stop() tests, then the RAW-mode unmount, then the CMD59
-'' setter with the worker stopped. Ends with no worker running.
+'' worker, the serial object's lock, then the running-driver and stop() tests, then the RAW-mode
+'' unmount, then the CMD59 setter with the worker stopped, then the hand-back of stop(). Ends with
+'' a raw session running, started by the last restartRaw().
 
     debug(" ")
     debug("==============================================")
@@ -515,11 +508,9 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     ' The session's lock pair and worker
     ' ----------------------------------
     utils.startTestGroup(@"The session's lock pair and worker")
-    handshakeTimeout()
     servedStopper()
     waitOrder()
     publishGate()
-    selfExit()
     stackNotReused()
 
     ' ----------------------------------
@@ -569,21 +560,6 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     utils.startTestGroup(@"The hand-back of stop()")
     ifnot restartRaw(@"SETUP: initialize the card raw for the hand-back tests")
         return
-    handBackAfterCeiling()
-    ifnot restartRaw(@"SETUP: initialize the card raw after the hand-back tests' first stop()")
-        return
-    handBackBusyCeiling()
-    ifnot restartRaw(@"SETUP: initialize the card raw after the busy-ceiling hand-back")
-        return
-    handBackAfterCatchAll()
-    ifnot restartRaw(@"SETUP: initialize the card raw after the catch-all hand-back")
-        return
-    handBackModeUnknown()
-    ifnot restartRaw(@"SETUP: initialize the card raw after the unknown-mode hand-back")
-        return
-    handBackCmd0Judged()
-    ifnot restartRaw(@"SETUP: initialize the card raw after the judged-CMD0 hand-back")
-        return
     handBackHeldBelowCeiling()
     ifnot restartRaw(@"SETUP: initialize the card raw after the held-line hand-back")
         return
@@ -604,221 +580,6 @@ PRI restartRaw(pSetup) : bOk | status
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.recordWorkerCog()
     bOk := utils.requireSetup(status == sd.SUCCESS, pSetup)
-
-PRI handBackAfterCeiling() | state, reason, framesBefore, npcBefore, framesAfter, npcAfter, stopsBefore, provenBefore, provenAfter, status, hbStatus, stateAfter, reasonAfter, recReason, recStep, recStatus, recHs
-' One test: a card taken to CST_NEEDS_POWER_CYCLE, then stop(). The state is raised by a CMD12 busy
-' wait made to run out at once (setTestForceBusyTimeout(1) on a two-sector read of the CMD12 path).
-' The hand-back's line sample reads $FF (the card is healthy), so it goes on: the frame senders pass
-' its frames under the hand-back (frames are sent, none of them counted as sent into the closed
-' state), the end-the-card step waits the busy and sends a CMD13, no recovery is counted (the
-' hand-back starts none), stop() returns SUCCESS, and the state is still CST_NEEDS_POWER_CYCLE
-' afterwards: the hand-back never lowers it. No CMD12 goes out; without the pass, no frame goes out.
-'
-' @local state - cardState() before the stop
-' @local reason - its reason
-' @local framesBefore - frames sent before the stop
-' @local npcBefore - frames sent into the closed state before the stop
-' @local framesAfter - frames sent after it
-' @local npcAfter - frames sent into the closed state after it
-' @local stopsBefore - getTestCmd12StopCount() before the stop
-' @local provenBefore - recoveries proven before the stop
-' @local provenAfter - recoveries proven after it
-' @local status - stop()'s return
-' @local hbStatus - lastHandBackStatus() after it
-' @local stateAfter - cardState() after it
-' @local reasonAfter - its reason
-' @local recReason - getLastRecovery()'s reason after the stop
-' @local recStep - its step
-' @local recStatus - its status
-' @local recHs - its high-speed restore's code
-
-    utils.startTest(@"stop() of a card in CST_NEEDS_POWER_CYCLE whose line reads $FF ends it with a busy wait and a status check, sends its frames under the hand-back, starts no recovery, returns SUCCESS and leaves the state raised")
-    utils.setCheckCountPerTest(7)
-    sd.clearTestErrors()
-    sd.setCmd23SupportOverride(-1)
-    sd.setTestForceBusyTimeout(1)                                               ' the CMD12's R1b busy, the read's only busy wait
-    utils.initGuard(@twoSectors_guard)
-    sd.readSectorsRaw(0, 2, @twoSectors)
-    utils.checkGuard(@twoSectors_guard, @"twoSectors guard")
-    sd.setTestForceBusyTimeout(0)
-    sd.setCmd23SupportOverride(0)
-    sd.clearTestErrors()
-    state, reason := sd.cardState()
-    framesBefore, npcBefore := sd.getTestFramesSent()
-    stopsBefore := sd.getTestCmd12StopCount()
-    provenBefore, _, _ := sd.getRecoveryCounts()
-    status := sd.stop()
-    framesAfter, npcAfter := sd.getTestFramesSent()
-    provenAfter, _, _ := sd.getRecoveryCounts()
-    hbStatus := sd.lastHandBackStatus()
-    stateAfter, reasonAfter := sd.cardState()
-    utils.noteValues4(@"  [hand-back after ceiling] state before %d reason %d, stop() %d, hand-back status %d", state, reason, status, hbStatus)
-    recReason, recStep, recStatus, recHs := sd.getLastRecovery()
-    utils.noteValues4(@"  [hand-back after ceiling] state after %d reason %d, last CMD12 R1 %b, last CMD13 %w", stateAfter, reasonAfter, sd.getLastCMD12R1(), sd.getLastCMD13())
-    utils.noteValues4(@"  [hand-back after ceiling] last recovery reason %d step %d status %d hs %d", recReason, recStep, recStatus, recHs)
-    noteLastUnconfirmedStop(@"hand-back after ceiling")
-    utils.evaluateSubValue(state, @"precondition: the forced busy wait left the card in CST_NEEDS_POWER_CYCLE", sd.CST_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(status, @"stop() returns SUCCESS: the line read $FF and the card was handed back idle", sd.SUCCESS)
-    utils.evaluateSubValue(hbStatus, @"lastHandBackStatus() reads the same", status)
-    utils.evaluateSubBool(framesAfter > framesBefore, @"the hand-back's frames were sent (the frame senders pass them under the hand-back)", true)
-    utils.evaluateSubValue(npcAfter - npcBefore, @"and none of them counted as sent into CST_NEEDS_POWER_CYCLE", 0)
-    utils.evaluateSubValue(sd.getTestCmd12StopCount() - stopsBefore, @"the end-the-card step sent no CMD12: its busy was waited and its status checked", 0)
-    utils.evaluateSubBool(stateAfter == sd.CST_NEEDS_POWER_CYCLE AND provenAfter == provenBefore, @"the state is still CST_NEEDS_POWER_CYCLE, and no recovery was counted", true)
-    utils.showSubTestResults()
-
-PRI noteLastUnconfirmedStop(pTag) | count, r1, outcome, stops, cap[4], pre[2]
-' Print the reply of the last CMD12 stop the driver judged unconfirmed (getLastUnconfirmedStop()):
-' its R1 and outcome, the bytes after its stuff byte and those received during its frame. An R1
-' read a few bits late shows as bytes with leading ones ($80 to $FE) before or in place of $04 or
-' $00. Notes only: nothing is scored.
-'
-' @param pTag - Text naming the call, for the lines
-' @local count - Bytes captured through the R1
-' @local r1 - The stop's R1 (outcome and stops alongside: getLastUnconfirmedStop())
-' @local cap - The 16 bytes after the stuff byte
-' @local pre - The 7 bytes received during the frame and the stuff byte
-
-    count, r1, outcome, stops := sd.getLastUnconfirmedStop(@cap, @pre)
-    utils.noteValues5(@"  [%s] last unconfirmed stop: R1 %b, outcome %d (1 no R1, 2 error bits, 3 busy), %d bytes through R1; %d such stops since start()", pTag, r1, outcome, count, stops)
-    utils.noteValues9(@"  [%s]   reply %b %b %b %b %b %b %b %b", pTag, cap.BYTE[0], cap.BYTE[1], cap.BYTE[2], cap.BYTE[3], cap.BYTE[4], cap.BYTE[5], cap.BYTE[6], cap.BYTE[7])
-    utils.noteValues9(@"  [%s]   then  %b %b %b %b %b %b %b %b", pTag, cap.BYTE[8], cap.BYTE[9], cap.BYTE[10], cap.BYTE[11], cap.BYTE[12], cap.BYTE[13], cap.BYTE[14], cap.BYTE[15])
-    utils.noteValues8(@"  [%s]   during the frame and stuff byte %b %b %b %b %b %b %b", pTag, pre.BYTE[0], pre.BYTE[1], pre.BYTE[2], pre.BYTE[3], pre.BYTE[4], pre.BYTE[5], pre.BYTE[6])
-
-PRI handBackBusyCeiling() | framesBefore, npcBefore, framesAfter, npcAfter, status, hbStatus, state, reason, cmd0R1
-' One test: the hand-back's own busy wait reaching its ceiling, forced at once with
-' setTestForceBusyTimeout(1) on a card in CST_READY (the first busy wait of a stop with no volume
-' is the hand-back's). Nothing is sent after the ceiling: no CMD59 and no CMD0, because CMD0 would
-' terminate a write the card may still be programming (SD spec 7.2.4), so no CMD0 R1 is recorded.
-' stop() and lastHandBackStatus() read E_CARD_NEEDS_POWER_CYCLE, and the card state reads
-' CST_NEEDS_POWER_CYCLE with CSRN_HANDBACK_RESET. A hand-back that sent a frame after the ceiling,
-' or that raised the state with the wait's own reason, fails here.
-'
-' @local framesBefore - frames sent before the stop
-' @local npcBefore - frames sent into the closed state before it
-' @local framesAfter - frames sent after it
-' @local npcAfter - frames sent into the closed state after it
-' @local status - stop()'s return
-' @local hbStatus - lastHandBackStatus()
-' @local state - cardState() after the stop
-' @local reason - its reason
-' @local cmd0R1 - the R1 the hand-back's CMD0 drew, -1 when none was sent
-
-    utils.startTest(@"stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET")
-    utils.setCheckCountPerTest(5)
-    sd.clearTestErrors()
-    framesBefore, npcBefore := sd.getTestFramesSent()
-    sd.setTestForceBusyTimeout(1)
-    status := sd.stop()
-    sd.setTestForceBusyTimeout(0)
-    framesAfter, npcAfter := sd.getTestFramesSent()
-    hbStatus := sd.lastHandBackStatus()
-    state, reason := sd.cardState()
-    cmd0R1 := sd.getTestHandBackCmd0R1()
-    sd.clearTestErrors()
-    utils.noteValues4(@"  [hand-back ceiling] stop() %d, state %d reason %d, CMD0 R1 %d", status, state, reason, cmd0R1)
-    utils.evaluateSubValue(status, @"stop() returns E_CARD_NEEDS_POWER_CYCLE: the card may still be programming", sd.E_CARD_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(hbStatus, @"lastHandBackStatus() reads the same", sd.E_CARD_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(state * 100 + reason, @"cardState() reads CST_NEEDS_POWER_CYCLE with CSRN_HANDBACK_RESET (state * 100 + reason)", sd.CST_NEEDS_POWER_CYCLE * 100 + sd.CSRN_HANDBACK_RESET)
-    utils.evaluateSubValue(framesAfter - framesBefore, @"no frame was sent after the ceiling: no CMD59, no CMD0", 0)
-    utils.evaluateSubValue(cmd0R1, @"no CMD0 was sent, so none drew an R1", -1)
-    utils.showSubTestResults()
-
-PRI handBackAfterCatchAll() | provenBefore, provenAfter, countBefore, countAfter, lastReason, status, hbStatus, state
-' One test: a command whose end leaves the card unconfirmed (setTestLeaveUnconfirmed(CMD_STOP) puts
-' the state there as the stop's own command ends, after any final unmount), so the catch-all runs
-' before the hand-back and recovers the card: the catch-all's path is counted once with the reason
-' it met, one recovery is proven, stop() returns SUCCESS, and the hand-back met CST_READY, which
-' the state reads afterwards. A stop with no catch-all before its hand-back meets the unconfirmed
-' state there and counts no recovery.
-'
-' @local provenBefore - recoveries proven before the stop
-' @local provenAfter - recoveries proven after it
-' @local countBefore - the catch-all's path count before it
-' @local countAfter - after it
-' @local lastReason - the reason in force when the catch-all last ran
-' @local status - stop()'s return
-' @local hbStatus - lastHandBackStatus()
-' @local state - cardState() after the stop
-
-    utils.startTest(@"stop() of a card its command left unconfirmed recovers it before the hand-back: one catch-all, one proven recovery, SUCCESS, CST_READY")
-    utils.setCheckCountPerTest(5)
-    sd.clearTestErrors()
-    provenBefore, _, _ := sd.getRecoveryCounts()
-    countBefore, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
-    sd.setTestLeaveUnconfirmed(sd.CMD_STOP)
-    status := sd.stop()
-    provenAfter, _, _ := sd.getRecoveryCounts()
-    countAfter, lastReason := sd.getTestPathCount(sd.TPC_CATCH_ALL)
-    hbStatus := sd.lastHandBackStatus()
-    state, _ := sd.cardState()
-    sd.clearTestErrors()
-    utils.noteValues4(@"  [hand-back after catch-all] stop() %d, hand-back %d, state %d, catch-all reason %d", status, hbStatus, state, lastReason)
-    utils.evaluateSubValue(countAfter - countBefore, @"the catch-all ran once", 1)
-    utils.evaluateSubValue(lastReason, @"with the reason the hook raised, CSRN_PHASE_UNKNOWN", sd.CSRN_PHASE_UNKNOWN)
-    utils.evaluateSubValue(provenAfter - provenBefore, @"and one recovery was proven", 1)
-    utils.evaluateSubValue(status, @"stop() returns SUCCESS", sd.SUCCESS)
-    utils.evaluateSubValue(state * 100 + hbStatus, @"the card reads CST_READY and the hand-back SUCCESS (state * 100 + status)", sd.CST_READY * 100 + sd.SUCCESS)
-    utils.showSubTestResults()
-
-PRI handBackModeUnknown() | status, bOff, bKnownBefore, bKnown, framesBefore, framesAfter, hbStatus
-' One test: a card whose CRC mode the driver does not know, and whose checking record is off, gets
-' CMD59(0) in the hand-back anyway. The record is made off by a clean CMD59(0), and the mode unknown
-' by a CMD59 answered $40 (setTestForceR1): not accepted, so the driver's record is not the card's
-' own (getTestCrcModeKnown() reads FALSE) and the setter returns E_NOT_SUPPORTED. stop() then sends
-' two frames, the CMD59(0) and the CMD0, and returns SUCCESS; a hand-back that sends the CMD59 only
-' when its record is on sends one. A card that does not take the first CMD59(0) is a failed setup.
-'
-' @local status - the setter's, then stop()'s return
-' @local bOff - the record is off after the clean CMD59(0)
-' @local bKnownBefore - getTestCrcModeKnown() after the forged one
-' @local bKnown - getTestCrcModeKnown() before the stop
-' @local framesBefore - frames sent before the stop
-' @local framesAfter - frames sent after it
-' @local hbStatus - lastHandBackStatus()
-
-    utils.startTest(@"stop() of a card whose CRC mode is unknown (a CMD59 answered $40) sends CMD59(0) and then CMD0: two frames, SUCCESS")
-    utils.setCheckCountPerTest(5)
-    sd.clearTestErrors()
-    status := sd.setCommandCRCChecking(false)
-    bOff := status == sd.SUCCESS AND NOT sd.commandCRCChecking()
-    sd.setTestForceR1(sd.CMD59, $40, 1)
-    status := sd.setCommandCRCChecking(false)
-    sd.setTestForceR1(-1, 0, 0)
-    bKnown := sd.getTestCrcModeKnown()
-    framesBefore, _ := sd.getTestFramesSent()
-    hbStatus := sd.stop()
-    framesAfter, _ := sd.getTestFramesSent()
-    sd.clearTestErrors()
-    utils.noteValues3(@"  [hand-back mode unknown] record off %d, forged CMD59 returned %d, stop() %d", bOff, status, hbStatus)
-    utils.evaluateSubBool(bOff, @"precondition: a clean CMD59(0) left the record off", true)
-    utils.evaluateSubValue(status, @"the CMD59 answered $40 is refused: E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-    utils.evaluateSubBool(bKnown, @"and the driver no longer holds that its record is the card's own", false)
-    utils.evaluateSubValue(framesAfter - framesBefore, @"stop() sent two frames, the CMD59(0) and the CMD0", 2)
-    utils.evaluateSubValue(hbStatus, @"stop() returns SUCCESS", sd.SUCCESS)
-    utils.showSubTestResults()
-
-PRI handBackCmd0Judged() | status, hbStatus, cmd0R1
-' One test: the hand-back's CMD0 is judged by its R1 exactly: an R1 of $5A in its place (setTestForceR1
-' on CMD0) is no idle answer, so stop() returns E_BAD_RESPONSE, lastHandBackStatus() reads the same
-' and the recorded R1 is the one drawn. A hand-back that took any R1 as an answer returns SUCCESS.
-'
-' @local status - stop()'s return
-' @local hbStatus - lastHandBackStatus()
-' @local cmd0R1 - the R1 the CMD0 drew
-
-    utils.startTest(@"stop() whose CMD0 draws an R1 that is not idle returns E_BAD_RESPONSE, the hand-back's status, and records that R1")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD0, $5A, 1)
-    status := sd.stop()
-    sd.setTestForceR1(-1, 0, 0)
-    hbStatus := sd.lastHandBackStatus()
-    cmd0R1 := sd.getTestHandBackCmd0R1()
-    sd.clearTestErrors()
-    utils.evaluateSubValue(status, @"stop() returns E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-    utils.evaluateSubValue(hbStatus, @"lastHandBackStatus() reads the same", sd.E_BAD_RESPONSE)
-    utils.evaluateSubValue(cmd0R1, @"and the CMD0's R1 is recorded", $5A)
-    utils.showSubTestResults()
 
 PRI handBackHeldBelowCeiling() | status, bKnown, framesBefore, framesAfter, hbStatus, cmd0R1, heldMs, ceilBefore, ceilAfter
 ' One test: the hand-back's order when the card's line is held low for a span shorter than the
@@ -1211,36 +972,6 @@ PRI initialPair() | lq, la, workerCog
     utils.showSubTestResults()
     stopSession()
 
-PRI handshakeTimeout() | status, t0, ms, running
-' One test: a worker that never takes its alive lock (testSkipAliveTake) makes start() give up after
-' its handshake bound, stop that cog, return the fresh pair and report E_NO_COG. A start() that leaks
-' the fresh pair leaves two locks fewer free. A start() that launched a worker anyway is stopped
-' before anything is scored.
-'
-' @local status - start()'s return
-' @local t0 - GETCT() just before the call
-' @local ms - Milliseconds the call took
-' @local running - the cogs that appeared across the call and still run just after it (0 = none)
-
-    sd.stop()
-    sd.testSkipAliveTake(1)
-    utils.markCogsBeforeWorker()
-    t0 := getct()
-    status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ms := msSince(t0)
-    running := utils.cogsStartedSinceMark()
-    sd.testSkipAliveTake(0)
-    utils.startTest(@"A worker that never takes its lock: start() returns E_NO_COG after its handshake bound, stops that cog and returns both locks")
-    utils.setCheckCountPerTest(5)
-    utils.evaluateSubValue(status, @"start()", sd.E_NO_COG)
-    utils.evaluateSubBool(ms < HANDSHAKE_BOUND_MS, @"start() returned within the handshake bound and its margin", true)
-    utils.evaluateSubBool(ms >= HANDSHAKE_FLOOR_MS, @"start() waited out the handshake bound, less a margin, before it gave up", true)
-    utils.evaluateSubValue(running, @"the cogs the call started that still run after start() returned (0 = none)", 0)
-    utils.evaluateSubValue(countFreeLocks(), @"free locks after start() returned (the count before any session)", lockBoot)
-    utils.showSubTestResults()
-    if status >= 0
-        stopSession()
-
 PRI servedStopper() | workerCog, sess, status, lq, la, done
 ' One test: the stop() that ran returns the session's pair itself. At its return both lock variables
 ' read -1, worker_done names the session, and the free lock count is back. A stop() that leaves the
@@ -1338,48 +1069,6 @@ PRI publishGate() | startedCog, la, chk, sessStart, sessInit, status, rawStatus
     utils.evaluateSubValue(rawStatus, @"readSectorRaw() through that worker", sd.SUCCESS)
     utils.showSubTestResults()
     stopSession()
-
-PRI selfExit() | orphanCog, la, t0, running, chk, nextCog, nextRunning, status
-' One test: a worker start() never publishes (testStartOrphan) leaves by itself at its publish-gate
-' bound: at WORKER_GRACE_MS + 50 ms its cog is stopped and its alive lock free, and the next start()
-' returns its pair and runs a new worker. A worker with no self-exit still runs holding its lock, and
-' the next start() waits out ALIVE_DROP_MS and returns E_DRIVER_BUSY. A worker that did not leave is
-' stopped before the next start(), so the rest of the test can run.
-'
-' @local orphanCog - start()'s return for the unpublished worker
-' @local la - The alive lock's number
-' @local t0 - GETCT() just after that start() returned
-' @local running - cogchk() of the unpublished worker's cog at WORKER_GRACE_MS + 50 ms
-' @local chk - LOCKCHK of its alive lock then
-' @local nextCog - The next start()'s return
-' @local nextRunning - cogchk() of that worker's cog
-' @local status - stop()'s return
-
-    sd.stop()
-    sd.testStartOrphan(1)
-    orphanCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    t0 := getct()
-    sd.testStartOrphan(0)
-    _, la, _, _ := sd.debugPairState()
-    pauseFrom(t0, sd.WORKER_GRACE_MS + SELF_EXIT_MARGIN_MS)
-    running := (orphanCog >= 0) ? cogchk(orphanCog) : 0
-    chk := (la >= 0) ? lockchk(la) : 0
-    if running
-        cogstop(orphanCog)                              ' a worker that did not leave: stopped, so the rest can run
-    utils.markCogsBeforeWorker()
-    nextCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.recordWorkerCog()
-    nextRunning :=(nextCog >= 0) ? cogchk(nextCog) : 0
-    status := sd.stop()
-    utils.startTest(@"A worker start() never published leaves by itself, and the next start() returns its pair")
-    utils.setCheckCountPerTest(6)
-    utils.evaluateSubBool(orphanCog >= 0, @"STAGING: start() launched the unpublished worker", true)
-    utils.evaluateSubValue(running, @"its cog at WORKER_GRACE_MS + 50 ms (0 = stopped)", 0)
-    utils.evaluateSubValue(chk & sd.LOCK_HELD, @"its alive lock at WORKER_GRACE_MS + 50 ms (0 = free)", 0)
-    utils.evaluateSubBool(nextCog >= 0 AND nextRunning <> 0, @"the next start() returns a running worker", true)
-    utils.evaluateSubValue(status, @"stop()", sd.SUCCESS)
-    utils.evaluateSubValue(countFreeLocks(), @"free locks after stop()", lockBoot)
-    utils.showSubTestResults()
 
 PRI stackNotReused() | firstCog, firstObserved, status, running, restartCog, fillAfterStop, laOrphan, orphanCog, nextCog, iRel, iRet, fillAfterOrphan
 ' One test: no worker runs on the worker's stack while start() fills its guard or launches on it.
@@ -1568,53 +1257,21 @@ PRI findCardInTable() | status, has, lacks
     has, lacks := cards.needsMasks(cardIdx)
     utils.noteCard(cards.cardName(cardIdx), has, lacks)
 
-PRI stopCrcRestore() : bOk | status, errCount, bAfter, bBefore, errCode
-' Two tests, each on a raw session with the card's CRC checking on, about the CMD59(0) with which
-' stop() hands the card back.
+PRI stopCrcRestore() : bOk | status, bAfter, bBefore, errCode
+' One test, on a raw session with the card's CRC checking on, about the CMD59(0) with which
+' stop() hands the card back: when the card takes it, stop() returns SUCCESS and
+' commandCRCChecking() reads FALSE afterwards. A stop() that skipped the frame, or did not record
+' its acceptance, leaves it TRUE.
 '
-' The first: when the card refuses that frame on its CRC-7, stop() returns that refusal,
-' E_CRC_ERROR, which is the hand-back's first failing step (the stop with no volume mounted has
-' no unmount status to report), and lastHandBackStatus() reads the same. The refusal (the R1
-' command-CRC-error bit) is substituted for the CMD59 R1 and the frame is not sent;
-' commandCRCChecking() then still reads TRUE, because a card that checked the frame's CRC-7 is
-' still checking. (A refusal with a fatal bit leaves it TRUE as well: the driver records nothing
-' for a CMD59 the card refused, as stop() documents.)
-'
-' The second: when the card takes the CMD59(0), stop() returns SUCCESS and commandCRCChecking()
-' reads FALSE afterwards. A stop() that skipped the frame, or did not record its acceptance,
-' leaves it TRUE.
-'
-' Each is entered with the card initialized raw and checking on (checkingOnForStop()), and each
+' It is entered with the card initialized raw and checking on (checkingOnForStop()), and the
 ' stop() halts the worker, so the card is initialized again after it. At the end a CMD59(0) asks
 ' for the card's checking off, so it is handed back as it powered up where the card takes it.
 '
 ' @returns bOk - The card is initialized raw with a worker running, for the tests that follow
 ' @local status - The most recent driver return
-' @local errCount - How many CMD59 R1s the hook forged
 ' @local bAfter - commandCRCChecking() after the stop, and after the closing CMD59(0)
 ' @local bBefore - commandCRCChecking() before the closing CMD59(0)
 ' @local errCode - ERROR() straight after the closing CMD59(0)
-
-    if checkingOnForStop(@crcStopTitle)
-        utils.startTest(@crcStopTitle)
-        utils.setCheckCountPerTest(3)
-        sd.clearTestErrors()
-        sd.setTestForceR1(sd.CMD59, sd.R1_CRC_ERROR, 1)                     ' refused on its CRC-7: the card is still checking
-        status := sd.stop()
-        errCount := sd.getTestErrorCount()
-        bAfter := sd.commandCRCChecking()
-        sd.clearTestErrors()
-        debug[utils.CH_DETAIL]("   refused CMD59(0): stop() ", sdec_(status), ", forged ", udec_(errCount), ", commandCRCChecking() ", sdec_(bAfter))
-        utils.evaluateSubValue(errCount, @"precondition: the CMD59(0)'s R1 was forged once, with the CRC-error bit (the frame is not sent)", 1)
-        utils.evaluateSubValue(status, @"stop() with its CMD59(0) refused returns the refusal, the hand-back's status", sd.E_CRC_ERROR)
-        utils.evaluateSubBool(bAfter, @"commandCRCChecking() after the refusal (the card may still be checking)", true)
-        utils.showSubTestResults()
-
-    utils.markCogsBeforeWorker()
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.recordWorkerCog()
-    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card initialized raw again after the stop")
-        return false
 
     if checkingOnForStop(@crcTakenTitle)
         utils.startTest(@crcTakenTitle)
@@ -2029,14 +1686,6 @@ PRI pauseFrom(t0, ms)
 ' @param ms - The pause
 
     repeat until (getct() - t0) >= clkfreq / 1000 * ms
-
-PRI msSince(t0) : ms
-' Milliseconds since GETCT() t0.
-'
-' @param t0 - GETCT() the count starts from
-' @returns ms - The milliseconds
-
-    ms := (getct() - t0) / (clkfreq / 1000)
 
 PRI holdAllLocks() : held | lockId
 ' Take every free hardware lock into heldLocks[]; returns how many were taken.

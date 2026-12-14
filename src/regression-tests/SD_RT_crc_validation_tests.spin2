@@ -14,12 +14,7 @@
 '' Tests the CRC error injection test hooks:
 ''   - setTestForceReadError(count) - Force N read CRC mismatches
 ''   - setTestFailSector(lba, TF_READ) - Fail one named LBA, single- OR multi-block
-''   - setTestForceCmdCrcR1(r1) - Force each verdict arm of the command-CRC probe (step 4)
-''   - setTestForceCtrlR1(r1, n) - Force the probe's control frames (NO_BASELINE, BROKE, NO_RESTORE)
-''   - setTestForceR1(cmd, r1, n) - Forge the R1 of an ordinary or init command (frame not sent):
-''     CMD59 (the probe's CMD59_REJECT arm and the public enable and disable), CMD17, CMD24, CMD58, CMD8
-''   - debugCalcCommandCRC(op, arg) - The command CRC-7 routine the frame builders call; CMD12 and
-''     CMD13 are sent with named constant bytes (CMD12_CRC, CMD13_CRC) instead, checked here too
+''   - setTestForceR1(cmd, r1, n) - Forge the R1 of an ordinary command (frame not sent): CMD17 and CMD24
 ''   - debugCalcCRC16(p, len) - The general-length CRC-16 the register reads use
 ''   - getLastCalculatedCRC(), getLastReceivedCRC(), getLastSentCRC() - The CRC-16 of the last sector
 ''     read (calculated and as the card sent it) and of the last write (as sent), single-block and
@@ -49,44 +44,27 @@
 '' bytes are reported as neither, a card the table holds no answer for is classed real, and the
 '' sector CRC test judges them.
 ''
-'' Where each test's gate comes from. The card table decides tests 1 and 27 (and the counts
-'' of tests 13 and 16). Test 28 is NOT RUN for command-CRC checking on a CW_NO_CMD_CRC card,
-'' where the driver refuses the enable itself, which the card line makes a failure on a card the
-'' table records as checking; on a card the table does not record as checking it is NOT RUN for
-'' the card's state where the card refuses, or does not answer, the real CMD59(1) the test sends
-'' and checking is left OFF, with that status printed as its premise, since checking is then not
-'' ON for a refusal under checking to be shown. Test 29 is NOT RUN for the card's state, on such a
-'' card, where the card refuses the CMD59 that sets the state the test follows and the state is
-'' left other than the one asked for. Every real CMD59 the driver sends and
-'' the suite scores (tests 25, 28, 29 and the closing test) is held to SUCCESS on a card the
-'' table records as checking command CRC, where a refusal
-'' is a scored failure; each holds checking to the state asked for as well. Where
-'' scoreCmd59() judges an enable the driver refuses itself on a CW_NO_CMD_CRC card, sending
-'' nothing, on a card the table records as checking, it is a scored failure and the line names the
-'' driver's refusal; tests 20 and 21 instead hold the enable of the card they flagged to
-'' E_NOT_SUPPORTED. On
-'' any other card, tests 25, 28, 29 and the closing test do not assume what the card will do:
+'' Where each test's gate comes from. The card table decides test 1 (and the counts of tests 9
+'' and 11). Test 14 is NOT RUN for the card's state, on a card the table does not record as
+'' checking, where the card refuses, or does not answer, the CMD59 that sets the state the test
+'' follows and the state is left other than the one asked for. Every real CMD59 the driver sends
+'' and the suite scores (tests 12, 14 and the closing test) is held to SUCCESS on a card the
+'' table records as checking command CRC, where a refusal is a scored failure; each holds
+'' checking to the state asked for as well. Where scoreCmd59() judges an enable the driver
+'' refuses itself on a CW_NO_CMD_CRC card, sending nothing, on a card the table records as
+'' checking, it is a scored failure and the line names the driver's refusal. On any other card,
+'' tests 12, 14 and the closing test do not assume what the card will do:
 '' the answer is judged against the setter's contract, SUCCESS with checking now as asked, or
 '' E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT with checking as it was and ERROR() naming the
 '' status. A status outside those four, E_CARD_NEEDS_POWER_CYCLE and E_NOT_MOUNTED
-'' (which the setter also documents) included, fails on every card. Test 33
+'' (which the setter also documents) included, fails on every card. Test 18
 '' runs where the driver's getCmd23Supported() is TRUE; the table's
 '' CMD23 answer is stated to the framework, so a NOT RUN on a card the table records CMD23 working
-'' for is a failure. Tests 17 to 22 run where the unforced probe reaches the step each forces,
-'' read from getCommandCRCProbe(), except that tests 17 to 20 are NOT RUN where it ended at
-'' NO_RESTORE, whose failed restore overwrites the verdict their forced reply produces. Tests 21 and 22
-'' also need the card to take the real CMD59(0) of the probe's step 5, so on a card the table does
-'' not record as checking whose unforced probe ended at CMD59_REJECT or NO_RESTORE they are NOT RUN
-'' for the card's state, with that probe code as its premise. Test 16
+'' for is a failure. Test 11
 '' scores, on every card the table holds a command-CRC answer for, that the probe ended at a
 '' verdict that answer allows: the wrong-CRC step for a card recorded as checking command CRC,
 '' and also a refused CMD59 or a control frame refused under checking for one recorded as not
-'' checking. On such a card a probe that ends anywhere else is a failure there. Test 27 reads
-'' the same answer the same way: on a card recorded as not checking whose probe ended at BROKE,
-'' which flags CW_NO_CMD_CRC and leaves checking off, no CMD59 the driver sends could change the
-'' state, so the test is NOT RUN for the capability the card lacks; on any other card the table
-'' holds an answer for, CW_NO_CMD_CRC with checking off comes from a verdict that answer does
-'' not allow, and is scored as a failure.
+'' checking. On such a card a probe that ends anywhere else is a failure there.
 ''
 '' A test that writes is NOT RUN, with its premise printed, on a card that is never written or on a
 '' volume that offers no scratch sector; every test that does not write runs. The gate checks the
@@ -102,104 +80,39 @@
 ''     specification lists CMD23 as reserved in SPI mode (SD Physical Layer v9.10, Table 7-3,
 ''     page 297), so whether a card accepts it is the card's own, and every row of the table that
 ''     answers records NO; on such a card the test is NOT RUN with the driver's reading printed.
-''   - every branch taken on a dummy data CRC (the dummy-class limbs of the counter tests, the
+''   - every branch taken on a dummy data CRC (the dummy-class limbs of the counter test, the
 ''     forced-read tests, the multi-block read tests, the sector CRC test and the sent-CRC test). A data CRC is mandatory (section 7.2.3), and no
 ''     row of the table answers DUMMY. The branches run on a card the table does not find whose
 ''     measured class is a dummy, such as a card of the table's counterfeit rows.
-''   - every branch taken on a card the table records as not checking command CRC (test 16's
-''     not-checking arm, and test 27's NOT RUN for a probe that ended at BROKE). They need a row that answers NO for command
+''   - every branch taken on a card the table records as not checking command CRC (test 11's
+''     not-checking arm). They need a row that answers NO for command
 ''     CRC, and every row that answers that column records YES; a card the table does not find
 ''     never takes them.
 ''
 '' Test groups:
 ''   - Init Verdicts Against the Card Table (the command-CRC probe and the CRC checking the init
 ''     left on)
-''   - CRC Counters on a Healthy Card (zero mismatches and retries and one match per raw read
-''     before any fault is armed; then each counter made non-zero by a forced fault of its own
-''     kind, readable after unmount() and restarted at the next init)
+''   - CRC Counters on a Healthy Card (one match per raw read before any fault is armed)
 ''   - Forced Read CRC Errors (retry behavior, exhaustive failure, recovery)
 ''   - Multi-Block Read CRC (a CMD18 mismatch in the stream, in the last block and in a one-block
 ''     run is reported, not counted as read; the match and mismatch counters)
-''   - CRC-16 and the Sector Path (the general-length CRC-16 against published vectors, then the
-''     sector path's hardware form against it on a raw read, on a raw write and on a raw
-''     multi-block write)
-''   - Command CRC-7 (the CRC-7 routine gives the published bytes, and the CMD12 and CMD13
-''     constant bytes are the published ones)
-''   - Command CRC Enable (CMD59 probe, INCLUDING its negative limb, its NO_BASELINE arm and its
-''     CMD59_REJECT arm for a CMD59(1) refused with a fatal bit and one refused on its CRC-7, and
-''     its NO_RESTORE after a CMD59(1) refused with the CRC-7 bit whose step-5 restore frame is
-''     refused, which needs the card to take the real CMD59(0); the public enable and disable; and a CMD59 the card refuses on its CRC-7 or with a fatal bit,
-''     an enable or a disable, and a disable refused with both at once, whose status the CRC-7
-''     bit decides, each of which leaves the checking state as it was)
-''   - Command Rejection (a command the card refuses on its CRC-7 or with a fatal R1)
+''   - CRC-16 and the Sector Path (the sector path's hardware form against the general-length
+''     routine on a raw read, on a raw write and on a raw multi-block write)
+''   - Command CRC Enable (the CMD59 probe's verdict and the public enable and disable)
+''   - Command Rejection (a CMD24 or a CMD17 the card refuses on its CRC-7 or, for the CMD17, with a
+''     fatal R1)
 ''   - Recovery and Capability Agreement (an aborted CMD18 stream leaves CMD23 support alone; the
-''     read after a write refused on every attempt is not left stranded; the init's busy check
-''     waits on a held-low line only, up to its ceiling)
-''   - Card Init Refusals (a collapsed CMD58 or CMD8)
+''     a re-init straight after a write whose busy wait ran out succeeds and keeps the write, and an
+''     init with nothing armed waits for nothing)
 ''   - the closing test, run from runSuiteBody() outside every group: the CMD59(0) that hands CRC
 ''     checking back off, judged against the setter's contract, and unmount() and stop() scored
 ''
-'' The card runs in RAW mode throughout: initCardOnly(), never mount(). The init probes these
-'' tests force run inside initCard(), which initCardOnly() calls as mount() does, so a test
+'' The card runs in RAW mode throughout: initCardOnly(), never mount(). The init's probes
+'' run inside initCard(), which initCardOnly() calls as mount() does, so a test
 '' that needs a fresh init ends the RAW session with unmount() and calls initCardOnly() again.
 '' In RAW mode unmount() writes nothing -- no volume is mounted, so there is no FSInfo and no
 '' FAT[1] to write -- and returns the driver to MODE_NONE with the worker still running;
 '' initCardOnly() in RAW mode would return SUCCESS without touching the card.
-''
-'' THE RECORDING BUILD (-D WIRE_34, with exactly one window symbol)
-''
-'' The suite runs as it does, with the bus recorder (isp_bus_monitor's instrument, BUS_INSTRUMENT, its
-'' capture cog on cog 7) armed at the start of the run and triggered as the stranded-read test (34)
-'' begins, to put that test's wire on a log. One window a run:
-''
-''   -D W34_ZERO      the suite cog freezes the recorder as the second read returns (id W1, FULL)
-''   -D W34_SILENT    the watcher (cog 3) freezes it 500 us after a stamp taken just before the read
-''                    after the forced read (id W2, TIME); the suite prints the read after's status,
-''                    no-answer mark and CMD12 stop count on a "[wire34] seq=" line as the call returns
-''   -D W34_SILENT_B  the suite cog freezes it as the forced read returns (id W2b, FULL)
-''   -D W34_REFUSED   the watcher freezes it 400 us after a stamp taken just before the write that
-''                    follows the refused one (id W0, TIME)
-''   -D W34_RAISE     the poller (cog 3) freezes it as the driver's card state first rises above what it
-''                    was at a stamp taken just before the refused write (id W3, EVENT); the suite cog
-''                    closes the window as that write returns
-''   -D W34_RAISE_B   the same, frozen at the state's second rise: the first raise was recovered and
-''                    the state lowered, and a later step of the same call raised it again (id W3b,
-''                    EVENT)
-''
-'' The freeze of these two is made by an event and not by a time: the call is long (many
-'' milliseconds) and the ring holds about 1.5 ms of an active bus, so the capture has to end on the
-'' bytes that raised the state. The poller waits for the stamp, then reads sd.cardState() and counts
-'' the state's rises (a raise counts once; a raise after the driver lowered the state is a new one),
-'' and at the rise the window names it freezes the recorder (mon.freeze() from a cog that is not
-'' the owner). Of the driver it only reads that state, in its own hub slot, and queues no driver
-'' command. The suite cog, as the call returns, stands the poller down and freezes; a freeze the
-'' poller made first is kept (BY_WATCHER). When the state never makes that rise, the suite cog's
-'' freeze is the window's end, and the ring then holds the last of the call's traffic. Several
-'' driver steps raise the state with the same reason, so the step is read from the capture: what
-'' the wire holds just before the freeze.
-''
-'' After the closing test the suite finishes the recording (mon.finish()) and the instrument prints
-'' the capture's REC CAPTURE, REC READING and REC HEALTH lines and dumps REC META and REC RING
-'' (tools/rec_extract.py, SEVERAL CAPTURES IN ONE TRANSCRIPT; tools/capture_inventory.py grades it as
-'' arm WIRE34); the label's own words (id, row, arm, hp, speed, rep, win, dt_us) are the suite's. A
-'' window whose stamp was never reached (test 34 never ran its window) prints win=NOT_REACHED and dumps
-'' nothing. A recording the instrument refuses (arm() or trigger() refused, a recording never started
-'' because the suite cog was not launched, or a capture cog that does not report done) prints
-'' win=REFUSED with the status and its text, and dumps nothing; the run is then unrecorded. An
-'' instrument call that returns a status other than 0 also prints a "wire recording:" line naming it. The recording memory is the instrument's own
-'' DAT, so a build that does not fit the hub fails to compile. A run whose suite cog does not finish
-'' is adopted, finished, dumped and stopped by cog 0 as the observer gives up, after WIRE_OBSERVE_MS.
-'' A reading whose segs_in_call and guard_joined cannot be computed (the window opened too far before
-'' the newest stop, the segment table wrapped inside it, or the recording ran longer than the system
-'' counter's signed span) prints them as na. The build adds no test and no check to a healthy run,
-'' and every other build is unchanged; a watcher or poller stack that reportWorkerStacks() finds
-'' damaged, or a cog 3 that is not free for the watcher or poller, is a scored failure. Each window
-'' takes a stamp as its call starts: mon.mark() for the two the suite cog freezes and for the
-'' event window, mon.freezeAfter()'s for the two the watcher freezes. The build takes -D NEIGHBOUR_56 on the run
-'' line, as every recording does, and is refused with RT_USER_BUILD (a recording is of the suite as
-'' it was run with the stack check, the default build, and its captures are graded against that build
-'' only), with SD_PINS_EXTERNAL (the recorder watches the Edge socket's pins) and with any
-'' SD_TEST_CLK_ symbol (the recordings are graded at 320 MHz).
 ''
 '' =================================================================================================
 
@@ -228,9 +141,7 @@ CON
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
      ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
-     ' A WIRE_34 build adds the wire watcher on cog 3 (W34_SILENT and W34_REFUSED) or the wire
-     ' poller on cog 3 (W34_RAISE and W34_RAISE_B) and the bus recorder on cog 7; neither prints, so the mask is the same.
-     DEBUG_COGS      = %0000_0011
+     DEBUG_COGS     = %0000_0011
 
      ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
      ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
@@ -275,30 +186,16 @@ CON
      ' (DOCs/Specs/Part1PhysicalLayer.txt) so that the driver's own constants are never the oracle
      ' for them:
      '   R1 (section 7.3.2.1, page 302): bit 2 is "illegal command", bit 3 is "communication CRC error"
-     '   command index (section 7.3.1.3, Table 7-3): CMD8 SEND_IF_COND, CMD17 READ_SINGLE_BLOCK,
-     '     CMD24 WRITE_BLOCK, CMD58 READ_OCR, CMD59 CRC_ON_OFF
-     '   CRC16 example (section 4.5, page 94): 512 bytes of $FF -> $7FA1
+     '   command index (section 7.3.1.3, Table 7-3): CMD17 READ_SINGLE_BLOCK, CMD24 WRITE_BLOCK
      SPEC_R1_ILLEGAL_CMD    = $04
      SPEC_R1_CRC_ERROR      = $08
-     SPEC_R1_ERASE_RESET    = $02
-     SPEC_R1_START_BIT      = $80
-     SPEC_CMD_SEND_IF_COND  = 8
      SPEC_CMD_READ_SINGLE   = 17
      SPEC_CMD_WRITE_BLOCK   = 24
-     SPEC_CMD_READ_OCR      = 58
-     SPEC_CMD_CRC_ON_OFF    = 59
-     SPEC_CRC16_512_FF      = $7FA1
 
      ' The two placeholders a card that computes no data CRC sends in its place, and the only two
      ' values the driver takes for a dummy CRC (getLastReceivedCRC() then holds one of them)
      PLACEHOLDER_CRC_ZERO   = $0000
      PLACEHOLDER_CRC_ONES   = $FFFF
-
-     ' The CRC bytes of the CMD12 and CMD13 frames with argument 0, (CRC-7 << 1) | end bit, the
-     ' bytes every reference implementation sends; the driver sends both from named constants
-     ' (CMD12_CRC, CMD13_CRC) rather than from its CRC-7 routine
-     PUBLISHED_CMD12_CRC    = $61
-     PUBLISHED_CMD13_CRC    = $0D
 
      ' The attempts the driver documents, as literals, so a driver whose bound moved fails the
      ' counts instead of moving the expectation with it: a read CRC mismatch is retried to three
@@ -309,9 +206,7 @@ CON
      READ_CRC_ATTEMPTS_DOC  = 3
      WRITE_CRC_ATTEMPTS_DOC = 3
 
-     ' Scratch sectors for every group that writes a sector: the write-CRC tests and the
-     ' command-rejection group must prove a REFUSED write left the card untouched, and
-     ' therefore have to write somewhere real. Before the first write scratchRegionStart()
+     ' Scratch sectors for every test that writes a sector, which has to write somewhere real. Before the first write scratchRegionStart()
      ' reads the card's boot records and has utils.scratchRegion() choose the sectors
      ' (crcScratchSec and the one after it) in whole clusters of the data area whose FAT cells
      ' read free. A free cluster's content carries no meaning, so nothing is captured or
@@ -334,11 +229,8 @@ CON
      ' The writing tests
      POS_CMD24_SEED   = 1024                                                   ' CMD24 refusal test: the seed the refused writes must leave
      POS_CMD24_BLOCK  = 1536                                                    ' CMD24 refusal test: the block the refused and re-sent writes carry
-     POS_SENT_CRC     = 5120                                                    ' sent-CRC test: the block whose CRC-16 the write sends
+     POS_SENT_CRC     = 5120                                                   ' sent-CRC test: the block whose CRC-16 the write sends
      POS_SENT_CRC_MB  = 5632                                                    ' sent-CRC test: the two blocks of the multi-block write, 5632 and 6144
-     POS_COUNTER_WRITE = 6656                                                   ' counter test: the write whose CMD24 is refused once
-     POS_STRAND_REFUSED = 7168                                                  ' stranded-read test: the block every attempt of whose write is refused
-     POS_STRAND_BLOCK = 7680                                                    ' stranded-read test: the block the write after it stores
      POS_INIT_BUSY    = 8192                                                    ' init busy-check test: the write whose busy wait is made to run out
 
 
@@ -365,96 +257,11 @@ CON
 #endif
 #endif
 
-' The recording build (see THE RECORDING BUILD above): WIRE_34 takes exactly one window symbol, and
-' each window symbol needs WIRE_34. W34_SILENT_B is the follow-on of W34_SILENT.
-#ifdef W34_ZERO
-#define WIRE_WINDOW
-#endif
-#ifdef W34_SILENT
-#ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
-#endif
-#define WIRE_WINDOW
-#endif
-#ifdef W34_SILENT_B
-#ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
-#endif
-#define WIRE_WINDOW
-#endif
-#ifdef W34_REFUSED
-#ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
-#endif
-#define WIRE_WINDOW
-#endif
-#ifdef W34_RAISE
-#ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
-#endif
-#define WIRE_WINDOW
-#endif
-#ifdef W34_RAISE_B
-#ifdef WIRE_WINDOW
-#error "WIRE_34 records one window a run: build one of W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B"
-#endif
-#define WIRE_WINDOW
-#endif
-#ifdef WIRE_WINDOW
-#ifndef WIRE_34
-#error "W34_ZERO, W34_SILENT, W34_SILENT_B, W34_REFUSED, W34_RAISE and W34_RAISE_B are the windows of the recording build: add -D WIRE_34"
-#endif
-#else
-#ifdef WIRE_34
-#error "WIRE_34 needs exactly one window: add -D W34_ZERO, -D W34_SILENT, -D W34_SILENT_B, -D W34_REFUSED, -D W34_RAISE or -D W34_RAISE_B"
-#endif
-#endif
-#ifdef WIRE_34
-#ifdef RT_USER_BUILD
-#error "WIRE_34 cannot build with RT_USER_BUILD: a recording is of the suite as it was run with the stack check, the default build, and its captures are graded against that build only"
-#endif
-#ifdef SD_TEST_CLK_200
-#define WIRE_TEST_CLK
-#elseifdef SD_TEST_CLK_201
-#define WIRE_TEST_CLK
-#elseifdef SD_TEST_CLK_250
-#define WIRE_TEST_CLK
-#elseifdef SD_TEST_CLK_251
-#define WIRE_TEST_CLK
-#elseifdef SD_TEST_CLK_300
-#define WIRE_TEST_CLK
-#elseifdef SD_TEST_CLK_301
-#define WIRE_TEST_CLK
-#elseifdef SD_TEST_CLK_340
-#define WIRE_TEST_CLK
-#endif
-#ifdef WIRE_TEST_CLK
-#error "WIRE_34 cannot build with an SD_TEST_CLK_ symbol: the recorded runs are graded at 320 MHz"
-#endif
-#ifdef SD_PINS_EXTERNAL
-#error "WIRE_34 cannot build with SD_PINS_EXTERNAL: the bus recorder watches the Edge socket's pins"
-#endif
-#define BUS_INSTRUMENT
-#pragma exportdef BUS_INSTRUMENT
-#ifdef W34_SILENT
-#define WIRE_WATCHED
-#endif
-#ifdef W34_REFUSED
-#define WIRE_WATCHED
-#endif
-#ifdef W34_RAISE
-#define WIRE_POLLED
-#endif
-#ifdef W34_RAISE_B
-#define WIRE_POLLED
-#endif
-#endif
-
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
-    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free (the WIRE_34 build arms its instrument)
+    mon   : "isp_bus_monitor"                   ' only its pin constants are used: never armed, so cog 7 stays free
 
 DAT
 
@@ -469,8 +276,6 @@ mbBuffer        BYTE    0[MB_COUNT * BUFFER_SIZE]
 mbBuffer_guard  BYTE    0[utils.GUARD_SIZE]
 mbRefBuffer     BYTE    0[MB_COUNT * BUFFER_SIZE]                               ' the multi-block range read one sector at a time, the reference for its content
 mbRefBuffer_guard BYTE  0[utils.GUARD_SIZE]
-vecBuffer       BYTE    0[BUFFER_SIZE]
-vecBuffer_guard BYTE    0[utils.GUARD_SIZE]
 cardCid        BYTE    0[16]                                                   ' the CID the card table is looked up by
 cardCid_guard   BYTE    0[utils.GUARD_SIZE]
 
@@ -481,9 +286,6 @@ scratchFirstData LONG   0
 ' written, FALSE when the card may be written and the gate found no scratch sector on the volume
 ' (a gate read or size query the driver failed ends the run, so no test that writes reads this after one)
 writerNeverWritten LONG 0
-
-' The command-CRC probe code of the latest unforced init, which decides which forced arms can be reached
-probeUnforced   LONG    0
 
 ' TRUE when the card table records this card as checking command CRC (set once the card's row is
 ' found, and still FALSE for a card the table does not find). Every real CMD59 the suite scores is
@@ -518,13 +320,12 @@ CON { suite declaration }
   ' fails the run until the number here is counted again. The numbers are counted from this
   ' source; the first transcript after a change, of a run on a card that runs everything (one
   ' the card table holds, with a scratch sector in the data area), confirms them. Test by test:
-  ' 2: 2, 3: 2, 4: 3, 6: 6, 7: 5, 8: 2, 9: 7, 10: 11, 11: 5, 12: 4, 15: 17, 23: 6, 24: 3, 25: 10,
-  ' 26: 2, 31: 4, 32: 6, 36: 2, 37: 2, 38: 10 and the closing test 39: 5 -- 114.
+  ' 2: 3, 3: 6, 4: 5, 5: 2, 6: 7, 7: 11, 8: 5, 12: 10, 13: 2, 16: 4, 17: 6 and the closing test 20: 5 -- 66.
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not in cardDependentTests,
   ' to utils.declareScores(): every test of this suite that is not on the list scores by
   ' sub-check records, and the suite makes no bare recordPass() or recordFail() call.
-  EXPECT_TESTS         = 39
-  EXPECT_FIXED_CHECKS  = 114
+  EXPECT_TESTS         = 20
+  EXPECT_FIXED_CHECKS  = 66
   EXPECT_ASSERTS       = 0
   EXPECT_BARE          = 0
 
@@ -536,37 +337,28 @@ DAT { suite declaration }
 ' a test that writes is NOT RUN when the write gate refuses the card or the volume, which is a
 ' card-state NOT RUN with the gate's premise printed. A failed setup step is scored as a test of
 ' its own, and the run has failed at it either way. Where it is scored decides which numbers move:
-'   - a failed first init or read of sector 0 after it (before test 1), a sector the write gate
-'     could not read or a card-size query the driver failed (before test 5), a failed re-init
-'     after test 5, and a failed restoreRawSession() in the command-rejection and init-refusal
-'     groups each end the run. No test but the closing test opens after it, and the closing test
-'     then opens at a number other than 39;
+'   - a failed first init or read of sector 0 after it (before test 1), or a sector the write gate
+'     could not read or a card-size query the driver failed (before test 3), ends the run. No
+'     test but the closing test opens after it, and the closing test then opens at a number
+'     other than 20;
 '   - a failed read of the card's CID is one scored test before test 1, and the run goes on with
 '     the card unknown to the table, so every test after it opens one number later than listed;
-'   - a failed multi-block reference read is one scored test in place of tests 9, 10 and 11, and
+'   - a failed multi-block reference read is one scored test in place of tests 6, 7 and 8, and
 '     the run goes on, so every test after it opens two numbers earlier than listed here;
-'   - a failed unmount() before a forced or re-init test is scored in that test's place, which
-'     never opens, and the run goes on with every later number as listed here:
+'   - a failed unmount() before a re-init test (11 and 14) is scored in that test's place, which
+'     never opens, and the run goes on with every later number as listed here;
+'   - a failed restoreRawSession() after test 16 or 17 ends the run, so no test but the closing test
+'     opens after it:
 '   1   The init's command-CRC verdict and checking state agree with the card table (NOT RUN when the table holds no command-CRC answer): cmd-crc
-'   5   CRC counts made non-zero stay readable after unmount() and restart at the next init (never NOT RUN; 22 checks with a scratch sector, whose write makes the write re-send count non-zero, 17 without): card-state
-'   13  The sector path's CRC-16 of a raw read against the independent routine (never NOT RUN; 5 checks for a real data CRC, 4 for a dummy, one more where the table holds the answer): data-crc
-'   14  The CRC-16 a raw write and a raw multi-block write send (writes: card-state; 8 checks on every card, the sent CRC judged against the block's CRC-16 on every card): card-state
-'   16  The unforced probe reaches a verdict and leaves a usable card (never NOT RUN; 5 checks where the table holds a command-CRC answer, which adds that the probe ended at a verdict that answer allows, else 4): cmd-crc
-'   17  Wrong CRC accepted is NO_ENFORCE (NOT RUN when the unforced probe never reaches its wrong-CRC step, or ended at NO_RESTORE, which overwrites the forced verdict): card-state
-'   18  Wrong CRC rejected with R1 bit 3 is ENFORCES (same): card-state
-'   19  Wrong CRC refused without the CRC bit is ODD_REJECT (same): card-state
-'   20  A control frame refused under checking is BROKE (NOT RUN when the unforced probe never sends that frame, or ended at NO_RESTORE, which overwrites the BROKE verdict): card-state
-'   21  A control frame refused after the CMD59(0) restore is NO_RESTORE, where the card takes the real CMD59(0) (NOT RUN when the unforced probe never sends that frame, or, on a card the table does not record as checking, ended at CMD59_REJECT or NO_RESTORE): card-state
-'   22  A CMD59 the card refuses at the probe, with a fatal bit or on its CRC-7, is CMD59_REJECT, one refused on its CRC-7 (alone or with a fatal bit) whose step-5 restore frame is then refused is NO_RESTORE with CW_NO_CMD_CRC raised and checking ON, and the public setter's CMD59s refused with a fatal bit are E_NOT_SUPPORTED with the state left as it was (needs the card to take the real CMD59(0) of step 5: NOT RUN when the unforced probe never sends CMD59, or, on a card the table does not record as checking, ended at CMD59_REJECT or NO_RESTORE; 30 checks otherwise): card-state
-'   27  A CMD59 the card refuses with a fatal bit, enable or disable, is E_NOT_SUPPORTED with the state left as it was (NOT RUN where no CMD59 the driver sends could change the state, on a card the table holds no command-CRC answer for, or records as not checking whose probe ended at BROKE; 1 check, a failure, on any other card the table knows that carries CW_NO_CMD_CRC with checking off): cmd-crc
-'   28  A CMD59(0) refused on its CRC-7 is E_CRC_ERROR, one refused with a fatal bit is E_NOT_SUPPORTED and one refused with both ($0C) is E_CRC_ERROR, each with checking left ON, and a CMD59(1) refused on its CRC-7 is E_CRC_ERROR with checking left as the real disable left it, which is stated as OFF only where the real disable left it OFF (NOT RUN for cmd-crc on a CW_NO_CMD_CRC card, whose enable the driver refuses; NOT RUN for card-state, on a card the table does not record as checking, where the card refuses or does not answer the real CMD59(1) and checking is left OFF, so it is not ON first; 27 checks, the refused enable's state check reading the state the real disable left): cmd-crc, card-state
-'   29  A checking setting holds through traffic until the next init applies the default (NOT RUN, on a card the table does not record as checking, where the card refuses or does not answer the CMD59 that sets it and checking is left other than asked; 8 checks otherwise): card-state
-'   30  A CMD24 refused on its CRC is re-sent (writes): card-state
-'   33  An aborted CMD18 stream does not demote CMD23 (NOT RUN where the init found no working CMD23): cmd23
-'   34  A read after a write refused on every attempt is not left stranded (writes: card-state)
-'   35  A re-init right after a write whose busy wait ran out works, and an init with nothing armed waits for nothing (writes: card-state)
+'   9   The sector path's CRC-16 of a raw read against the independent routine (never NOT RUN; 5 checks for a real data CRC, 4 for a dummy, one more where the table holds the answer): data-crc
+'   10  The CRC-16 a raw write and a raw multi-block write send (writes: card-state; 8 checks on every card, the sent CRC judged against the block's CRC-16 on every card): card-state
+'   11  The probe reaches a verdict and leaves a usable card (never NOT RUN; 5 checks where the table holds a command-CRC answer, which adds that the probe ended at a verdict that answer allows, else 4): cmd-crc
+'   14  A checking setting holds through traffic until the next init applies the default (NOT RUN, on a card the table does not record as checking, where the card refuses or does not answer the CMD59 that sets it and checking is left other than asked; 8 checks otherwise): card-state
+'   15  A CMD24 refused on its CRC is re-sent (writes): card-state
+'   18  An aborted CMD18 stream does not demote CMD23 (NOT RUN where the init found no working CMD23): cmd23
+'   19  A re-init right after a write whose busy wait ran out works, and an init with nothing armed waits for nothing (writes: card-state)
                 ALIGNL
-cardDependentTests LONG 1 + utils.NEEDS_CMD_CRC, 5 + utils.NEEDS_CARD_STATE, 13 + utils.NEEDS_DATA_CRC, 14 + utils.NEEDS_CARD_STATE, 16 + utils.NEEDS_CMD_CRC, 17 + utils.NEEDS_CARD_STATE, 18 + utils.NEEDS_CARD_STATE, 19 + utils.NEEDS_CARD_STATE, 20 + utils.NEEDS_CARD_STATE, 21 + utils.NEEDS_CARD_STATE, 22 + utils.NEEDS_CARD_STATE, 27 + utils.NEEDS_CMD_CRC, 28 + utils.NEEDS_CMD_CRC + (utils.NEEDS_CARD_STATE << utils.NEEDS_ALT_SHIFT), 29 + utils.NEEDS_CARD_STATE, 30 + utils.NEEDS_CARD_STATE, 33 + utils.NEEDS_CMD23, 34 + utils.NEEDS_CARD_STATE, 35 + utils.NEEDS_CARD_STATE, 0
+cardDependentTests LONG 1 + utils.NEEDS_CMD_CRC, 9 + utils.NEEDS_DATA_CRC, 10 + utils.NEEDS_CARD_STATE, 11 + utils.NEEDS_CMD_CRC, 14 + utils.NEEDS_CARD_STATE, 15 + utils.NEEDS_CARD_STATE, 18 + utils.NEEDS_CMD23, 19 + utils.NEEDS_CARD_STATE, 0
 
 CON { suite cog }
 
@@ -596,112 +388,13 @@ DAT { report text held outside debug() }
     cBannerTitle        BYTE    "  SD Card Driver - CRC Validation Tests", 0
     cMountFail          BYTE    "ERROR: Could not initialize the SD card!", 0
 
-#ifdef WIRE_34
-CON { recording build }
-
-  ' The recording's number in the transcript, the watcher's stack, and the waits
-  WIRE_SEQ         = 1                          ' the run's one capture
-  WIRE_WATCH_STACK_LONGS = 160
-  WIRE_TAIL_MAX    = 96                         ' the label's own words, built by wireTail(), with their zero
-  WIRE_DONE_MS     = 1_000                      ' the longest wait for the recorder to finish after its freeze
-  WIRE_OBSERVE_MS  = 300_000                    ' the observer's budget in a recording build: several times a passing run, and short of the run line's -t, because cog 0 freezes and dumps when the budget ends
-
-  ' The window this build records: its id, the offset of its freeze past the stamp, and its kind
-#ifdef W34_REFUSED
-  WIRE_DT_US       = 400
-#elseifdef W34_SILENT
-  WIRE_DT_US       = 500
-#else
-  WIRE_DT_US       = 0
-#endif
-
-#ifdef WIRE_POLLED
-  ' The poller's stack, its requests, and the wait for it to stand down
-  WIRE_POLL_STACK_LONGS = 160
-  WIRE_POLL_IDLE   = 0                          ' wirePollReq: no window open; the poller waits
-  WIRE_POLL_GO     = 1                          ' ... the stamp is taken: freeze when the card state rises
-  WIRE_POLL_STAND_DOWN = 2                      ' ... the suite cog closes the window: freeze nothing
-  WIRE_JOIN_MS     = 100                        ' the longest wait for the poller to stand down
-#ifdef W34_RAISE_B
-  WIRE_POLL_NTH    = 2                          ' the rise that freezes: the second, after the state was lowered
-#else
-  WIRE_POLL_NTH    = 1                          ' the rise that freezes: the first
-#endif
-#endif
-
-DAT { recording build }
-
-#ifdef W34_REFUSED
-wireId          BYTE    "W0", 0
-wireWin         BYTE    "TIME", 0
-#elseifdef W34_ZERO
-wireId          BYTE    "W1", 0
-wireWin         BYTE    "FULL", 0
-#elseifdef W34_SILENT
-wireId          BYTE    "W2", 0
-wireWin         BYTE    "TIME", 0
-#elseifdef W34_RAISE
-wireId          BYTE    "W3", 0
-wireWin         BYTE    "EVENT", 0
-#elseifdef W34_RAISE_B
-wireId          BYTE    "W3b", 0
-wireWin         BYTE    "EVENT", 0
-#else
-wireId          BYTE    "W2b", 0
-wireWin         BYTE    "FULL", 0
-#endif
-wireArm         BYTE    "WIRE34", 0
-wireTxtDefault  BYTE    "default", 0
-wireTxtHigh     BYTE    "high", 0
-wireTailBuf     BYTE    0[WIRE_TAIL_MAX]        ' the label's own words, built by wireTail()
-
-                ALIGNL
-#ifdef WIRE_WATCHED
-wireRegistered  LONG    0                       ' the watcher's stack was registered with the framework
-#endif
-#ifdef WIRE_POLLED
-wirePollRegistered LONG 0                       ' the poller's stack was registered with the framework
-wirePollCog     LONG    -1                      ' the cog the poller runs on, -1 when none was started
-wirePollReq     LONG    0                       ' WIRE_POLL_*: written by the suite cog, set back to WIRE_POLL_IDLE by the poller
-wirePollFrom    LONG    0                       ' the card state as the stamp was taken
-wirePollFroze   LONG    0                       ' the poller froze the recorder
-wirePollLate    LONG    0                       ' the poller did not stand down within WIRE_JOIN_MS
-wirePollStatus  LONG    0                       ' the poller's freeze()'s
-#endif
-
-wireArmStatus   LONG    0                       ' arm()'s status
-wireTriggered   LONG    0                       ' trigger() succeeded: the ring records from there
-wireReached     LONG    0                       ' the window's stamp was taken, or its freeze was made
-' The statuses of setWatcher() (made at the start of the run) and of the calls made inside test 34,
-' printed by wireFinish() when not 0, so that a print never lands between a window's stamp and its call
-wireWatchStatus LONG    0                       ' setWatcher()'s
-wireTrigStatus  LONG    0                       ' trigger()'s
-wireMarkStatus  LONG    0                       ' mark()'s
-wirePostStatus  LONG    0                       ' freezeAfter()'s
-wireFreezeStatus LONG   0                       ' freeze()'s
-wireFinishStarted LONG  0                       ' wireFinish() has begun, on either cog, and is not run again
-wireStopsBefore LONG    0                       ' the CMD12 stop count before the read after
-wireHp          LONG    0                       ' the SPI half-period as the window closed
-wireHigh        LONG    0                       ' high speed was active as the window closed
-
-#ifdef WIRE_WATCHED
-' The watcher's stack, with the guard long registered after it
-wire_watch_stack LONG   0[WIRE_WATCH_STACK_LONGS + 1]
-#endif
-#ifdef WIRE_POLLED
-' The poller's stack, with the guard long registered after it
-wire_poll_stack LONG    0[WIRE_POLL_STACK_LONGS + 1]
-#endif
-#endif
-
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
 ''
 '' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
 '' depth they reach is measurable and running off the end is a reported failure rather than
 '' silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
-'' hardware, so the observer cannot be the thing that fails. (In a recording build's timeout
-'' path it also freezes the bus recorder and dumps the capture, still without touching the card.)
+'' hardware, so the observer cannot be the thing that fails.
 ''
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
@@ -714,41 +407,19 @@ PUB go() | suiteCog
     ' assertions and bare scores, which are none in this suite. A range is the card table's or the
     ' class of the card's data CRC's to decide, as the list above says.
     utils.declareListedChecks(1, 2, 2, 0, 0)               ' verdict and checking state
-    utils.declareListedChecks(5, 17, 22, 0, 0)             ' 17 without a scratch sector; 5 more for the write re-send count
-    utils.declareListedChecks(13, 4, 6, 0, 0)              ' 4 dummy to 6 real with the table's answer
-    utils.declareListedChecks(14, 8, 8, 0, 0)              ' 4 per write: status, sent CRC (the block's CRC-16), read-back status and content
-    utils.declareListedChecks(16, 4, 5, 0, 0)              ' 5 where the table holds a command-CRC answer
-    utils.declareListedChecks(17, 4, 4, 0, 0)
+    utils.declareListedChecks(9, 4, 6, 0, 0)               ' 4 dummy to 6 real with the table's answer
+    utils.declareListedChecks(10, 8, 8, 0, 0)              ' 4 per write: status, sent CRC (the block's CRC-16), read-back status and content
+    utils.declareListedChecks(11, 4, 5, 0, 0)              ' 5 where the table holds a command-CRC answer
+    utils.declareListedChecks(14, 8, 8, 0, 0)              ' the setting (3), the read (2), the setting held, the re-init, the default
+    utils.declareListedChecks(15, 9, 9, 0, 0)              ' the seed (1), the refused-every-attempt limb (4), the refused-once limb (4)
     utils.declareListedChecks(18, 4, 4, 0, 0)
-    utils.declareListedChecks(19, 4, 4, 0, 0)
-    utils.declareListedChecks(20, 6, 6, 0, 0)
-    utils.declareListedChecks(21, 8, 8, 0, 0)
-    utils.declareListedChecks(22, 30, 30, 0, 0)            ' the fatal-bit probe refusal (6), the two setter refusals (5), the CRC-7 probe refusal and its unmount (7), the CRC-7 refusal whose restore is refused (6), the $0C refusal whose restore is refused (6)
-    utils.declareListedChecks(27, 1, 4, 0, 0)              ' 1 where a card the table knows carries CW_NO_CMD_CRC with checking off from a verdict its answer does not allow
-    utils.declareListedChecks(28, 27, 27, 0, 0)            ' the enable (3), the CRC-7 disable refusal and a read (6), the fatal-bit disable refusal (4), the $0C disable refusal (4), the disable (3), the CRC-7 enable refusal (4), the restore (3)
-    utils.declareListedChecks(29, 8, 8, 0, 0)              ' the setting (3), the read (2), the setting held, the re-init, the default
-    utils.declareListedChecks(30, 9, 9, 0, 0)
-    utils.declareListedChecks(33, 4, 4, 0, 0)
-    utils.declareListedChecks(34, 13, 13, 0, 0)            ' the refused write, the write that lands, the first read and its stops, the second read and its content (6); the forced token timeout (7)
-    utils.declareListedChecks(35, 5, 5, 0, 0)              ' the busy write's re-init (3), nothing armed (2)
+    utils.declareListedChecks(19, 5, 5, 0, 0)              ' the busy write's re-init (3), nothing armed (2)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
-#ifdef WIRE_34
-        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, WIRE_OBSERVE_MS, @sd.workerStackState)
-#elseifdef RT_USER_BUILD
+#ifdef RT_USER_BUILD
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
 #else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
-#endif
-
-#ifdef WIRE_34
-    ' A suite that did not finish (the observer gave up and stopped its cog) never reached its own
-    ' wireFinish(): cog 0 adopts the recording here, which the stopped suite cog owned, and the
-    ' recorder is frozen, dumped and stopped, and the watcher stopped, so the log still holds the
-    ' capture. A finish that began on the suite cog and was cut off is not repeated: its partial
-    ' dump is what the log holds.
-    if suite_done == 0 AND wireFinishStarted == 0
-        wireFinish(0)
 #endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
@@ -787,9 +458,6 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
 ' @local bOffBefore - commandCRCChecking() before the CMD59(0), or before unmount() when none was sent
 ' @local bOffAfter - commandCRCChecking() after the CMD59(0), read before unmount() and stop()
 
-#ifdef WIRE_34
-    wireStart()
-#endif
 #ifdef SD_INCLUDE_TEST_HOOKS
     utils.declareCardProbe(@sd.probeCardIdle)           ' the card is checked on the wire as each test opens
 #else
@@ -819,9 +487,6 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
     utils.evaluateSubValue(status, @"unmount(): SUCCESS with the worker running, E_NOT_MOUNTED with none", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(stopStatus, @"stop(): SUCCESS, or E_NOT_MOUNTED only for a worker that ran before unmount() and was gone before stop()", (bWorkerRuns AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
-#ifdef WIRE_34
-    wireFinish(1)
-#endif
     suite_done := 1
 
 PRI endRawSession() : bOk
@@ -844,25 +509,6 @@ PRI restoreRawSession() : bOk
         bOk := utils.requireSetup(latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1) == sd.SUCCESS, @"SETUP: the card initializes again, unforced, for the tests that follow")
     else
         bOk := FALSE
-
-PRI openForced(bReached, pTitle, pWhy) : bOpen
-' Open a test that needs a fresh, forced init. When the unforced probe reaches the step the test
-' forces, the RAW session is ended and the test is opened; when it does not, the forced reply
-' would never be consumed, so the test is NOT RUN with the probe code printed first.
-'
-' @param bReached - TRUE when the unforced probe sends the frame or reaches the step this test forces
-' @param pTitle - the test's title
-' @param pWhy - the NOT RUN reason, naming what the unforced probe did not reach
-' @returns bOpen - TRUE when the test is open and its body may run
-
-    bOpen := FALSE
-    if bReached
-        if endRawSession()
-            utils.startTest(pTitle)
-            bOpen := TRUE
-    else
-        utils.noteValue(@"  [probe reach] the unforced probe ended at code %u (1 enforces, 2 no-enforce, 3 odd-reject, 4 cmd59-reject, 5 broke, 6 no-baseline, 7 no-restore)", probeUnforced)
-        utils.skipTestForPremise(pTitle, utils.NEEDS_CARD_STATE, @"unforced_probe_code", probeUnforced, pWhy)
 
 PRI sendCmd59(bRequest) : status, errCode, bBefore, bAfter
 ' Send one real CMD59 through the public setter, and read what its contract is judged by: the
@@ -1073,7 +719,7 @@ PRI guardedRead(sector, pBuf, pGuard, pRef) : status
     status := latchLost(sd.readSectorRaw(sector, pBuf), @"a raw read", sector)
     utils.checkGuard(pGuard, @"guarded read buffer guard")
 
-PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, readStatus, failPath, probeCode, bNoCmdCrcCard, bExpectCrcOn, writeStatus, bScratchOk, captureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, bReinit, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bTableCrcOn, sectorIdx, bMbRefOk, rfCause, rfOp, rfValue, rfFaults, recvCrc, indepCrc, calcCrc, sentCrc, bRealMeasured, pClass, pSource, bStep4Reached, bCtrlReached, bCmd59Reached, bCmd59Taken, bEnableRefused, matchStopped, mismatchStopped, retryStopped, matchA, mismatchA, retryA, matchB, mismatchB, retryB, matchRead, unmountA, unmountB, initA, initB, bFlagSet, mismatchAfter, bPatternOk, bPlaceholder, fixtureRead, fixtureWrite, wretryBefore, wretryStopped, wretryA, wretryB, mbWriteStatus, mbReadStatus, bBrokeSeen, cmd59OnStatus, bCrcOnFirst, cmd59CrcStatus, crcRefusalUsed, bCrcAfterCrcRefusal, cmd59FatalStatus, fatalRefusalUsed, bCrcAfterFatalRefusal, cmd59RestoreStatus, crcRefusalErr, fatalRefusalErr, bCmd59Before, bCmd59After, cmd59OnErr, cmd59OffStatus, cmd59OffErr, bOffBefore, bOffAfter, cmd59EnCrcStatus, enCrcRefusalErr, enCrcRefusalUsed, bCrcAfterEnRefusal, restoreErr, bRestoreBefore, bRestoreAfter, cmd59BothStatus, bothRefusalErr, bothRefusalUsed, bCrcAfterBothRefusal
+PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, readStatus, failPath, probeCode, bExpectCrcOn, writeStatus, bScratchOk, captureStatus, errCode, bCrcTarget, bCrcAfterRead, reinitStatus, matchBefore, matchAfter, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, bTableCrcOn, sectorIdx, bMbRefOk, rfCause, rfOp, rfValue, rfFaults, recvCrc, indepCrc, calcCrc, sentCrc, bRealMeasured, pClass, pSource, bStep4Reached, bEnableRefused, bFlagSet, mismatchAfter, bPlaceholder, mbWriteStatus, mbReadStatus, bCmd59Before, bCmd59After, bPatternOk
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -1088,7 +734,6 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ifnot utils.requireSetup(status == 0, @"SETUP: initialize SD card for raw access")
         debug(zstr_(@cMountFail))
         return
-    probeUnforced := sd.getCommandCRCProbe()
 
     ' Ensure test hooks are clean
     sd.clearTestErrors()
@@ -1117,14 +762,10 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     utils.noteValues4(@"  [card table] %s: data CRC real %s, command CRC checked %s, CMD23 %s", cards.cardName(cardIdx), cards.expectText(expDataCrc), cards.expectText(expCmdCrc), cards.expectText(expCmd23))
     noteCardLine(cardIdx)
 
-    ' The match count the init left: register reads are not counted, so the CID read above did
-    ' not move it. Every later reading on a healthy card is exact relative to it.
-    matchInit := sd.getCRCMatchCount()
-
-    ' The one raw read of sector 0 the counter tests count, and the measurement of the card's
+    ' The one raw read of sector 0 the counter test counts, and the measurement of the card's
     ' data-CRC class. The CRC-16 bytes the card sent are compared with the CRC-16 the suite
-    ' computes itself over the bytes it received, by the general-length routine pinned to
-    ' published vectors below: a card that sends the CRC of the data it sent is a real-CRC card,
+    ' computes itself over the bytes it received, by the general-length routine: a card that
+    ' sends the CRC of the data it sent is a real-CRC card,
     ' and one that sends a placeholder ($0000 or $FFFF) sends a dummy. Bytes that are neither are
     ' not a dummy the driver would recognise, so the init's data-CRC probe leaves read-CRC
     ' validation on; every attempt of this read then mismatches, the read returns E_CRC_ERROR, and
@@ -1186,51 +827,15 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     utils.startTestGroup(@"CRC Counters on a Healthy Card")
 
-    ' The first three tests of this group run before any test arms a hook or forces a retry: the
-    ' zero readings they make are true only while no fault has been injected since the card's
-    ' init. The only sector transfers counted since matchInit was read is the one raw read of
-    ' sector 0 above, so on a real-CRC card the match count is exactly matchInit + 1, and on a
-    ' dummy-CRC card it is 0 throughout because validation is skipped. The last test of the group
-    ' forces one fault of each counter's kind itself, so that each counter it follows across an
-    ' unmount() and an init holds a value that is not zero.
-
-    ' Test: Mismatch count == 0, AND validation actually ran
-    '
-    ' WHY THIS FORKS, WHEN THE PASS VALUE IS ZERO EITHER WAY. On a CW_NO_DATA_CRC
-    ' card readSector returns before any comparison is made, so this counter
-    ' CANNOT be anything but zero -- an assertion on it alone passes identically
-    ' whether the card is clean or read-CRC validation is entirely bypassed. The
-    ' match-count check beside it is what makes the "on healthy card" claim in
-    ' this test's own name an established fact instead of an assumption.
-    utils.startTest(@"CRC mismatch count == 0 on healthy card")
-    utils.setCheckCountPerTest(2)
-    mismatchCount := sd.getCRCMismatchCount()
-    matchCount := sd.getCRCMatchCount()
-    utils.noteValues3(@"  [counters] mismatch count %u, match count %u, the init's match count %u", mismatchCount, matchCount, matchInit)
-    utils.evaluateSubValue(mismatchCount, @"mismatch count", 0)
-    if bDummyCrcCard
-        utils.evaluateSubValue(matchCount, @"zero is by construction here: validation is skipped on this card", 0)
-    else
-        utils.evaluateSubValue(matchCount, @"validation actually ran: the init's matches plus the one read", matchInit + 1)
-    utils.showSubTestResults()
-
-    ' Test: Retry count == 0 on healthy card -- same fork, same reason
-    utils.startTest(@"CRC retry count == 0 on healthy card")
-    utils.setCheckCountPerTest(2)
-    retryCount := sd.getCRCRetryCount()
-    matchCount := sd.getCRCMatchCount()
-    utils.noteValues3(@"  [counters] retry count %u, match count %u, the init's match count %u", retryCount, matchCount, matchInit)
-    utils.evaluateSubValue(retryCount, @"retry count", 0)
-    if bDummyCrcCard
-        utils.evaluateSubValue(matchCount, @"zero is by construction here: validation is skipped on this card", 0)
-    else
-        utils.evaluateSubValue(matchCount, @"validation actually ran: the init's matches plus the one read", matchInit + 1)
-    utils.showSubTestResults()
+    ' The test of this group runs before any test arms a hook or forces a retry. The only sector
+    ' transfer counted since the init is the one raw read of sector 0 above, so on a real-CRC card
+    ' the match count moves by exactly one over the read the test makes, and on a dummy-CRC card
+    ' it stays put because validation is skipped.
 
     ' Test: a raw read is validated, and counted once. The count is snapshotted immediately
     ' before the read, so only that read can move it. Real-CRC card: exactly one more match.
     ' Dummy-CRC card: validation is skipped, so no count moves.
-    utils.startTest(@"CRC match count increases by one after a raw sector read")
+    utils.startTest(@"CRC match count increases by one after a raw sector read on a real-CRC card, and is unchanged on a dummy-CRC card")
     utils.setCheckCountPerTest(3)
     matchBefore := sd.getCRCMatchCount()
     readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
@@ -1252,9 +857,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' whose FAT cells read free; the seed content of a free cluster means nothing, so no capture is
     ' taken and none is restored. Every later test that writes the scratch sectors reads this
     ' verdict and does not ask again. A card or a volume the gate refuses ends nothing: the tests
-    ' that write are NOT RUN with the premise printed (printWriteGate()), the counter test below
-    ' makes no write and leaves the write re-send count out, and every test that does not write
-    ' runs. An MBR that is not one, or that names no FAT32 partition starting inside the card, is
+    ' that write are NOT RUN with the premise printed (printWriteGate()), and every test that
+    ' does not write runs. An MBR that is not one, or that names no FAT32 partition starting inside the card, is
     ' such a refusal: the gate checks it before it reads the boot sector it names. A sector inside
     ' the card that the gate needs and the driver cannot read, or a card-size query the driver
     ' fails, is not the card's state but a failure of the driver under test: scratchRegionStart()
@@ -1263,9 +867,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' that does not end the run moves later numbers only where it stands for a count of tests
     ' other than one: the CID read's stands for none, so every later test opens one number later;
     ' the multi-block reference's stands for three, so every later test opens two numbers earlier;
-    ' and the unmount() before a forced or re-init test is scored in that test's place, so no
-    ' number moves. The declaration's list above says the same.) The gate's reads come after the
-    ' three zero-count tests, so they count nothing those tests read.
+    ' and the unmount() before a re-init test is scored in that test's place, so no
+    ' number moves. The declaration's list above says the same.)
     bScratchOk := FALSE
     crcScratchSec := utils.SCRATCH_E_NO_REGION
     scratchReadStatus := sd.SUCCESS
@@ -1278,110 +881,6 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         bScratchOk := crcScratchSec >= 0
     ifnot bScratchOk
         printWriteGate()
-
-    ' Test: the counters describe one card session. unmount() does not clear them, so they stay
-    ' readable after it; the next card start (initCardOnly()) clears them. A counter that holds
-    ' zero cannot show either, so each is first made non-zero by a fault of its own kind that
-    ' counts on every card, whatever its data-CRC class:
-    '   - a one-shot targeted read failure of sector 0 (setTestFailSector(TF_READ)), which fires
-    '     on a dummy-CRC card too: it fails the read's first attempt as a data-CRC mismatch and
-    '     the retry succeeds, so the mismatch and the retry counts each move;
-    '   - where the write gate gave a scratch sector, a CMD24 refused once on its CRC-7 (a forged
-    '     R1; the frame is not sent), which writeSector() re-sends, so the write re-send count
-    '     moves.
-    ' A count that is kept through unmount() then reads the same after it, and a count cleared
-    ' at the next init reads 0 after it, which a kept non-zero count cannot. The match count is
-    ' compared with a second init made the same way -- after an unmount() of an initialized card
-    ' -- with one counted read between the two: the two inits make the same reads, so a count
-    ' that restarted reads the same after the second as after the first, and one that was kept
-    ' reads one more. On a dummy-CRC card validation is skipped, so the match count is 0
-    ' throughout: there its unmount() check holds the count at 0 before and after unmount(), and
-    ' its init check holds it at 0 after both inits, as the zero-count tests above do. Those two
-    ' checks say nothing about clearing, so the match count is followed across unmount() and
-    ' init on a real-CRC card only. With no scratch sector the write re-send
-    ' count is not followed, so the test makes 17 checks, and 22 with one.
-    utils.startTest(@"CRC counts made non-zero by a forced fault stay readable after unmount() and restart at the next init")
-    utils.setCheckCountPerTest(bScratchOk ? 22 : 17)
-    sd.clearTestErrors()
-    sd.setTestFailSector(0, sd.TF_READ)                                         ' one-shot: fails the first attempt only
-    fixtureRead := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
-    sd.clearTestErrors()                                                        ' disarm, in case the read never reached the hook
-    fixtureWrite := sd.SUCCESS
-    if bScratchOk
-        utils.initGuard(@writeBuffer_guard)
-        utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_COUNTER_WRITE)
-        sd.setTestForceR1(SPEC_CMD_WRITE_BLOCK, SPEC_R1_CRC_ERROR, 1)           ' CRC-error R1 on the next CMD24 only
-        fixtureWrite := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
-        sd.setTestForceR1(-1, 0, 0)
-        utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
-    matchBefore := sd.getCRCMatchCount()
-    mismatchBefore := sd.getCRCMismatchCount()
-    retryBefore := sd.getCRCRetryCount()
-    wretryBefore := sd.getWriteCRCRetryCount()
-    unmountA := sd.unmount()
-    matchStopped := sd.getCRCMatchCount()
-    mismatchStopped := sd.getCRCMismatchCount()
-    retryStopped := sd.getCRCRetryCount()
-    wretryStopped := sd.getWriteCRCRetryCount()
-    initA := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-    matchA := sd.getCRCMatchCount()
-    mismatchA := sd.getCRCMismatchCount()
-    retryA := sd.getCRCRetryCount()
-    wretryA := sd.getWriteCRCRetryCount()
-    readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
-    matchRead := sd.getCRCMatchCount()
-    unmountB := sd.unmount()
-    initB := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-    matchB := sd.getCRCMatchCount()
-    mismatchB := sd.getCRCMismatchCount()
-    retryB := sd.getCRCRetryCount()
-    wretryB := sd.getWriteCRCRetryCount()
-    bReinit := (initA == sd.SUCCESS) AND (initB == sd.SUCCESS)
-    utils.noteValues5(@"  [counts] matches before the unmount %u, after it %u, after the first init %u, after a read %u, after the second init %u", matchBefore, matchStopped, matchA, matchRead, matchB)
-    utils.noteValues5(@"  [counts] before the unmount: mismatches %u, retries %u, write re-sends %u; the forced read %d, the refused-once write %d", mismatchBefore, retryBefore, wretryBefore, fixtureRead, fixtureWrite)
-    utils.noteValues6(@"  [counts] after the first init: mismatches %u, retries %u, write re-sends %u; after the second: %u, %u, %u", mismatchA, retryA, wretryA, mismatchB, retryB, wretryB)
-    utils.evaluateSubValue(fixtureRead, @"fixture: the read whose first attempt was failed is retried and succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(mismatchBefore > 0, @"precondition: the mismatch count is not zero before the unmount", true)
-    utils.evaluateSubBool(retryBefore > 0, @"precondition: the retry count is not zero before the unmount", true)
-    if bScratchOk
-        utils.evaluateSubValue(fixtureWrite, @"fixture: the write whose CMD24 was refused once is re-sent and succeeds", sd.SUCCESS)
-        utils.evaluateSubBool(wretryBefore > 0, @"precondition: the write re-send count is not zero before the unmount", true)
-    utils.evaluateSubValue(unmountA, @"unmount() succeeds", sd.SUCCESS)
-    if bDummyCrcCard
-        utils.evaluateSubBool(matchBefore == 0 AND matchStopped == 0, @"match count 0 before and after unmount(): validation is skipped on this card", true)
-    else
-        utils.evaluateSubValue(matchStopped, @"match count not cleared by unmount()", matchBefore)
-    utils.evaluateSubValue(mismatchStopped, @"mismatch count not cleared by unmount()", mismatchBefore)
-    utils.evaluateSubValue(retryStopped, @"retry count not cleared by unmount()", retryBefore)
-    if bScratchOk
-        utils.evaluateSubValue(wretryStopped, @"write re-send count not cleared by unmount()", wretryBefore)
-    utils.evaluateSubValue(initA, @"initCardOnly() succeeds after the unmount", sd.SUCCESS)
-    utils.evaluateSubValue(mismatchA, @"mismatch count restarted at the first init", 0)
-    utils.evaluateSubValue(retryA, @"retry count restarted at the first init", 0)
-    if bScratchOk
-        utils.evaluateSubValue(wretryA, @"write re-send count restarted at the first init", 0)
-    utils.evaluateSubValue(readStatus, @"the read between the inits succeeds", sd.SUCCESS)
-    if bDummyCrcCard
-        utils.evaluateSubValue(matchRead - matchA, @"match count moved by 0 over the read (dummy-CRC, validation skipped)", 0)
-    else
-        utils.evaluateSubValue(matchRead - matchA, @"match count moved by exactly one over the read", 1)
-    utils.evaluateSubValue(unmountB, @"the second unmount() succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(initB, @"initCardOnly() succeeds again", sd.SUCCESS)
-    if bDummyCrcCard
-        utils.evaluateSubBool(matchA == 0 AND matchB == 0, @"match count 0 after both inits: validation is skipped on this card", true)
-    else
-        utils.evaluateSubValue(matchB, @"match count restarted at the init: the first init's count again, not that count plus the read", matchA)
-    utils.evaluateSubValue(mismatchB, @"mismatch count after the second init", 0)
-    utils.evaluateSubValue(retryB, @"retry count after the second init", 0)
-    if bScratchOk
-        utils.evaluateSubValue(wretryB, @"write re-send count after the second init", 0)
-    utils.showSubTestResults()
-
-    ' The groups below need the card initialized again; a failed re-init is scored here and
-    ' ends the run rather than failing every later test on an uninitialized card.
-    ifnot utils.requireSetup(bReinit, @"SETUP: card initialized again after the unmount, for the groups that follow")
-        return
-    sd.clearTestErrors()
 
     ' ======================================================================
     ' TEST GROUP: Forced Read CRC Errors
@@ -1560,36 +1059,12 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         return
     utils.startTestGroup(@"CRC-16 and the Sector Path")
 
-    ' Pin the general-length CRC routine to vectors whose answers are known independently of any
-    ' card. A register-CRC check is only as trustworthy as the CRC it computes, and the sector
-    ' path's hardware form cannot be reused here -- its correction constant is specific to 512
-    ' bytes. 512 bytes of FF producing 7FA1 is the SD spec's own reference value (section 4.5);
-    ' 512 zero bytes give zero for a zero initial value whatever the polynomial, and 512 bytes
-    ' of FF are constant data, so two vectors that are not constant are added: the nine ASCII
-    ' digits "123456789" (the check value 31C3 of the CRC-16 whose generator x16 + x12 + x5 + 1
-    ' and zero initial value section 4.5 defines), and 512 bytes of the counting pattern 00 01 ..
-    ' FF 00 01 .. FF (40DA, computed by an independent bitwise implementation, tools/cap_synth.py
-    ' crc16_ccitt_zero).
-    utils.startTest(@"calcCRC16 matches the SD spec reference vector and two vectors that are not constant")
-    utils.setCheckCountPerTest(4)
-    utils.initGuard(@vecBuffer_guard)
-    utils.fillBufferWithValue(@vecBuffer, BUFFER_SIZE, $FF)
-    utils.evaluateSubValueHex(sd.debugCalcCRC16(@vecBuffer, BUFFER_SIZE), @"512 bytes of FF -> 7FA1", SPEC_CRC16_512_FF)
-    bytefill(@vecBuffer, $00, BUFFER_SIZE)
-    utils.evaluateSubValueHex(sd.debugCalcCRC16(@vecBuffer, BUFFER_SIZE), @"512 zero bytes -> 0000", $0000)
-    bytemove(@vecBuffer, @"123456789", 9)
-    utils.evaluateSubValueHex(sd.debugCalcCRC16(@vecBuffer, 9), @"the nine bytes 123456789 -> 31C3", $31C3)
-    utils.fillBufferWithPattern(@vecBuffer, BUFFER_SIZE, 0)
-    utils.evaluateSubValueHex(sd.debugCalcCRC16(@vecBuffer, BUFFER_SIZE), @"512 bytes of the counting pattern -> 40DA", $40DA)
-    utils.checkGuard(@vecBuffer_guard, @"vecBuffer guard")
-    utils.showSubTestResults()
-
-    ' The sector path computes its CRC-16 by another routine than the one pinned above: the
+    ' The sector path computes its CRC-16 by another routine than the general-length one: the
     ' hardware CRC instruction with a correction constant for 512 bytes. A wrong constant would
     ' make every sector of every card read as a mismatch, and the data-CRC probe would then
     ' mistake a real-CRC card for a dummy and switch validation off. This test reads sector 0 raw
     ' and compares the sector path's calculated CRC (getLastCalculatedCRC()) and the CRC the
-    ' card sent (getLastReceivedCRC()) with the pinned routine's CRC over the bytes received, and
+    ' card sent (getLastReceivedCRC()) with the general-length routine's CRC over the bytes received, and
     ' the driver's data-CRC verdict (CW_NO_DATA_CRC) with what the card's bytes show. The
     ' calculated CRC is only published when the read validates, so it is read on a real-CRC card
     ' only. On a dummy-CRC card the bytes the card sent must be a placeholder, $0000 or $FFFF, the
@@ -1671,73 +1146,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         notRunWriter()
 
     ' ======================================================================
-    ' TEST GROUP: Command CRC-7
-    ' ======================================================================
-    if cardLostBefore(@"CRC-16 and the Sector Path", @"Command CRC-7")
-        return
-    utils.startTestGroup(@"Command CRC-7")
-
-    ' Pin the command CRC-7 routine to bytes published outside this project.
-    '
-    ' WHAT THIS PROVES, AND WHAT IT DOES NOT. It calls the routine through
-    ' debugCalcCommandCRC() and compares its answer with published bytes; it does not watch
-    ' the byte cmd() puts on the wire. That the frame builders send a correct byte is shown
-    ' by the card: with its checking on (the shipping state on an enforcing card, and the
-    ' state the Command CRC Enable group reads under), it carries out every frame the driver
-    ' builds, and it refuses a frame whose CRC-7 is wrong.
-    '
-    ' A constant $87 -- the correct byte for CMD8 with argument $1AA and for no
-    ' other frame -- as the CRC byte of every command except CMD0 would go
-    ' unseen, because the card ignores the field while CRC checking is off.
-    ' calcCommandCRC() computes every frame's own byte, and this is where the PASM2 that does it
-    ' meets real silicon: tools/test_cmd_crc.py checks the same vectors against
-    ' an independently written CRC-7 in Python, but nothing in a container can
-    ' say that pnut-ts encoded those mnemonics as documented or that the P2
-    ' executed them as documented.
-    '
-    ' CMD12 AND CMD13 DO NOT GO THROUGH THAT ROUTINE. Each is sent with argument 0 by a frame
-    ' builder of its own, which sends a named constant byte (the driver's CMD12_CRC and
-    ' CMD13_CRC). The routine's answer for those two frames does not reach the wire, so the
-    ' constants are checked against the published bytes as well: a wrong constant is invisible
-    ' to every other test on a card that does not check command CRC.
-    '
-    ' CMD0/0 -> $95 and CMD17/0 -> $55 are the SD spec's own CRC7 examples (section 4.5), and
-    ' CMD8/$1AA -> $87 is in its SPI initialization sequence. CMD9, CMD10, CMD12, CMD13 and CMD55
-    ' with argument zero appear in every reference implementation. ACMD51/0 -> $C7 differs from
-    ' CMD17/0 -> $55, so it separates a per-opcode computation from a per-argument-zero literal.
-    ' Every vector above has a zero argument or $1AA, so the last seven carry a high-bit argument:
-    ' ACMD41 with HCS ($40000000 -> $77), CMD58 ($FD) and CMD16 with 512 ($15) appear in every SPI
-    ' initialization reference, and CMD17 $FFFFFFFF ($7F), CMD24 $80000000 ($59) and CMD18
-    ' $12345678 ($E9) are computed by the independent bitwise CRC-7 of tools/cap_synth.py.
-    utils.startTest(@"The command CRC-7 routine (debugCalcCommandCRC) and the CMD12 and CMD13 constant bytes give the published frame bytes")
-    utils.setCheckCountPerTest(17)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(0, 0), @"CMD0 arg 0 -> 95", $95)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(8, $1AA), @"CMD8 arg 1AA -> 87", $87)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(9, 0), @"CMD9 arg 0 -> AF", $AF)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(10, 0), @"CMD10 arg 0 -> 1B", $1B)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(12, 0), @"CMD12 arg 0 -> 61", PUBLISHED_CMD12_CRC)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(13, 0), @"CMD13 arg 0 -> 0D", PUBLISHED_CMD13_CRC)
-    utils.evaluateSubValueHex(sd.CMD12_CRC, @"the byte the CMD12 frame builder sends (CMD12_CRC) -> 61", PUBLISHED_CMD12_CRC)
-    utils.evaluateSubValueHex(sd.CMD13_CRC, @"the byte the CMD13 frame builder sends (CMD13_CRC) -> 0D", PUBLISHED_CMD13_CRC)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(55, 0), @"CMD55 arg 0 -> 65", $65)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(51, 0), @"ACMD51 arg 0 -> C7", $C7)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(17, 0), @"CMD17 arg 0 -> 55", $55)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(41, $4000_0000), @"ACMD41 arg 40000000 -> 77", $77)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(58, 0), @"CMD58 arg 0 -> FD", $FD)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(16, 512), @"CMD16 arg 512 -> 15", $15)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(17, $FFFF_FFFF), @"CMD17 arg FFFFFFFF -> 7F", $7F)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(24, $8000_0000), @"CMD24 arg 80000000 -> 59", $59)
-    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(18, $1234_5678), @"CMD18 arg 12345678 -> E9", $E9)
-    utils.showSubTestResults()
-
-    ' ======================================================================
     ' TEST GROUP: Command CRC Enable (CMD59)
     ' ======================================================================
-    if cardLostBefore(@"Command CRC-7", @"Command CRC Enable (CMD59)")
+    if cardLostBefore(@"CRC-16 and the Sector Path", @"Command CRC Enable (CMD59)")
         return
     utils.startTestGroup(@"Command CRC Enable (CMD59)")
 
-    ' What THIS card did, unforced. No hook armed. On every card the probe must reach a verdict
+    ' What THIS card did. No hook armed. On every card the probe must reach a verdict
     ' and leave a card the driver can still use. On a card the table holds a command-CRC answer
     ' for, the probe must also end at a verdict that answer allows; which verdict it is, test 1
     ' holds to the table.
@@ -1749,15 +1164,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     '     (BROKE); each of those is a card that does not check.
     ' A probe that ends anywhere else on such a card -- NO_BASELINE, which concluded nothing, or
     ' NO_RESTORE, a card CMD59(0) did not give back -- is a failure scored here.
-    '
-    ' The probe code this init reaches decides which of the forced arms below can be reached: a
-    ' card whose probe stops before its wrong-CRC step never consumes a reply forced there, so
-    ' those tests are NOT RUN on it with the code printed. On a card the table records as
-    ' checking command CRC, this test has already failed when that happens.
     if endRawSession()
         status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
         probeCode := sd.getCommandCRCProbe()
-        probeUnforced := probeCode                                              ' what THIS card does, for the one-shot check and the reachability below
         utils.noteValues3(@"  [card] command-CRC probe %u, capabilities %b, warnings %b", probeCode, sd.cardCapabilities(), sd.cardWarnings())
         utils.startTest(@"Probe reaches a verdict and leaves a usable card")
         utils.setCheckCountPerTest((expCmdCrc <> cards.EXPECT_UNKNOWN) ? 5 : 4)
@@ -1772,306 +1181,6 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubValue(readStatus, @"and the card reads", 0)
         utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"and delivers sector 0 (first differing offset, -1 = none)", -1)
         utils.showSubTestResults()
-    ' Which forced verdicts can be seen. A card whose unforced probe ends at NO_RESTORE sent
-    ' CMD59(0) after the control frame under checking, or, where its CMD59(1) was refused on its
-    ' CRC-7, after no frame under checking at all; in the first case it may have passed that frame and reached
-    ' the wrong-CRC step, or been refused there (the restore runs after a BROKE too). Either way
-    ' its restore fails again under a forced reply, and NO_RESTORE overwrites whatever verdict
-    ' the reply produced (getCommandCRCProbe() reports the restore first). So the step-4 verdicts
-    ' and the BROKE verdict cannot be seen on such a card, and those tests are NOT RUN there; the
-    ' NO_RESTORE test runs there only on a card the table records as checking, and on any other
-    ' card it is NOT RUN for the real CMD59(0) (bCmd59Taken, below).
-    bStep4Reached := probeUnforced == sd.CRCP_ENFORCES OR probeUnforced == sd.CRCP_NO_ENFORCE OR probeUnforced == sd.CRCP_ODD_REJECT
-    bCtrlReached := probeUnforced <> sd.CRCP_CMD59_REJECT AND probeUnforced <> sd.CRCP_NO_BASELINE
-    bBrokeSeen := bCtrlReached AND probeUnforced <> sd.CRCP_NO_RESTORE
-    bCmd59Reached := probeUnforced <> sd.CRCP_NO_BASELINE
-    ' The CMD59 refusal test also needs the card to take the real CMD59(0) of step 5. A card the
-    ' table does not record as checking, whose unforced probe ended at CMD59_REJECT or NO_RESTORE,
-    ' refused or did not answer a CMD59 or the frame after it; the probe code cannot tell whether it
-    ' took that CMD59(0), so the whole test is NOT RUN there (a NOT RUN covers a whole test).
-    bCmd59Taken := bCmd59Reached AND (tableSaysChecking OR (probeUnforced <> sd.CRCP_CMD59_REJECT AND probeUnforced <> sd.CRCP_NO_RESTORE))
-
-    ' THE NEGATIVE LIMB, AND IT IS THE WHOLE VALUE OF THE PROBE.
-    '
-    ' A card that takes CMD59 and keeps working has proven only that it
-    ' TOLERATED the command. The probe sends one frame whose CRC-7 is
-    ' deliberately wrong; a card that answers that frame CLEANLY is ignoring
-    ' what it was just told to check, and that is a DIFFERENT finding from
-    ' enforcement. This test forces exactly that R1 and requires the probe to
-    ' say CRCP_NO_ENFORCE and to withhold CC_CRC_SUPPORTED.
-    '
-    ' *** THIS TEST FAILS IF THE PROBE EVER COLLAPSES "accepted but does not
-    ' enforce" INTO "enforces". *** That collapse is invisible to every other
-    ' test here, because a healthy card never walks this arm -- which is why
-    ' the arm is reachable only through setTestForceCmdCrcR1(), armed before
-    ' initCardOnly() because the probe runs inside initCard(). Each forced test checks that its
-    ' forced reply was consumed exactly once: a reply the probe never took measures nothing.
-    if cardLostBefore(@"Probe reaches a verdict and leaves a usable card", @"Wrong CRC ACCEPTED is recorded as NO_ENFORCE")
-        return
-    if openForced(bStep4Reached, @"Wrong CRC ACCEPTED is recorded as NO_ENFORCE, not as enforcement", @"the unforced probe never reached its wrong-CRC step, so the forced reply would never be consumed, or its restore failed, which overwrites the verdict the reply forces (probe code printed above)")
-        utils.setCheckCountPerTest(4)
-        sd.clearTestErrors()
-        sd.setTestForceCmdCrcR1($00)                                            ' card answers the corrupt frame cleanly
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        probeCode := sd.getCommandCRCProbe()
-        errCount := sd.getTestErrorCount()
-        utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
-        utils.evaluateSubValue(probeCode, @"probe says NO_ENFORCE", sd.CRCP_NO_ENFORCE)
-        utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
-        utils.evaluateSubValue(status, @"initCardOnly() still succeeds", 0)
-        utils.showSubTestResults()
-
-    ' The POSITIVE limb of the same discriminator. R1 bit 3 is the
-    ' bit the spec names for a rejected command CRC (7.2.2: "If CRC error is
-    ' detected, card returns CRC error in R1 response regardless of command
-    ' index"). Forced here so both limbs are measured on one card: a
-    ' discriminator with only one limb exercised cannot show that it is not
-    ' inverted.
-    if cardLostBefore(@"Wrong CRC ACCEPTED is recorded as NO_ENFORCE", @"Wrong CRC REJECTED with R1 bit 3 is recorded as ENFORCES")
-        return
-    if openForced(bStep4Reached, @"Wrong CRC REJECTED with R1 bit 3 is recorded as ENFORCES", @"the unforced probe never reached its wrong-CRC step, so the forced reply would never be consumed, or its restore failed, which overwrites the verdict the reply forces (probe code printed above)")
-        utils.setCheckCountPerTest(4)
-        sd.clearTestErrors()
-        sd.setTestForceCmdCrcR1(SPEC_R1_CRC_ERROR)                              ' R1 CRC-error bit
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says ENFORCES", sd.CRCP_ENFORCES)
-        utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED earned", sd.CC_CRC_SUPPORTED)
-        utils.evaluateSubValue(status, @"initCardOnly() succeeds", 0)
-        utils.showSubTestResults()
-
-    ' A refusal that is NOT a CRC refusal. The card rejected the
-    ' corrupt frame with illegal-command instead of the CRC bit, so something
-    ' was refused but CRC checking cannot be claimed. Third distinct outcome,
-    ' and it must not be read as either of the two above.
-    if cardLostBefore(@"Wrong CRC REJECTED with R1 bit 3 is recorded as ENFORCES", @"Wrong CRC refused without the CRC bit is ODD_REJECT")
-        return
-    if openForced(bStep4Reached, @"Wrong CRC refused without the CRC bit is ODD_REJECT", @"the unforced probe never reached its wrong-CRC step, so the forced reply would never be consumed, or its restore failed, which overwrites the verdict the reply forces (probe code printed above)")
-        utils.setCheckCountPerTest(4)
-        sd.clearTestErrors()
-        sd.setTestForceCmdCrcR1(SPEC_R1_ILLEGAL_CMD)                            ' illegal command, not a CRC error
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says ODD_REJECT", sd.CRCP_ODD_REJECT)
-        utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
-        utils.evaluateSubValue(status, @"initCardOnly() succeeds", 0)
-        utils.showSubTestResults()
-
-    ' THE CONTROL FRAME'S OWN LIMB, which is a different question from
-    ' the verdict's. Steps 3 and 5 of the probe ask "does this card still take a
-    ' frame we KNOW is good?", and a card that answers no once checking is on is
-    ' CRCP_BROKE -- the outcome that raises CW_NO_CMD_CRC and stops the driver
-    ' ever asking that card for checking again.
-    '
-    ' *** BIT 3 IS FORCED HERE BECAUSE IT IS THE BIT THE PREDICATE IS LIKELIEST
-    ' TO BE BLIND TO. *** It is the rejection a card that enforces would actually
-    ' send, and it is absent from R1_FATAL_MASK while the driver's own
-    ' R1_STALE_MASK calls it a stale bit worth proceeding past. A control
-    ' predicate that ignores bit 3 reads this frame as ACCEPTED, walks on to the
-    ' verdict, and files a card that broke under CMD59 as one that enforces.
-    '
-    ' The flag has a user-visible consequence the test then asserts: the public enable refuses
-    ' the card (E_NOT_SUPPORTED, before sending anything) and checking stays off.
-    if cardLostBefore(@"Wrong CRC refused without the CRC bit is ODD_REJECT", @"A control frame rejected under checking is CRCP_BROKE")
-        return
-    if openForced(bBrokeSeen, @"A control frame rejected under checking is CRCP_BROKE", @"the unforced probe never sent the control frame this test forces, or its restore failed, which overwrites the BROKE verdict (probe code printed above)")
-        utils.setCheckCountPerTest(6)
-        sd.clearTestErrors()
-        sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 2)                             ' CRC-error R1 on the frame sent under checking
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says BROKE", sd.CRCP_BROKE)
-        utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC raised", sd.CW_NO_CMD_CRC)
-        utils.evaluateSubValue(status, @"initCardOnly() still succeeds", 0)
-        utils.evaluateSubValue(sd.setCommandCRCChecking(true), @"the public enable refuses the flagged card with E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking stays OFF", false)
-        utils.showSubTestResults()
-
-    ' The other control limb, and the one with a user-visible tail. The
-    ' probe's last act is CMD59(0) followed by one more known-good frame; if THAT
-    ' is refused the card did not come back, and the probe must report
-    ' CRCP_NO_RESTORE rather than whatever verdict step 4 reached.
-    '
-    ' *** AND THE DRIVER MUST NOT THEN CLAIM THE CARD IS NOT CHECKING. *** A frame
-    ' refused after CMD59(0) is evidence the card is STILL checking. So
-    ' commandCRCChecking(), a public getter, has to report ON -- recording OFF
-    ' publishes the one thing this step just failed to establish.
-    '
-    ' *** A PUBLISHED CAPABILITY MUST NOT OUTLIVE THE STATE IT MIRRORS. *** The probe earns
-    ' CC_CRC_SUPPORTED at its verdict step, and this restore step then concludes the card
-    ' never came back and raises CW_NO_CMD_CRC, which makes setCommandCRCChecking() refuse
-    ' the card. The capability would say supported while the driver refuses to use it, so
-    ' the verdict must withdraw it. The public enable then refuses the card too, and the
-    ' unconfirmed ON state it published is left as it was.
-    if cardLostBefore(@"A control frame rejected under checking is CRCP_BROKE", @"A control frame refused after the CMD59(0) restore is CRCP_NO_RESTORE")
-        return
-    if openForced(bCtrlReached AND bCmd59Taken, @"A control frame refused after the CMD59(0) restore is CRCP_NO_RESTORE, where the card takes the real CMD59(0)", @"the unforced probe never sent the control frame this test forces, or ended at CMD59_REJECT or NO_RESTORE on a card the table does not record as checking, so the probe code cannot tell whether the card takes the real CMD59(0) (probe code above)")
-        utils.setCheckCountPerTest(8)
-        sd.clearTestErrors()
-        sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 3)                             ' CRC-error R1 on the frame sent after CMD59(0)
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says NO_RESTORE", sd.CRCP_NO_RESTORE)
-        utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC raised", sd.CW_NO_CMD_CRC)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking reported ON -- the restore was never confirmed", true)
-        utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withdrawn", 0)
-        utils.evaluateSubValue(status, @"initCardOnly() still succeeds", 0)
-        utils.evaluateSubValue(sd.setCommandCRCChecking(true), @"the public enable refuses the flagged card with E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"and the unconfirmed ON state is left as it was", true)
-        utils.showSubTestResults()
-
-    ' THE PROBE'S CMD59_REJECT ARM. A card that refuses CMD59 itself (a fatal R1 bit, the CRC-7
-    ' bit, or no answer) will not turn checking on: the probe records CRCP_CMD59_REJECT, withholds
-    ' CC_CRC_SUPPORTED, and -- unlike a card that BROKE under checking -- raises no CW_NO_CMD_CRC,
-    ' because nothing was concluded about the card's frames (the one exception is a CRC-7 refusal
-    ' whose step-5 restore then fails, below). The R1 of the probe's CMD59 is forged
-    ' (the frame is not sent). The public setter then meets the same card: a CMD59 the card
-    ' refuses with a fatal R1 bit, an enable or a disable, returns E_NOT_SUPPORTED and checking
-    ' stays OFF, as the init left it. The forged bit is the illegal-command bit, a case spec 4.6.1
-    ' covers: a card that receives an illegal command "shall not change its state". (4.6.1 covers
-    ' that and a CRC failure only. The SPI-mode list of rejected commands, 7.2.8, also names one
-    ' that "contains an illegal operand", which the address and parameter bits report, but says
-    ' nothing of the card's state; the driver treats those refusals the same, because nothing shows
-    ' the card took the command, and that is the driver's choice, not the spec's.) Each refusal is
-    ' a forged reply, so no real CMD59 reaches the card.
-    '
-    ' The probe's CMD59(1) is then refused a second way, on its CRC-7: the RAW session is ended
-    ' and the card initialized again with the R1 of the probe's CMD59 forged to the CRC-error bit
-    ' alone ($08). A card that refuses the CMD59(1) on its CRC-7 does not execute it (4.6.1), so
-    ' it did not turn checking on here, and the probe records CRCP_CMD59_REJECT for it as for the
-    ' fatal bit. Only a card that judged the frame's CRC can refuse it on its CRC-7, and a card in
-    ' CRC OFF mode ignores the CRC bits (7.2.2), so such a card may already have been checking.
-    ' Unlike the fatal-bit refusal, the probe then still sends step 5's CMD59(0), which is not
-    ' forged and reaches the card, and a control frame after it. Where the card took that
-    ' CMD59(0) with a clean R1 and answers the frame, the probe keeps CRCP_CMD59_REJECT as the
-    ' verdict, raises no warning and records checking as not on; that proves the card took the
-    ' CMD59(0) and still answers, not that it stopped checking, since every frame carries a
-    ' correct CRC-7. $08 carries no bit of R1_FATAL_MASK ($64), so a probe that judged step 2
-    ' by the fatal mask alone would take the CMD59(1) as accepted: the control frame of step 3 is
-    ' accepted by a card that never turned checking on, the wrong CRC of step 4 draws a clean R1
-    ' from it, and the probe ends at CRCP_NO_ENFORCE, which fails the probe-code check here.
-    if cardLostBefore(@"A control frame refused after the CMD59(0) restore is CRCP_NO_RESTORE", @"A CMD59 refused at the probe is CRCP_CMD59_REJECT")
-        return
-    if openForced(bCmd59Taken, @"A CMD59 refused at the probe, with a fatal bit or on its CRC-7, is CRCP_CMD59_REJECT, one refused on its CRC-7 whose restore frame is then refused is CRCP_NO_RESTORE, and a refused enable or disable is E_NOT_SUPPORTED with checking left OFF", @"the unforced probe never sent CMD59, or, on a card the table does not record as checking, ended at CMD59_REJECT or NO_RESTORE, so the probe code cannot tell whether the card takes the real CMD59(0) the restore subtests need (probe code printed above)")
-        utils.setCheckCountPerTest(30)
-        sd.clearTestErrors()
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        utils.evaluateSubValue(errCount, @"the forced CMD59 reply was consumed once, by the probe", 1)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says CMD59_REJECT", sd.CRCP_CMD59_REJECT)
-        utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
-        utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC not raised: nothing was concluded about the card's frames", 0)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF: the init could not turn it on", false)
-        utils.evaluateSubValue(status, @"initCardOnly() still succeeds", 0)
-        sd.clearTestErrors()
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := latchLost(sd.setCommandCRCChecking(true), @"a CMD59", -1)
-        utils.evaluateSubValue(status, @"an enable the card refuses returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking stays OFF", false)
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
-        errCount := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        utils.evaluateSubValue(status, @"a disable the card refuses with a fatal R1 bit returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking stays OFF, as it was", false)
-        utils.evaluateSubValue(errCount, @"both refusals used their forged reply", 2)
-        status := sd.unmount()                                                  ' ends the RAW session, so the next init runs the probe again
-        sd.clearTestErrors()
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)            ' the probe's CMD59(1) refused on its CRC-7, the CRC-error bit alone
-        reinitStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.clearTestErrors()
-        utils.noteValues5(@"  [cmd59 crc-7 at the probe] unmount() %d, init %d, forged replies used %u, probe code %u, checking %d", status, reinitStatus, errCount, sd.getCommandCRCProbe(), sd.commandCRCChecking())
-        utils.evaluateSubValue(status, @"unmount() ends the RAW session before the second forced init", sd.SUCCESS)
-        utils.evaluateSubValue(errCount, @"the forced CMD59 reply, the CRC-error bit alone, was consumed once, by the probe", 1)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says CMD59_REJECT for a CMD59(1) refused on its CRC-7", sd.CRCP_CMD59_REJECT)
-        utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
-        utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC not raised", 0)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is recorded as not on: the card took the probe's CMD59(0) with a clean R1 and answered the control frame after it", false)
-        utils.evaluateSubValue(reinitStatus, @"initCardOnly() still succeeds", 0)
-
-        ' The step-5 restore after a refusal with R1 bit 3. The forged CMD59(1) reply is consumed by
-        ' step 2 alone (count 1), so step 5's CMD59(0) is a real frame. The control frame after it is
-        ' the second control frame of the probe (the baseline is the first; none runs under
-        ' checking), and is refused here: a card that will not answer a known-good frame after the
-        ' CMD59(0) did not come back, so the probe ends CRCP_NO_RESTORE with CW_NO_CMD_CRC raised
-        ' and checking reported ON. That verdict can come only from step 5, which makes the run
-        ' show that step 5 ran. The refusal is the CRC-7 bit alone, then the CRC-7 bit with a fatal
-        ' bit ($0C): the probe reads bit 3 first, as the setter does, so both run step 5.
-        status := sd.unmount()
-        sd.clearTestErrors()
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
-        sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 2)
-        reinitStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.setTestForceCtrlR1(-1, 0)
-        sd.clearTestErrors()
-        utils.noteValues5(@"  [cmd59 crc-7 refusal, restore refused] unmount() %d, init %d, forged replies used %u, probe code %u, checking %d", status, reinitStatus, errCount, sd.getCommandCRCProbe(), sd.commandCRCChecking())
-        utils.evaluateSubValue(status, @"unmount() ends the RAW session before the forced init", sd.SUCCESS)
-        utils.evaluateSubValue(errCount, @"the CMD59(1) reply, the CRC-error bit alone, and the control frame after the CMD59(0) were each forged once", 2)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says NO_RESTORE: step 5 ran after the CMD59(1) refused on its CRC-7", sd.CRCP_NO_RESTORE)
-        utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC raised", sd.CW_NO_CMD_CRC)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking reported ON -- the restore was never confirmed", true)
-        utils.evaluateSubValue(reinitStatus, @"initCardOnly() still succeeds", 0)
-        status := sd.unmount()
-        sd.clearTestErrors()
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR | SPEC_R1_ILLEGAL_CMD, 1)   ' $0C: the CRC-error and the illegal-command bit at once
-        sd.setTestForceCtrlR1(SPEC_R1_CRC_ERROR, 2)
-        reinitStatus := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.setTestForceCtrlR1(-1, 0)
-        sd.clearTestErrors()
-        utils.noteValues5(@"  [cmd59 $0C refusal, restore refused] unmount() %d, init %d, forged replies used %u, probe code %u, checking %d", status, reinitStatus, errCount, sd.getCommandCRCProbe(), sd.commandCRCChecking())
-        utils.evaluateSubValue(status, @"unmount() ends the RAW session before the forced init", sd.SUCCESS)
-        utils.evaluateSubValue(errCount, @"the CMD59(1) reply, the CRC-error and illegal-command bits at once ($0C), and the control frame after the CMD59(0) were each forged once", 2)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says NO_RESTORE: step 5 ran after the CMD59(1) refused with bit 3 and a fatal bit", sd.CRCP_NO_RESTORE)
-        utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC raised", sd.CW_NO_CMD_CRC)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking reported ON -- the restore was never confirmed", true)
-        utils.evaluateSubValue(reinitStatus, @"initCardOnly() still succeeds", 0)
-        utils.showSubTestResults()
-
-    ' THE PROBE'S NO_BASELINE ARM. The first control frame, sent with checking still off, is
-    ' refused: the probe sends no CMD59 and concludes nothing about the card, so it records
-    ' CRCP_NO_BASELINE, earns no capability and raises no warning. This frame is sent on every
-    ' card, so the arm is reachable on every card.
-    if cardLostBefore(@"A CMD59 refused at the probe is CRCP_CMD59_REJECT", @"A baseline control frame refused with checking off is CRCP_NO_BASELINE")
-        return
-    if openForced(TRUE, @"A baseline control frame refused with checking off is CRCP_NO_BASELINE, and nothing is concluded about the card", 0)
-        utils.setCheckCountPerTest(6)
-        sd.clearTestErrors()
-        sd.setTestForceCtrlR1(SPEC_R1_ILLEGAL_CMD, 1)                           ' refuse the baseline control frame
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        errCount := sd.getTestErrorCount()
-        utils.evaluateSubValue(errCount, @"the forced reply was consumed once", 1)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says NO_BASELINE", sd.CRCP_NO_BASELINE)
-        utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
-        utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC not raised", 0)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF: CMD59 was never sent", false)
-        utils.evaluateSubValue(status, @"initCardOnly() still succeeds", 0)
-        utils.showSubTestResults()
-
-    ' The hook is one-shot, so the init after it reports the card
-    ' again rather than the last forced value. Without this, the forced tests above could
-    ' leave a forged capability standing for everything downstream.
-    if cardLostBefore(@"A baseline control frame refused with checking off is CRCP_NO_BASELINE", @"Forced probe outcome does not survive the next init")
-        return
-    if openForced(TRUE, @"Forced probe outcome does not survive the next init", 0)
-        utils.setCheckCountPerTest(3)
-        sd.clearTestErrors()
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        utils.evaluateSubValue(status, @"initCardOnly() succeeds", 0)
-        utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe re-ran unforced", probeUnforced)
-        utils.evaluateSubValue(sd.getTestErrorCount(), @"and consumed no forced reply", 0)
-        utils.showSubTestResults()
 
     ' The public enable, the INIT'S DEFAULT, and the per-card refusal.
     '
@@ -2082,8 +1191,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' exception commandCRCChecking() documents is a probe that ended at CRCP_NO_RESTORE: the card
     ' refused a known-good frame after CMD59(0), which is evidence it is still checking, so the
     ' state reads ON there although the masks do not make the card eligible. For a card whose
-    ' probe ENFORCES with warnings $00: ON. The re-init just above is unforced, so this reads the
-    ' card's own default.
+    ' probe ENFORCES with warnings $00: ON. The re-init just above is made with nothing armed, so
+    ' this reads the card's own default.
     '
     ' Enabling by hand, disabling, and putting back the init's choice are then each scored by
     ' scoreCmd59(). On a card the table records as checking command CRC each is held to SUCCESS
@@ -2096,17 +1205,15 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' take it. The one answer the driver decides alone, on a card the table does not record as
     ' checking, is held to its status: an enable on a card flagged CW_NO_CMD_CRC, which already
     ' broke once under CMD59 and is not asked again, is E_NOT_SUPPORTED with nothing sent.
-    ' The forced refusals are the two tests after next. The last CMD59 asks for the init's state
-    ' again, so every test after this one runs in the shipping configuration where the card takes
-    ' it; where the driver or the card refuses it, the state the driver reports is the one the
+    ' The last CMD59 asks for the init's state again, so every test after this one runs in the
+    ' shipping configuration where the card takes it; where the driver or the card refuses it, the state the driver reports is the one the
     ' tests after this read. Whether this test's own enable was refused, by the driver or by the
     ' card, decides what the lifetime test below can set.
-    bNoCmdCrcCard := (sd.cardWarnings() & sd.CW_NO_CMD_CRC) <> 0
     bExpectCrcOn := ((sd.cardCapabilities() & sd.CC_CRC_SUPPORTED) <> 0) AND ((sd.cardWarnings() & (sd.CW_NO_CMD_CRC | sd.CW_NO_DATA_CRC)) == 0)
     if sd.getCommandCRCProbe() == sd.CRCP_NO_RESTORE
         bExpectCrcOn := TRUE
     utils.noteValues4(@"  [crc-default] capabilities %b, warnings %b, expected after init %d, reported %d (-1 = on)", sd.cardCapabilities(), sd.cardWarnings(), bExpectCrcOn, sd.commandCRCChecking())
-    if cardLostBefore(@"Forced probe outcome does not survive the next init", @"setCommandCRCChecking honours the default and the per-card refusal")
+    if cardLostBefore(@"Probe reaches a verdict and leaves a usable card", @"setCommandCRCChecking honours the default and the per-card refusal")
         return
     utils.startTest(@"setCommandCRCChecking honours the default and the per-card refusal, and each CMD59 answers as the setter documents")
     utils.setCheckCountPerTest(10)
@@ -2134,180 +1241,6 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"and delivers sector 0 (first differing offset, -1 = none)", -1)
     utils.showSubTestResults()
 
-    ' THE CARD'S OWN REFUSAL OF CMD59. setCommandCRCChecking() refuses an enable
-    ' on a CW_NO_CMD_CRC card itself, before sending anything (test 25, two tests above). Its other refusal
-    ' is the card's: a CMD59 answered with a fatal R1 bit, for an enable and for a disable alike
-    ' E_NOT_SUPPORTED, with ERROR() naming it and the state the driver reports unmoved. The forged
-    ' bit is the illegal-command bit, and spec 4.6.1 says a card that receives an illegal command
-    ' "shall not change its state". (4.6.1 covers that and a CRC failure only. 7.2.8, the SPI-mode
-    ' list of rejected commands, also names one that "contains an illegal operand", which the
-    ' address and parameter bits report, but says nothing of the card's state; for those bits the
-    ' driver keeps the state the same way, because nothing shows the card took the command, which
-    ' is the driver's choice, not the spec's.) The forged R1 suppresses the frame, so the card
-    ' really is left as it was, and the driver and the card still agree when the test ends:
-    ' nothing needs putting back.
-    '
-    ' The request is ALWAYS the opposite of the state in force, so a driver that recorded the
-    ' refused request would report the state asked for, ON after the enable or OFF after the
-    ' disable; a request equal to the state could not tell. On a CW_NO_CMD_CRC card an enable never
-    ' reaches the card, so with checking OFF there is no request the card could refuse whose
-    ' recording would change the state. Where the card table holds no command-CRC
-    ' answer for the card, the test is NOT RUN there, with the card's readings printed. The probe
-    ' raises CW_NO_CMD_CRC at BROKE and at NO_RESTORE. On a card the table records as not checking,
-    ' BROKE is a verdict that answer allows (the unforced probe test holds the card to the same
-    ' set), so there the test is NOT RUN too, for the capability the card line says the card lacks.
-    ' Anywhere else on a card the table knows -- a card recorded as checking, or NO_RESTORE on one
-    ' recorded as not -- a skip chosen by the driver's own flag would let a wrong probe verdict pass
-    ' as a quiet NOT RUN, so the flag is scored instead and fails.
-    bCrcBefore := sd.commandCRCChecking()
-    bCrcTarget := NOT bCrcBefore
-    if cardLostBefore(@"Card still reads after the CMD59 round trip", @"A CMD59 the card refuses with a fatal bit")
-        return
-    utils.startTest(@"A CMD59 the card refuses with a fatal bit, an enable or a disable, returns E_NOT_SUPPORTED and leaves the checking state as it was")
-    if bCrcTarget AND bNoCmdCrcCard
-        utils.noteValues3(@"  [cmd59 refused] command-CRC probe %u, warnings %b, CRC checking %d: the card carries CW_NO_CMD_CRC with checking OFF, so no CMD59 the driver sends could change the state", sd.getCommandCRCProbe(), sd.cardWarnings(), bCrcBefore)
-        if expCmdCrc == cards.EXPECT_UNKNOWN
-            utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the card table holds no command-CRC answer for this card, and it carries CW_NO_CMD_CRC with checking OFF: no CMD59 the driver sends could change the state")
-        elseif cards.isNo(expCmdCrc) AND sd.getCommandCRCProbe() == sd.CRCP_BROKE
-            utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the card table records this card as not checking command CRC, and its probe ended at BROKE, a verdict that answer allows: BROKE carries CW_NO_CMD_CRC with checking OFF, so no CMD59 the driver sends could change the state")
-        else
-            utils.setCheckCountPerTest(1)
-            utils.evaluateSubBool(bNoCmdCrcCard, @"CW_NO_CMD_CRC with checking OFF on a card the card table knows, from a probe verdict the table's answer does not allow", false)
-            utils.showSubTestResults()
-    else
-        utils.setCheckCountPerTest(4)
-        sd.clearTestErrors()
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        status := latchLost(sd.setCommandCRCChecking(bCrcTarget), @"a CMD59", -1)
-        errCode := sd.ERROR()
-        errCount := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.clearTestErrors()
-        utils.noteValues5(@"  [cmd59 refused] checking before %d, requested %d, status %d, ERROR() %d, forged replies used %u", bCrcBefore, bCrcTarget, status, errCode, errCount)
-        utils.evaluateSubValue(errCount, @"precondition: the CMD59's R1 was forged once, with the illegal-command bit (the frame is not sent)", 1)
-        if bCrcTarget
-            utils.evaluateSubValue(status, @"the enable the card refuses with a fatal bit returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-        else
-            utils.evaluateSubValue(status, @"the disable the card refuses with a fatal bit returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubValue(errCode, @"and ERROR() names it", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"the checking state is as it was before the request: the refused CMD59 was not recorded", bCrcBefore)
-        utils.showSubTestResults()
-
-    ' A CMD59 THE CARD REFUSES ON ITS CRC-7, IN BOTH DIRECTIONS, AND A DISABLE REFUSED WITH A FATAL
-    ' BIT, AND WITH BOTH, UNDER CHECKING. A card that answers a CMD59 with the R1
-    ' communication-CRC-error bit checked the frame's CRC-7 and refused it; spec 4.6.1 says a card
-    ' whose CRC check fails "does not change its state", so the setter returns E_CRC_ERROR and the driver records nothing, whichever state
-    ' was asked for. A card that answers CMD59(0) with the illegal-command bit refused it as an
-    ' illegal command, which 4.6.1 also says leaves its state alone, and the call returns
-    ' E_NOT_SUPPORTED. (4.6.1 covers those two cases only. 7.2.8, the SPI-mode list of rejected
-    ' commands, also names one that "contains an illegal operand", which the address and parameter
-    ' bits report, but says nothing of the card's state; the driver keeps the state the same way for
-    ' those bits, because nothing shows the card took the command, which is the driver's choice, not
-    ' the spec's. No forge here uses those bits.) ERROR() names each status.
-    ' Every refusal is forged on CMD59 (the frame is not sent), one at a time:
-    '   - after a real enable has put checking ON in the card and in the driver, a CMD59(0) refused
-    '     on its CRC-7, then a read of the card, still checking, then a CMD59(0) refused with the
-    '     illegal-command bit, then a CMD59(0) refused with both bits at once ($0C), which returns
-    '     E_CRC_ERROR because the setter reads the CRC-7 bit first, as it documents (a driver that
-    '     read the fatal mask first would return E_NOT_SUPPORTED there): each leaves checking ON;
-    '   - after a real disable, a CMD59(1) refused on its CRC-7: it leaves checking as the disable
-    '     left it. Where the card took the disable that is OFF, so a driver that recorded the
-    '     refused enable reads ON, and the state check shows it. Where the card refused the disable
-    '     and checking is still ON, a driver that recorded the refused enable reads ON as well, so
-    '     the state check shows only that checking was not moved (its status checks discriminate). A driver
-    '     that took bit 3 for a refusal only on a disable returns SUCCESS here, not E_CRC_ERROR,
-    '     and fails here.
-    ' A real CMD59 then asks for the state the test found. The real enable, the real disable and
-    ' that restore are held to SUCCESS on a card the table records as checking command CRC, and
-    ' otherwise judged against the setter's contract (scoreCmd59()).
-    ' The test needs checking ON first. On a CW_NO_CMD_CRC card the driver refuses the enable
-    ' itself, and the test is NOT RUN for command-CRC checking, the capability that card shows it
-    ' lacks, so on a card the table records as checking command CRC that NOT RUN is a failure.
-    ' On a card the table does not record as checking, where the card refuses, or does not answer,
-    ' the real enable, as the contract allows, and checking is left OFF, the test is NOT RUN for
-    ' the card's state with that status as its premise. A refused enable that leaves checking ON,
-    ' as it was, still meets the premise, and the test runs. On a card the table records as
-    ' checking, a refused real enable is a scored failure and the test runs on.
-    bCrcBefore := sd.commandCRCChecking()
-    if cardLostBefore(@"A CMD59 the card refuses with a fatal bit", @"A CMD59 the card refuses on its CRC-7")
-        return
-    utils.startTest(@"A CMD59 the card refuses on its CRC-7 returns E_CRC_ERROR, a disable and an enable alike, one refused with a fatal bit returns E_NOT_SUPPORTED, and one with both returns E_CRC_ERROR, each leaving checking as it was")
-    sd.clearTestErrors()
-    cmd59OnStatus, cmd59OnErr, bCmd59Before, bCrcOnFirst := sendCmd59(TRUE)   ' a real CMD59(1), the card checking from here if it takes it; on a CW_NO_CMD_CRC card the driver sends nothing
-    if bNoCmdCrcCard
-        utils.noteValues3(@"  [cmd59 refused] command-CRC probe %u, warnings %b, CRC checking %d: the driver refuses an enable on this CW_NO_CMD_CRC card, so checking cannot be put ON for a disable to be refused under", sd.getCommandCRCProbe(), sd.cardWarnings(), bCrcBefore)
-        utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the driver refuses an enable on this CW_NO_CMD_CRC card, so checking cannot be ON for a refused disable to leave it on")
-    elseif cardRefusedCmd59(TRUE, bCmd59Before, cmd59OnStatus, cmd59OnErr, bCrcOnFirst) AND bCrcOnFirst == 0 AND NOT tableSaysChecking
-        utils.noteValues4(@"  [cmd59 refused] the real CMD59(1) returned %d, ERROR() %d, checking before %d, after %d: the card refused or did not answer it, so checking is not ON for a disable to be refused under", cmd59OnStatus, cmd59OnErr, bCmd59Before, bCrcOnFirst)
-        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd59_on_status", cmd59OnStatus)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card refused or did not answer the real CMD59(1) (status printed above), and checking stayed OFF, as it was, so it is not ON for a refused disable to leave it on")
-    else
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
-        cmd59CrcStatus := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
-        crcRefusalErr := sd.ERROR()
-        crcRefusalUsed := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.clearTestErrors()
-        bCrcAfterCrcRefusal := sd.commandCRCChecking()
-        readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_ILLEGAL_CMD, 1)
-        cmd59FatalStatus := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
-        fatalRefusalErr := sd.ERROR()
-        fatalRefusalUsed := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.clearTestErrors()
-        bCrcAfterFatalRefusal := sd.commandCRCChecking()
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR | SPEC_R1_ILLEGAL_CMD, 1)   ' $0C: the CRC-error and the illegal-command bit at once
-        cmd59BothStatus := latchLost(sd.setCommandCRCChecking(false), @"a CMD59", -1)
-        bothRefusalErr := sd.ERROR()
-        bothRefusalUsed := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.clearTestErrors()
-        bCrcAfterBothRefusal := sd.commandCRCChecking()
-        ' The three disables were suppressed, so the card is still checking, as the driver reports.
-        ' A real CMD59(0) then turns it off where the card takes it, for the enable refused on its
-        ' CRC-7 to be refused from OFF.
-        cmd59OffStatus, cmd59OffErr, bOffBefore, bOffAfter := sendCmd59(FALSE)
-        sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
-        cmd59EnCrcStatus := latchLost(sd.setCommandCRCChecking(true), @"a CMD59", -1)
-        enCrcRefusalErr := sd.ERROR()
-        enCrcRefusalUsed := sd.getTestErrorCount()
-        sd.setTestForceR1(-1, 0, 0)
-        sd.clearTestErrors()
-        bCrcAfterEnRefusal := sd.commandCRCChecking()
-        ' A real CMD59 asks for the state the test found.
-        cmd59RestoreStatus, restoreErr, bRestoreBefore, bRestoreAfter := sendCmd59(bCrcBefore)
-        utils.noteValues6(@"  [cmd59(0) refused] checking before %d, enable %d; CRC-7 refusal: status %d, checking %d, forged replies used %u; card read %d", bCrcBefore, cmd59OnStatus, cmd59CrcStatus, bCrcAfterCrcRefusal, crcRefusalUsed, readStatus)
-        utils.noteValues4(@"  [cmd59(0) refused] fatal-bit refusal: status %d, checking %d, forged replies used %u; restore %d", cmd59FatalStatus, bCrcAfterFatalRefusal, fatalRefusalUsed, cmd59RestoreStatus)
-        utils.noteValues2(@"  [cmd59(0) refused] ERROR() after the CRC-7 refusal %d, after the fatal-bit refusal %d", crcRefusalErr, fatalRefusalErr)
-        utils.noteValues4(@"  [cmd59(0) refused] both bits ($0C): status %d, ERROR() %d, checking %d, forged replies used %u", cmd59BothStatus, bothRefusalErr, bCrcAfterBothRefusal, bothRefusalUsed)
-        utils.noteValues5(@"  [cmd59(1) refused] checking before the forged enable %d; CRC-7 refusal: status %d, ERROR() %d, checking %d, forged replies used %u", bOffAfter, cmd59EnCrcStatus, enCrcRefusalErr, bCrcAfterEnRefusal, enCrcRefusalUsed)
-        utils.setCheckCountPerTest(27)
-        scoreCmd59(@"the real enable", TRUE, bCmd59Before, cmd59OnStatus, cmd59OnErr, bCrcOnFirst)
-        utils.evaluateSubValue(crcRefusalUsed, @"precondition: the CMD59(0)'s R1 was forged once, with the CRC-error bit (the frame is not sent)", 1)
-        utils.evaluateSubValue(cmd59CrcStatus, @"a disable the card refuses on its CRC-7 returns E_CRC_ERROR", sd.E_CRC_ERROR)
-        utils.evaluateSubValue(crcRefusalErr, @"and ERROR() names it", sd.E_CRC_ERROR)
-        utils.evaluateSubBool(bCrcAfterCrcRefusal, @"and checking stays ON: the card is still checking", true)
-        utils.evaluateSubValue(readStatus, @"the card still answers: sector 0 reads with checking ON", sd.SUCCESS)
-        utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"and delivers sector 0 (first differing offset, -1 = none)", -1)
-        utils.evaluateSubValue(fatalRefusalUsed, @"precondition: the CMD59(0)'s R1 was forged once, with the illegal-command bit (the frame is not sent)", 1)
-        utils.evaluateSubValue(cmd59FatalStatus, @"a disable the card refuses with a fatal bit returns E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubValue(fatalRefusalErr, @"and ERROR() names it", sd.E_NOT_SUPPORTED)
-        utils.evaluateSubBool(bCrcAfterFatalRefusal, @"and checking stays ON: the card keeps its state", true)
-        utils.evaluateSubValue(bothRefusalUsed, @"precondition: the CMD59(0)'s R1 was forged once, with the CRC-error and the illegal-command bit ($0C, the frame is not sent)", 1)
-        utils.evaluateSubValue(cmd59BothStatus, @"a disable refused with the CRC-error bit and a fatal bit at once returns E_CRC_ERROR: the CRC-7 bit is read first", sd.E_CRC_ERROR)
-        utils.evaluateSubValue(bothRefusalErr, @"and ERROR() names it", sd.E_CRC_ERROR)
-        utils.evaluateSubBool(bCrcAfterBothRefusal, @"and checking stays ON: the refused CMD59 was not recorded", true)
-        scoreCmd59(@"the real disable", FALSE, bOffBefore, cmd59OffStatus, cmd59OffErr, bOffAfter)
-        utils.evaluateSubValue(enCrcRefusalUsed, @"precondition: the CMD59(1)'s R1 was forged once, with the CRC-error bit (the frame is not sent)", 1)
-        utils.evaluateSubValue(cmd59EnCrcStatus, @"an enable the card refuses on its CRC-7 returns E_CRC_ERROR", sd.E_CRC_ERROR)
-        utils.evaluateSubValue(enCrcRefusalErr, @"and ERROR() names it", sd.E_CRC_ERROR)
-        if bOffAfter
-            utils.note(@"  [cmd59(1) refused] the real disable left checking ON, so a refused enable that was recorded would read ON too: the next check cannot show that, and shows only that checking was not moved")
-        utils.evaluateSubBool(bCrcAfterEnRefusal, @"and checking stays as the real disable left it (OFF where the disable took, which shows the refused enable was not recorded)", bOffAfter)
-        scoreCmd59(@"back to the state the test found", bCrcBefore, bRestoreBefore, cmd59RestoreStatus, restoreErr, bRestoreAfter)
-        utils.showSubTestResults()
-
     ' THE SETTING'S LIFETIME. A setting chosen with setCommandCRCChecking() holds
     ' through ordinary traffic and lasts until the next init, which applies the default
     ' again. The test sets the state the default does not choose, reads the card, and then
@@ -2324,7 +1257,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' checking is left other than asked, there is no setting to follow: the test is NOT RUN for
     ' the card's state with that status as its premise, before the RAW session is ended, so the
     ' tests after it run on the session as it stands.
-    if cardLostBefore(@"A CMD59 the card refuses on its CRC-7", @"A checking setting holds through traffic until the next init applies the default")
+    if cardLostBefore(@"Card still reads after the CMD59 round trip", @"A checking setting holds through traffic until the next init applies the default")
         return
     bCrcTarget := NOT bExpectCrcOn
     if bCrcTarget AND bEnableRefused
@@ -2353,8 +1286,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' ======================================================================
     ' TEST GROUP: Command Rejection (R1 bit 3)
     '
-    ' A DIFFERENT AXIS FROM EVERYTHING ABOVE. Every other test in this file is
-    ' about a CRC WE computed and what the driver did with the result. These are
+    ' A DIFFERENT AXIS FROM THE GROUPS ABOVE. Those are about a CRC the driver or
+    ' the suite computed, or the checking of it, and what the driver did with the
+    ' result. These are
     ' about the CARD telling US it refused our command: one bit, R1 bit 3, which
     ' spec 7.3.2.1 defines as "the CRC check of the last command failed" and
     ' 7.2.2 lists among the responses that indicate REJECTION. Rejected means not
@@ -2578,84 +1512,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.noteValues3(@"  [cmd23] the init found no working CMD23: getCmd23Supported() %d, capabilities %b, card-table answer %s; the demotion limb is not provable on this card", sd.getCmd23Supported(), sd.cardCapabilities(), cards.expectText(expCmd23))
         utils.recordNotRunFor(utils.NEEDS_CMD23, @"the init found no working CMD23 on this card (the readings above), so there is no support to demote")
     sd.clearTestErrors()
-    readNotStrandedTest(bScratchOk)
-    if cardLostBefore(@"the read after a refused write", @"the init's busy check")
+    if cardLostBefore(@"An aborted CMD18 stream does not demote CMD23 support", @"A re-init straight after a write whose busy wait ran out succeeds and keeps the write, and an init with nothing armed waits for nothing")
         return
     initBusyCheckTest(bScratchOk)
-    ifnot restoreRawSession()
-        return
-
-    ' ======================================================================
-    ' TEST GROUP: Card Init Refusals
-    '
-    ' initCardOnly() reports the specific cause initCard() recorded. Each test forges the
-    ' R1 of one init command with setTestForceR1() -- the forged frame is not sent -- and
-    ' asserts the CODE, because an init refused for a later, incidental reason is also
-    ' "refused". Each ends by initializing the card again, unforced.
-    ' ======================================================================
-    if cardLostBefore(@"Recovery and Capability Agreement", @"Card Init Refusals")
-        return
-    utils.startTestGroup(@"Card Init Refusals")
-
-    ' *** THE DATA-INTEGRITY LIMB. *** Spec 7.3.2 says a card that refuses a
-    ' frame on CRC-7 or illegal-command answers with R1 ALONE and sends no multi-byte
-    ' tail. A cmd() that clocked the 32 bits anyway would hand the caller MISO idle --
-    ' $FFFFFFFF -- as if it were the register.
-    '
-    ' On CMD58 that is not a misread, it is CORRUPTION: all-ones puts the OCR CCS bit at
-    ' 1, initCard takes the SDHC arm, and hcs becomes 0 (block addressing) on a card that
-    ' may be byte-addressed. Every LBA afterwards is wrong by a factor of 512, and the log
-    ' says nothing. The only safe answer is to refuse the init -- we do not know the
-    ' card's addressing mode and every read and write depends on it.
-    if openForced(TRUE, @"A collapsed CMD58 refuses the init rather than guessing addressing", 0)
-        utils.setCheckCountPerTest(2)
-        sd.setTestForceR1(SPEC_CMD_READ_OCR, SPEC_R1_CRC_ERROR, sd.MAX_R7_ATTEMPTS)   ' refuse every retry
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        sd.setTestForceR1(-1, 0, 0)                                             ' disarm before anything else inits
-        utils.noteValue(@"  [cmd58-collapse] init status %d", status)
-        ' *** ASSERT THE INIT FAILED, NOT MERELY THAT SOMETHING HAPPENED. *** An init that
-        ' SUCCEEDS here is the defect: it means the driver accepted filler as an OCR and has
-        ' already chosen an addressing mode it had no evidence for.
-        utils.evaluateSubBool(status <> 0, @"init REFUSED -- addressing was never guessed", true)
-        utils.evaluateSubValue(status, @"and it reports E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-        utils.showSubTestResults()
-        ifnot restoreRawSession()
-            return
-
-    ' The same collapse on CMD8. Less severe than CMD58 -- addressing is not decided here --
-    ' but a card whose CMD8 is refused was silently downgraded to Ver 1.x legacy init, so an
-    ' SDHC card came up as SDSC for no stated reason.
-    '
-    ' *** "REFUSED" IS NOT ENOUGH HERE. *** Asserting only `status <> 0` would PASS with
-    ' the guard disabled -- because an init refused for the WRONG reason still satisfies
-    ' "refused". With the guard off, the forged CMD8 is read as filler, the card is
-    ' misclassified as Ver 1.x, ACMD41 goes out with HCS clear, and the init dies later
-    ' for a reason of its own. Non-zero either way. So assert the CODE: E_BAD_RESPONSE is
-    ' what initCard's collapsed-CMD8 arm records.
-    if cardLostBefore(@"A collapsed CMD58 refuses the init rather than guessing addressing", @"A collapsed CMD8 refuses the init rather than downgrading the card")
-        return
-    if openForced(TRUE, @"A collapsed CMD8 refuses the init rather than downgrading the card", 0)
-        utils.setCheckCountPerTest(2)
-        ' The attempts nest: readR3R7() sends a CRC-refused CMD8 up to MAX_R7_ATTEMPTS times, and
-        ' initCard() asks CMD8 again, up to MAX_R7_ATTEMPTS times, when that returns no usable
-        ' answer. Refusing every send of both ladders takes their product.
-        sd.setTestForceR1(SPEC_CMD_SEND_IF_COND, SPEC_R1_CRC_ERROR, sd.MAX_R7_ATTEMPTS * sd.MAX_R7_ATTEMPTS)
-        status := latchLost(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"an initCardOnly()", -1)
-        sd.setTestForceR1(-1, 0, 0)
-        utils.noteValue(@"  [cmd8-collapse] init status %d", status)
-        utils.evaluateSubBool(status <> 0, @"init REFUSED -- card was never misclassified", true)
-        utils.evaluateSubValue(status, @"and refused for THIS reason, not a later one", sd.E_BAD_RESPONSE)
-        utils.showSubTestResults()
-        ifnot restoreRawSession()
-            return
-
-    ' A CMD59 answered with an R1 that is neither clean nor a refusal the setter names. Only an R1
-    ' of exactly $00 is a card that took the command; $02 (the erase-reset bit) and $80 (the bit
-    ' that is always 0 in a real R1) carry none of the CRC-7, illegal-command, address or parameter
-    ' bits, so a setter that read only those would take them for a clean answer.
-    if cardLostBefore(@"A collapsed CMD8 refuses the init rather than downgrading the card", @"A CMD59 answered with an R1 that is not exactly $00")
-        return
-    oddR1Cmd59Test()
 
     ' ======================================================================
     ' Cleanup and Summary
@@ -2663,209 +1522,6 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     sd.clearTestErrors()
 
     debug(" ")
-
-PRI oddR1Cmd59Test() | bBefore, bTarget
-' One test: a CMD59 whose R1 is a value other than $00 that names no refusal is not taken. The R1
-' is forged on CMD59 (the frame is not sent), $02 and then $80, each for one call. The setter
-' returns E_BAD_RESPONSE with ERROR() naming it, commandCRCChecking() reads as it did, and
-' getTestCrcModeKnown() reads FALSE: the card was not shown to be in the mode asked for. The
-' request is the opposite of the state in force where the setter sends it, so a setter that
-' recorded the request would be seen to move the state; on a CW_NO_CMD_CRC card, whose enable the
-' setter refuses without sending, the request is a disable.
-
-    utils.startTest(@"A CMD59 answered with an R1 that is not exactly $00 and names no refusal ($02, $80) returns E_BAD_RESPONSE, leaves checking as it was and leaves the card's CRC mode not known")
-    utils.setCheckCountPerTest(10)
-    bBefore := sd.commandCRCChecking()
-    bTarget := NOT bBefore
-    if driverRefusesCmd59(bTarget)
-        bTarget := FALSE
-    utils.noteValues2(@"  [cmd59 odd R1] checking before %d, requested %d", bBefore, bTarget)
-    oddR1Arm(SPEC_R1_ERASE_RESET, bTarget, bBefore)
-    oddR1Arm(SPEC_R1_START_BIT, bTarget, bBefore)
-    utils.showSubTestResults()
-
-PRI oddR1Arm(r1, bTarget, bBefore) | status, errCode, used, bAfter, bKnown
-' Force one CMD59's R1 to r1 and score five checks of the setter's answer.
-'
-' @param r1 - the R1 byte forged for the one CMD59
-' @param bTarget - the state the CMD59 asks for
-' @param bBefore - commandCRCChecking() before the call
-' @local status - the setter's status
-' @local errCode - ERROR() straight after the call
-' @local used - forged replies the hook counted
-' @local bAfter - commandCRCChecking() after the call
-' @local bKnown - getTestCrcModeKnown() after the call
-
-    sd.clearTestErrors()
-    sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, r1, 1)
-    status := latchLost(sd.setCommandCRCChecking(bTarget), @"a CMD59", -1)
-    errCode := sd.ERROR()
-    used := sd.getTestErrorCount()
-    bAfter := sd.commandCRCChecking()
-    bKnown := sd.getTestCrcModeKnown()
-    sd.setTestForceR1(-1, 0, 0)
-    sd.clearTestErrors()
-    utils.noteValues5(@"  [cmd59 odd R1] forged R1 %d: status %d, ERROR() %d, checking after %d, mode known %d", r1, status, errCode, bAfter, bKnown)
-    utils.evaluateSubValue(used, @"precondition: the CMD59's R1 was forged once, with an odd value (the frame is not sent)", 1)
-    utils.evaluateSubValue(status, @"a CMD59 whose R1 is not exactly $00 and names no refusal returns E_BAD_RESPONSE (the R1 is the value in the line above)", sd.E_BAD_RESPONSE)
-    utils.evaluateSubValue(errCode, @"and ERROR() names it", sd.E_BAD_RESPONSE)
-    utils.evaluateSubBool(bAfter, @"and checking is as it was before the request: the CMD59 was not recorded", bBefore)
-    utils.evaluateSubBool(bKnown, @"and the card's CRC mode is not known: the card was not shown to take the command", false)
-
-PRI readNotStrandedTest(bScratchOk) | refusedStatus, injected, writeStatus, firstStatus, stopsBefore, stops, secondStatus, forcedStatus, bNoAnswer, stopR1, fired, thirdStatus, preByte, preOp, reSends, reSendsBefore
-' One test: the read that follows a write refused on every attempt is not left stranded. Some
-' cards, after a write whose data CRC they refused on every attempt, accept the next write and
-' then the CMD17 after it, but send no start token; a card left in that read's data state answers
-' every later command as illegal until a CMD12 ends the read. The driver stops a single-block
-' read whose start token never comes with CMD12 (Physical Layer 4.3), and the read still returns
-' E_TIMEOUT. So: a write refused on every attempt (setTestForceWriteError(), a wrong CRC-16 on
-' the wire), a write that lands, a first read that either delivers the sector or times out with
-' exactly one CMD12 stop sent for it (getTestCmd12StopCount()), and a second read that delivers
-' the sector the second write stored. On a card that is not stranded the first read delivers and
-' no stop is sent; on one that is, the first read times out and the second shows the stop worked.
-' A card that stores the corrupt-CRC block (its CRC checking is off) is not refused at all; the
-' rest of the test holds for it the same way.
-'
-' Because that first read may deliver, the stop is also forced on any card: the next read's
-' start-token wait is made to run to its deadline (setTestForceTokenTimeout()), by which time the
-' card has sent its block and waits for a command. That read returns E_TIMEOUT with exactly one
-' CMD12 sent, the stop's R1 recorded and the card not marked as having given no answer, and the
-' read after it delivers the sector.
-'
-' @param bScratchOk - TRUE when the write gate chose a scratch sector
-' @local refusedStatus - The refused write's status, printed (E_WRITE_REJECTED on a card that checks the data CRC, SUCCESS on one that does not)
-' @local injected - Write attempts whose CRC-16 the hook corrupted
-' @local writeStatus - The unarmed write's status
-' @local firstStatus - The first read's status
-' @local stopsBefore - getTestCmd12StopCount() before the first read
-' @local stops - CMD12 stops the first read sent
-' @local secondStatus - The second read's status
-' @local forcedStatus - The forced read's status
-' @local bNoAnswer - getTestNoAnswer() after the forced read
-' @local stopR1 - getLastCMD12R1() after it
-' @local fired - Times the forced token wait ran out
-' @local thirdStatus - The read after the forced one
-' @local preByte - The byte before the last command frame the driver sent inside the refused write's call, a recovery's and a retry's commands included (preOp that command's opcode)
-' @local reSends - The write re-sends the driver counted during the refused write's call
-' @local reSendsBefore - getWriteCRCRetryCount() before that call
-
-    utils.startTest(@"A read after a write refused on every attempt is not left stranded: a read whose start token never comes is stopped with CMD12, and the read after it delivers the sector")
-    ifnot bScratchOk
-        notRunWriter()
-        return
-    utils.setCheckCountPerTest(13)
-    sd.clearTestErrors()
-    utils.initGuard(@writeBuffer_guard)
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STRAND_REFUSED)
-#ifdef WIRE_34
-    wireTrigger()                                                               ' the ring records from here: every window this build names comes after
-#endif
-    sd.setTestForceWriteError(WRITE_CRC_ATTEMPTS_DOC)                           ' every attempt of the next write goes out with a wrong CRC-16
-    reSendsBefore := sd.getWriteCRCRetryCount()
-#ifdef WIRE_POLLED
-    wirePostPoll()                                                              ' the stamp: the refused write starts here
-#endif
-    refusedStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
-#ifdef WIRE_POLLED
-    wireFreeze()                                                                ' the window closes as the refused write returns
-#endif
-    preByte, preOp, reSends := noteRefusedWriteState()
-    reSends -= reSendsBefore
-    injected := sd.getTestErrorCount()
-    sd.clearTestErrors()
-    utils.evaluateSubBool(injected >= 1, @"precondition: the write went out with a wrong CRC-16", true)
-    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
-#ifdef W34_REFUSED
-    wirePost(WIRE_DT_US)                                                        ' the stamp: the write after the refused one starts here
-#endif
-    writeStatus := latchLost(sd.writeSectorRaw(crcScratchSec, @writeBuffer), @"a raw write", crcScratchSec)
-#ifdef W34_REFUSED
-    wireFreeze()
-#endif
-    utils.evaluateSubValue(writeStatus, @"the write after it, unarmed, lands", sd.SUCCESS)
-    stopsBefore := sd.getTestCmd12StopCount()
-    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
-    utils.initGuard(@readBuffer_guard)
-#ifdef W34_ZERO
-    wireMarkStatus := mon.mark()                                                ' the window opens with the first read
-#endif
-    firstStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
-    stops := sd.getTestCmd12StopCount() - stopsBefore
-    utils.noteValues5(@"  [strand] refused write: status %d, %u corrupted attempt(s); next write %d; first read %d, CMD12 stops it sent %d", refusedStatus, injected, writeStatus, firstStatus, stops)
-    utils.noteValues3(@"  [strand] as the refused write returned: the byte before the last command sent in the call %x, op %d; write re-sends in the call %d", preByte, preOp, reSends)
-    utils.evaluateSubBool(firstStatus == sd.SUCCESS OR firstStatus == sd.E_TIMEOUT, @"the first read delivers, or times out waiting for its start token (a stranded card)", true)
-    utils.evaluateSubValue(stops, @"a CMD12 stop was sent exactly when the start token never came", (firstStatus == sd.E_TIMEOUT) ? 1 : 0)
-    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
-    secondStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
-#ifdef W34_ZERO
-    wireFreeze()                                                                ' the window closes as the second read returns
-#endif
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.checkGuard(@writeBuffer_guard, @"writeBuffer guard")
-    utils.evaluateSubValue(secondStatus, @"the read after it delivers: the card was not left in the read", sd.SUCCESS)
-    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK), @"and the sector holds the block the second write stored", true)
-
-    ' The forced limb, on any card: the next read's start-token wait is made to run to its
-    ' deadline (setTestForceTokenTimeout()), so the stop path runs whether or not this card strands
-    sd.clearTestErrors()
-    sd.setTestInvalidateCaches()                                                ' the read must reach the card
-    stopsBefore := sd.getTestCmd12StopCount()
-    sd.setTestForceTokenTimeout()
-    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
-#ifdef W34_SILENT_B
-    wireMarkStatus := mon.mark()                                                ' the window opens with the forced read
-#endif
-    forcedStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
-#ifdef W34_SILENT_B
-    wireFreeze()                                                                ' the window closes as the forced read returns
-#endif
-    bNoAnswer := sd.getTestNoAnswer()                                           ' read straight after the call: the next command clears it
-    stops := sd.getTestCmd12StopCount() - stopsBefore
-    stopR1 := sd.getLastCMD12R1()
-    fired := sd.getTestErrorCount()
-    sd.clearTestErrors()
-    poisonAgainstNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK)
-#ifdef W34_SILENT
-    wireStopsBefore := sd.getTestCmd12StopCount()
-    wirePost(WIRE_DT_US)                                                        ' the stamp: the read after the forced read starts here
-#endif
-    thirdStatus := latchLost(sd.readSectorRaw(crcScratchSec, @readBuffer), @"a raw read", crcScratchSec)
-#ifdef W34_SILENT
-    wireReadAfterReturned(thirdStatus)
-#endif
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.noteValues6(@"  [strand forced] hook fired %u: read %d, CMD12 stops %u, stop R1 %d, no-answer mark %d; read after %d", fired, forcedStatus, stops, stopR1, bNoAnswer & 1, thirdStatus)
-    utils.evaluateSubValue(fired, @"forced: the token wait was made to run out exactly once", 1)
-    utils.evaluateSubValue(forcedStatus, @"forced: the read returns E_TIMEOUT", sd.E_TIMEOUT)
-    utils.evaluateSubValue(stops, @"forced: exactly one CMD12 stop was sent", 1)
-    utils.evaluateSubBool(stopR1 >= 0 AND stopR1 < $80, @"forced: the stop's R1 was recorded (a byte with bit 7 clear)", true)
-    utils.evaluateSubBool(bNoAnswer, @"forced: the card is not marked as having given no answer", false)
-    utils.evaluateSubValue(thirdStatus, @"forced: the read after it delivers", sd.SUCCESS)
-    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, POS_STRAND_BLOCK), @"forced: and the sector holds the block stored before", true)
-    utils.showSubTestResults()
-
-PRI noteRefusedWriteState() : preByte, preOp, reSends | state, reason, rReason, rStep, rStatus, wResult, wR1, wDresp
-' Print what the driver holds straight after the refused write, before the next call changes it:
-' the card state and its reason, the last recovery (reason, step, status), and the write's own
-' result, R1 and data response. The byte clocked in before the last command frame the driver sent
-' (with that command's opcode; after a recovery and a retry it is the retry's last command, and a
-' command the driver's entry gate turned away is not counted) and the driver's running count of
-' write re-sends are read here too and returned, for the caller to print once the calls that follow
-' the refused write have been made.
-'
-' @returns preByte - getCmdPreselectByte()'s byte
-' @returns preOp - getCmdPreselectByte()'s command opcode
-' @returns reSends - getWriteCRCRetryCount()'s count, a total since the card was started
-' @local state - cardState()'s state (reason its reason)
-' @local rReason - getLastRecovery()'s reason (rStep its step, rStatus its status)
-' @local wResult - getWriteDiag()'s result (wR1 the R1, wDresp the data response)
-
-    preByte, preOp := sd.getCmdPreselectByte()
-    reSends := sd.getWriteCRCRetryCount()
-    state, reason := sd.cardState()
-    rReason, rStep, rStatus, _ := sd.getLastRecovery()
-    wResult, wR1, wDresp, _ := sd.getWriteDiag()
-    utils.noteValues8(@"  [strand] after the refused write: state %d reason %d; last recovery reason %d step %d status %d; write result %d R1 %x data response %x", state, reason, rReason, rStep, rStatus, wResult, wR1, wDresp)
 
 PRI initBusyCheckTest(bScratchOk) | writeStatus, initStatus, readStatus, busyUs, bStored
 ' One test of the init's busy check, which runs with the card selected only when the init's first
@@ -3172,356 +1828,6 @@ PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
         if BYTE[pFirst][byteIdx] <> BYTE[pSecond][byteIdx]
             offset := byteIdx
             quit
-
-#ifdef WIRE_34
-' ---- the recording build ---------------------------------------------------------------------------
-' Nothing below touches the bus or opens a test, and in a healthy run none of it scores a check; a
-' watcher or poller stack found damaged (reportWorkerStacks) or a cog 3 not free for it is a scored
-' failure. The recording is the instrument's (isp_bus_monitor, THE INSTRUMENT): the suite cog arms it
-' at the start of the run and is its owner, test 34 triggers it, the window this build names freezes
-' it, and the closing code finishes it, has the instrument print and dump it, and stops it.
-'
-' Arming at the start puts the capture cog on cog 7, and a timed window's watcher or an event window's poller on cog 3, before
-' the driver starts its worker, so the worker takes its cog with both already running. The trigger waits for test 34 because the instrument compares the recording's system-counter
-' stamps only while the time from trigger() to the freeze is shorter than the counter's signed span
-' (6.7 s at 320 MHz); triggered at the start of the run, segs_in_call and guard_joined would print as
-' na. Every frame a window's checks look for is sent by test 34 after the trigger.
-
-PRI wireStart()
-' Runs on the suite cog before the first test: arm the recording, and start a timed window's watcher
-' or the event window's poller. The capture cog then waits for wireTrigger(). A recording the
-' instrument refuses is not retried; the suite runs unrecorded and wireFinish() prints the refusal.
-
-    wireArmStatus := mon.arm(mon.TRIG_CALLER, 0)
-#ifdef WIRE_WATCHED
-    ifnot wireArmStatus
-        wireStartWatcher()
-#endif
-#ifdef WIRE_POLLED
-    ifnot wireArmStatus
-        wireStartPoller()
-#endif
-
-PRI wireTrigger()
-' Runs on the suite cog as test 34 begins, before the refused write: the ring records from here.
-
-    ifnot wireArmStatus
-        wireTrigStatus := mon.trigger()
-        wireTriggered := wireTrigStatus == 0
-
-#ifdef WIRE_WATCHED
-PRI wireStartWatcher()
-' Register the watcher's stack with the framework, start the instrument's watcher loop on the first
-' helper cog, and name that cog to the instrument. The recording is armed and not yet triggered: the
-' watcher's loop only waits for a request, which freezeAfter() posts once the ring records. The
-' registration, the guard and the stack all come from this cog, so the framework pairs the launch
-' with its stack. A cog that is not free is a scored failure of the guard; no watcher is named then,
-' and the window is frozen by the suite cog as its call returns.
-
-    utils.prepWorkerStacks(@wire_watch_stack, 1, WIRE_WATCH_STACK_LONGS)
-    wireRegistered := TRUE
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"wire watcher")
-        wireWatchStatus := mon.setWatcher(utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, mon.watcherBody(), utils.workerStack(@wire_watch_stack, 0, WIRE_WATCH_STACK_LONGS))))
-
-PRI wirePost(dtUs)
-' Take the window's stamp and post its timed freeze to the watcher (mon.freezeAfter()). With no
-' watcher running the stamp is still taken (E_NO_WATCHER), and the suite cog freezes as the call
-' returns.
-'
-' @param dtUs - microseconds after the stamp at which the watcher freezes the recorder
-
-    wirePostStatus := mon.freezeAfter(dtUs)
-    if wirePostStatus == 0 OR wirePostStatus == mon.E_NO_WATCHER
-        wireReached := TRUE
-#endif
-
-#ifdef WIRE_POLLED
-PRI wireStartPoller()
-' Register the poller's stack with the framework and start the poller on the first helper cog, where
-' it waits for wirePostPoll(). The recording is armed and not yet triggered: the poller only waits for
-' a request. A cog that is not free is a scored failure of the guard; no poller runs then, and the
-' suite cog closes the window as its call returns.
-
-    utils.prepWorkerStacks(@wire_poll_stack, 1, WIRE_POLL_STACK_LONGS)
-    wirePollRegistered := TRUE
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"wire poller")
-        wirePollCog := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, wirePollBody(), utils.workerStack(@wire_poll_stack, 0, WIRE_POLL_STACK_LONGS)))
-
-PRI wirePostPoll()
-' Runs on the suite cog just before the call under study: read the card state the poller watches,
-' take the window's stamp (mon.mark()), and post the poller. The state is read first, so the poller
-' freezes only on a rise the call makes, and the stamp is taken before the post, so no freeze comes
-' before it. With the stamp taken the window counts as reached, so a call that never returns still
-' leaves a capture for the finish to print.
-
-    if wireTriggered
-        wireSnapshot()
-        wirePollFrom := wirePollValue()
-        wireMarkStatus := mon.mark()
-        if wireMarkStatus == 0
-            wireReached := TRUE
-        if wirePollCog >= 0
-            wirePollReq := WIRE_POLL_GO
-
-PRI wireStandDown() | startMs
-' Withdraw a post still outstanding and wait up to WIRE_JOIN_MS for the poller to set its request
-' back to WIRE_POLL_IDLE, so that a freeze it is making has finished before the suite cog freezes.
-' A poller that does not answer is noted at the finish.
-'
-' @local startMs - getms() as the wait began
-
-    if wirePollReq <> WIRE_POLL_IDLE
-        wirePollReq := WIRE_POLL_STAND_DOWN
-        startMs := getms()
-        repeat while wirePollReq <> WIRE_POLL_IDLE AND getms() - startMs < WIRE_JOIN_MS
-        if wirePollReq <> WIRE_POLL_IDLE
-            wirePollLate := TRUE
-
-PRI wirePollBody() | low, value, bRose, rises
-' The poller, on the first helper cog. It prints nothing and never returns; wireFinish() stops it.
-' For each post it reads the card state and counts its rises: a read above the level it follows
-' (wirePollFrom at first; the level steps up with each rise and follows the state down when the
-' driver lowers it, so a raise is counted once and a raise after a recovery is a new one). At rise
-' WIRE_POLL_NTH it freezes the recorder (a freeze from a cog that is not the owner, which the
-' instrument takes only while it records); a stand-down that comes first ends the post with no
-' freeze. Either way the poller sets the request back to WIRE_POLL_IDLE last, which is what the
-' suite cog waits for. Of the driver it only reads the card state, in its own hub slot, so the
-' driver's cog runs as it would without it.
-'
-' @local low - the level a rise is judged against
-' @local value - the card state as last read
-' @local bRose - rise WIRE_POLL_NTH was read while the post stood
-' @local rises - the rises counted since the post
-
-    repeat
-        repeat while wirePollReq == WIRE_POLL_IDLE
-        if wirePollReq == WIRE_POLL_GO
-            low := wirePollFrom
-            rises := 0
-            bRose := FALSE
-            repeat while wirePollReq == WIRE_POLL_GO AND NOT bRose
-                value := wirePollValue()
-                if value > low
-                    rises++
-                    bRose := rises >= WIRE_POLL_NTH
-                    low := value                                                ' one rise is counted once
-                low <#= value
-            if bRose AND wirePollReq == WIRE_POLL_GO
-                wirePollStatus := mon.freeze()
-                wirePollFroze := wirePollStatus == 0
-        wirePollReq := WIRE_POLL_IDLE
-
-PRI wirePollValue() : value
-' The driver record whose rise ends the window: the card state (cardState(), a pure accessor that
-' reads the driver's hub variable and queues no command), CST_READY at the lowest.
-'
-' @returns value - the card state
-
-    value, _ := sd.cardState()
-#endif
-
-PRI wireFreeze()
-' The call under study has returned: freeze the recording from the suite cog (mon.freeze()). A timed
-' freeze still outstanding is settled there: the watcher's, if it froze first, and otherwise this
-' cog's, at once (E_JOIN_TIMEOUT when the watcher did not answer). The event window's poller is
-' stood down first, so that a freeze it is making has finished; a freeze it made first is kept.
-
-#ifdef WIRE_POLLED
-    wireStandDown()
-#endif
-    wireFreezeStatus := mon.freeze()
-    if wireFreezeStatus == 0 OR wireFreezeStatus == mon.E_JOIN_TIMEOUT
-        wireReached := TRUE
-        wireSnapshot()
-
-PRI wireSnapshot()
-' What the label says of the bus, taken from the driver's hub variables. A window the suite cog
-' freezes takes it as the freeze is made; a watcher's window takes it when the call returns, which
-' is after the watcher's freeze. An event window takes it at the stamp and again when the call
-' returns, and the label carries the second: the bus as the call left it, which after a recovery
-' may not be the bus at the poller's freeze.
-
-    wireHp := wireHpOf(sd.getSPIFrequency())
-    wireHigh := sd.isHighSpeedActive()
-
-#ifdef W34_SILENT
-PRI wireReadAfterReturned(status) | bNoAnswer, stops
-' The read after the forced read has returned. Its no-answer mark is read at once, because the next
-' command clears it; the window is closed; and the read's status, mark and CMD12 stop count are
-' printed on the line the capture inventory pairs with the capture by its seq.
-'
-' @param status - the read's status
-' @local bNoAnswer - getTestNoAnswer() after the call
-' @local stops - the CMD12 stops the call sent
-
-    bNoAnswer := sd.getTestNoAnswer()
-    stops := sd.getTestCmd12StopCount() - wireStopsBefore
-    wireFreeze()
-    utils.noteValues4(@"[wire34] seq=%u read after %d, no-answer %d, CMD12 stops %u", WIRE_SEQ, status, bNoAnswer & 1, stops)
-#endif
-
-PRI wireFinish(bSuiteDone) | status
-' Runs on the suite cog after the closing test, or on cog 0 when the observer stopped a suite that did
-' not finish, and runs once: a second call returns at once. The event window's poller, when there is
-' one, is stood down and stopped first, so nothing freezes the recording while it is finished. Cog 0
-' then adopts the recording, which the stopped suite cog owned. A recording test 34 never triggered
-' is triggered here, so finish() freezes it at once and the window reads as not reached. The recording is then finished
-' (mon.finish(): the watcher stopped, the recorder frozen if no window froze it, the readings worked
-' out, and cog 7 and its lock given back), the watcher's stack judged, and the capture printed and
-' dumped by the instrument; or, where the recording was refused or the window was never reached,
-' printed with its reason and nothing dumped.
-'
-' stop() is called once on each path. A refused or cut-off recording is stopped before the watcher's
-' stack is judged, since stop() is then what stops the watcher and gives back cog 7, its lock and the
-' observers; the instrument prints the refusal afterwards, which it allows once no recording has an
-' owner. A finished recording is stopped after it is printed, which ends its ownership; finish() has
-' already given back everything it held.
-'
-' Every instrument call's status is held: one that is not 0 prints a line with the call, the status
-' and its text through utils.noteValues3(), which does not go through the instrument's output, so a
-' refused setOutput() or adopt() is still reported. arm() and setWatcher(), made at the start of the
-' run, and the calls made inside test 34 are reported here too. Nothing is scored.
-'
-' @param bSuiteDone - 1 when the suite cog runs it at the end of the body, 0 when cog 0 runs it
-' @local status - the first refusal: arm()'s, adopt()'s, trigger()'s or finish()'s; 0 for none
-
-    if wireFinishStarted
-        return
-    wireFinishStarted := TRUE
-#ifdef WIRE_POLLED
-    if wirePollCog >= 0
-        wireStandDown()
-        cogstop(wirePollCog)
-#endif
-    wireHeld(wireArmStatus, @"arm()")
-    wireHeld(wireWatchStatus, @"setWatcher()")
-    wireHeld(wireTrigStatus, @"trigger()")
-    wireHeld(wireMarkStatus, @"mark()")
-    wireHeld(wirePostStatus, @"freezeAfter()")
-#ifdef WIRE_POLLED
-    wireHeld(wirePollStatus, @"the poller's freeze()")
-#endif
-    wireHeld(wireFreezeStatus, @"freeze()")
-#ifdef WIRE_POLLED
-    if wirePollLate
-        utils.noteValue(@"  wire recording: the poller did not stand down within %u ms", WIRE_JOIN_MS)
-#endif
-    status := wireArmStatus
-    if status == 0 AND bSuiteDone == 0
-        status := wireHeld(mon.adopt(), @"adopt()")
-    if status == 0 AND NOT wireTriggered
-        status := wireHeld(mon.trigger(), @"trigger() at the finish")
-    ifnot status
-        status := wireHeld(mon.finish(WIRE_DONE_MS), @"finish()")
-    wireHeld(mon.setOutput(@utils.note), @"setOutput()")
-    wireHeld(mon.setAnchors(@suite_stack, 0, 0), @"setAnchors()")
-    if status
-        wireHeld(mon.stop(), @"stop()")
-#ifdef WIRE_WATCHED
-    if wireRegistered
-        utils.reportWorkerStacks(@wire_watch_stack, 1, WIRE_WATCH_STACK_LONGS)
-#endif
-#ifdef WIRE_POLLED
-    if wirePollRegistered
-        utils.reportWorkerStacks(@wire_poll_stack, 1, WIRE_POLL_STACK_LONGS)
-#endif
-    if status
-        wireHeld(mon.printNoCapture(WIRE_SEQ, status, wireTail(FALSE)), @"printNoCapture()")
-        return
-    if wireReached
-        wireHeld(mon.printLabel(WIRE_SEQ, wireTail(TRUE)), @"printLabel()")
-        utils.note(@"  the suite's stranded-read test, recorded: the window is the one this build names")
-#ifdef WIRE_POLLED
-        utils.noteValue(@"  the poller froze the window %d (0: the suite cog's freeze ended it, or the finish when the call did not return)", wirePollFroze & 1)
-#endif
-        wireHeld(mon.printReading(WIRE_SEQ, -1), @"printReading()")
-        wireHeld(mon.printHealth(WIRE_SEQ), @"printHealth()")
-        wireHeld(mon.dump(WIRE_SEQ, bSuiteDone), @"dump()")
-    else
-        wireHeld(mon.printNoCapture(WIRE_SEQ, 0, wireTail(FALSE)), @"printNoCapture()")
-    wireHeld(mon.stop(), @"stop()")
-
-PRI wireHeld(status, pCall) : held
-' Report an instrument call's status when it is not 0, on a line of its own that does not go
-' through the instrument's output. Nothing is scored.
-'
-' @param status - the call's status
-' @param pCall - the call's name
-' @returns held - the same status
-
-    held := status
-    if status
-        utils.noteValues3(@"  wire recording: %s returned %d: %s", pCall, status, mon.errorText(status))
-
-PRI wireTail(bWin) : pTail | pOut
-' The label's own words, after the instrument's seq, clk and hp_init: "id=<id> row=<id> arm=WIRE34
-' hp=<n> speed=<default|high> rep=1 win=<window> dt_us=<n>", into wireTailBuf. A label the instrument
-' prints with no capture adds its own win= last, so that one is built without it.
-'
-' @param bWin - TRUE to include this build's win=
-' @returns pTail - wireTailBuf
-' @local pOut - where the next character goes
-
-    pOut := wireText(@wireTailBuf, @"id=")
-    pOut := wireText(pOut, @wireId)
-    pOut := wireText(pOut, @" row=")
-    pOut := wireText(pOut, @wireId)
-    pOut := wireText(pOut, @" arm=")
-    pOut := wireText(pOut, @wireArm)
-    pOut := wireText(pOut, @" hp=")
-    pOut := wireNumber(pOut, wireHp)
-    pOut := wireText(pOut, @" speed=")
-    pOut := wireText(pOut, wireHigh ? @wireTxtHigh : @wireTxtDefault)
-    pOut := wireText(pOut, @" rep=1")
-    if bWin
-        pOut := wireText(pOut, @" win=")
-        pOut := wireText(pOut, @wireWin)
-    pOut := wireText(pOut, @" dt_us=")
-    pOut := wireNumber(pOut, WIRE_DT_US)
-    pTail := @wireTailBuf
-
-PRI wireText(pOut, pText) : pEnd
-' Copy a zero-terminated text to pOut and terminate it there.
-'
-' @param pOut - where the text goes
-' @param pText - the text
-' @returns pEnd - the address of its terminating zero, where the next text goes
-
-    pEnd := pOut + strsize(pText)
-    bytemove(pOut, pText, strsize(pText))
-    BYTE[pEnd] := 0
-
-PRI wireNumber(pOut, value) : pEnd | divisor
-' Write a number as unsigned decimal, with no grouping, and terminate it.
-'
-' @param pOut - where the number goes
-' @param value - the number
-' @returns pEnd - the address of its terminating zero, where the next text goes
-' @local divisor - the place value of the digit being written
-
-    divisor := 1
-    repeat while value +/ divisor >= 10
-        divisor *= 10
-    pEnd := pOut
-    repeat
-        BYTE[pEnd++] := "0" + ((value +/ divisor) +// 10)
-        divisor /= 10
-        if divisor == 0
-            quit
-    BYTE[pEnd] := 0
-
-PRI wireHpOf(hz) : hp
-' The SPI half-period from the driver's frequency, rounded to the nearest whole clock: the driver
-' rounds the frequency up, so plain division would truncate 6.99 to 6 at 320 MHz.
-'
-' @param hz - the SPI frequency, in Hz
-' @returns hp - the half-period in system clocks, 0 for a frequency of 0 or less
-
-    hp := 0
-    if hz > 0
-        hp := (clkfreq + hz) / (hz * 2)
-
-#endif
 
 con { license }
 

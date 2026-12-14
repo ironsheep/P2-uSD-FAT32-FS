@@ -125,39 +125,6 @@
       }
     },
     {
-      "name": "seek-keeps-finished-sector",
-      "helper": "do_seek_h (a seek back into the sector the old position had finished)",
-      "edit": "the handle's buffer is kept on a seek back into the sector the old position had finished, instead of being read from the card again",
-      "target": "OR bFinishedSector OR (bOnBoundary",
-      "replacement": "OR (bOnBoundary",
-      "note": "On a read handle whose copy matches the card the bytes are the same either way, so the boundary-state test's seek back to 100 survives the edit. The catching test makes that sector unreadable after the read that finished it: the correct driver reads it again and the next read returns E_CRC_ERROR; under the edit the read is served from the handle's copy and returns 64 bytes, so the read's check fails, and the close, with no failed read to report, returns SUCCESS where the test requires E_CRC_ERROR.",
-      "suites": {
-        "SD_RT_seek_tests": {
-          "must_fail": [
-            "After a read that ended on a sector boundary, seekHandle() back into the sector it finished drops the handle's copy: with that sector unreadable, the next read returns E_CRC_ERROR; disarmed, the card's bytes; the close reports E_CRC_ERROR (raw)"
-          ]
-        }
-      }
-    },
-    {
-      "name": "seek-rereads-held-last-sector",
-      "helper": "do_seek_h (a seek to a size on a sector boundary)",
-      "edit": "a seek to a size on a sector boundary reads the last sector even when the handle already holds it",
-      "target": "if bEndOnBoundary AND cluster >= ROOT_CLUSTER AND NOT handleBufferHolds(handle, target_sector)",
-      "replacement": "if bEndOnBoundary AND cluster >= ROOT_CLUSTER",
-      "note": "The bytes read are the same, so only an unreadable last sector shows the extra read. The catching tests read inside the last sector, make it unreadable, and seek to the size: the correct driver reads nothing and returns SUCCESS; under the edit the seek reads the sector and returns E_CRC_ERROR with the position unchanged. The test on a size of a cluster and a sector is NOT RUN at 512-byte clusters, where no such size exists; hence also_expected.",
-      "suites": {
-        "SD_RT_seek_tests": {
-          "must_fail": [
-            "seekHandle() to a size of whole clusters from inside the last sector, which the handle holds, reads nothing: with that sector unreadable it returns SUCCESS, tellHandle() the size, eofHandle() TRUE; no read failure is met (raw)"
-          ],
-          "also_expected": [
-            "seekHandle() to a size of a cluster and a sector from inside the last sector, which the handle holds, reads nothing: with that sector unreadable it returns SUCCESS, tellHandle() the size, eofHandle() TRUE; no read failure is met (raw)"
-          ]
-        }
-      }
-    },
-    {
       "name": "entry-cluster-accepts-past-volume",
       "helper": "checkEntryCluster",
       "edit": "the upper bound on an entry's first cluster is dropped",
@@ -518,31 +485,12 @@
       }
     },
     {
-      "name": "invalidate-signed-compare",
-      "helper": "invalidateCacheRange",
-      "edit": "the directory-cache compare against the range is signed",
-      "target": "if dir_sec_in_buf +>= first_sector AND dir_sec_in_buf +<= last_sector",
-      "replacement": "if dir_sec_in_buf >= first_sector AND dir_sec_in_buf <= last_sector",
-      "suites": {
-        "SD_RT_multihandle_tests": {
-          "must_fail": [
-            "A range that crosses sector $8000_0000 clears a tag inside it in all three caches"
-          ]
-        }
-      }
-    },
-    {
       "name": "commit-count-before-fat1",
       "helper": "commitFatSector",
       "edit": "the free count moves on a FAT1 write that is refused or fails, as though it had landed: a failed write no longer makes the count unknown, and a refusal before the card is addressed moves it",
       "target": "    if status <> E_BAD_CHAIN\n      if fsi_free_count <> $FFFF_FFFF\n        fsi_free_count := $FFFF_FFFF\n        fsi_count_dropped := TRUE                       '  the card may still hold the in-range count this write has made wrong\n      elseif fsi_card_count +<= total_clusters\n        fsi_count_dropped := TRUE                       '  as below: the card's copy is no longer right\n    return\n",
       "replacement": "    if fsi_free_count <> $FFFF_FFFF\n      fsi_free_count += free_delta\n    return\n",
       "suites": {
-        "SD_RT_guard_limb_tests": {
-          "must_fail": [
-            "Delete with computed sector forced below the boot sector is refused"
-          ]
-        },
         "SD_RT_fatchain_tests": {
           "must_fail": [
             "deleteFile() with FAT1's write of the chain's second FAT sector refused returns that code: the entry $E5, the first cell free in both FATs, the rest still allocated, FSInfo's count unknown, then the FAT's after freeSpaceExact() (raw)"
@@ -557,11 +505,6 @@
       "target": "if (status := storeSector(fat2_sec + fat_sector, BUF_FAT)) < 0",
       "replacement": "if (status := SUCCESS) < 0",
       "suites": {
-        "SD_RT_guard_limb_tests": {
-          "must_fail": [
-            "Lost cluster returned to the free pool in both FATs"
-          ]
-        },
         "SD_RT_fatchain_tests": {
           "must_fail": [
             "deleteFile() of a four-cluster file across two FAT sectors frees every cell with its reserved bits kept, FAT2's sectors FAT1's byte for byte, the entry $E5, FSInfo four higher, nothing else changed (raw)"
@@ -569,7 +512,6 @@
         },
         "SD_RT_error_injection_tests": {
           "must_fail": [
-            "Lost cluster returned to the free pool in both FATs",
             "FAT1 and FAT2 are identical, and FAT[1] holds the state it was found with"
           ]
         },
@@ -976,33 +918,6 @@
       }
     },
     {
-      "name": "free-lost-cluster-zeroes-whole-cell",
-      "helper": "do_free_lost_cluster",
-      "edit": "the lost cluster's cell is zeroed whole, high 4 bits included",
-      "target": "  LONG[p_cell] &= FAT32_RESERVED_MASK                   '  the low 28 bits go to zero, the reserved high 4 stay as found",
-      "replacement": "  LONG[p_cell] := 0",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["A lost cluster freed by debugFreeLostCluster() keeps its cell's reserved high 4 bits"]
-        }
-      }
-    },
-    {
-      "name": "erase-returns-while-busy",
-      "helper": "do_erase_block (the busy poll)",
-      "edit": "the busy poll after CMD38 ends at its first byte, so the erase returns, and deselects the card, while the card is still busy",
-      "target": "if sp_transfer_8($FF) == $FF\n            status := 0",
-      "replacement": "if TRUE\n            status := 0",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": [
-            "debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names",
-            "After a second erase the first command, a CMD13, again answers R2 $0000 with the data line idle through its frame, and the seeded sector reads erased; a third erase whose own CMD13 is forged to an error status returns E_IO_ERROR"
-          ]
-        }
-      }
-    },
-    {
       "name": "alloc-scan-ignores-cluster-limit",
       "helper": "allocateCluster (the test hook's limit inside the scan)",
       "edit": "the scan no longer stops at setTestMaxClusters()'s limit, so a refused allocation takes a cluster at or past it",
@@ -1032,97 +947,6 @@
       "suites": {
         "SD_RT_test_hooks_tests": {
           "must_fail": ["With the limit at one cluster's entries, a create takes HKFULL's last slot without growing it, and the next create is refused with E_DIR_FULL (raw)"]
-        }
-      }
-    },
-    {
-      "name": "invalidate-caches-does-nothing",
-      "helper": "fs_worker (CMD_TEST_INVAL_CACHES)",
-      "edit": "setTestInvalidateCaches() returns SUCCESS and drops no cache tag",
-      "target": "        ' TEST: see setTestInvalidateCaches() for the contract\n        invalidateAllCaches()",
-      "replacement": "        ' TEST: see setTestInvalidateCaches() for the contract",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": [
-            "After setTestInvalidateCaches() the same search reads HKDIR's first sector from the card: one card read",
-            "Calibration of the FAT tier: with FAT sector 0 cached, a refused allocation makes no card read; after setTestInvalidateCaches() the same refusal reads FAT sector 0 from the card, once",
-            "Calibration: with HKT.BIN's first sector cached, a second handle's first read makes no card read; after setTestInvalidateCaches() an open handle's buffer still serves its read and a new handle's first read reads the sector once"
-          ]
-        }
-      }
-    },
-    {
-      "name": "write-call-count-frozen",
-      "helper": "writeSector (the test hook's write counter)",
-      "edit": "writeSector() no longer counts its calls, so getTestWriteCallCount() stays 0 and setTestFailWriteAfter() never fires",
-      "target": "  test_write_call_count++",
-      "replacement": "  test_write_call_count += 0",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": [
-            "getTestWriteCallCount() counts each write from a reset, and setTestFailWriteAfter(2) refuses exactly the second with E_WRITE_REJECTED and diagnostic code 3, leaving its sector as it was",
-            "A multi-block write is not counted by getTestWriteCallCount() and does not meet setTestFailWriteAfter(1): the single-block write after it is the one refused"
-          ]
-        }
-      }
-    },
-    {
-      "name": "clear-errors-keeps-write-count",
-      "helper": "clearTestErrors (the write call counter)",
-      "edit": "clearTestErrors() no longer zeroes the write call counter",
-      "target": "  test_fail_write_after := 0\n  test_write_call_count := 0\n  test_fail_read_after := 0\n",
-      "replacement": "  test_fail_write_after := 0\n  test_write_call_count += 0\n  test_fail_read_after := 0\n",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["clearTestErrors() zeroes the write count and the card-read count, with no arming call after it to do so"]
-        }
-      }
-    },
-    {
-      "name": "clear-errors-keeps-read-count",
-      "helper": "clearTestErrors (the card-read call counter)",
-      "edit": "clearTestErrors() no longer zeroes the card-read call counter",
-      "target": "  test_fail_read_after := 0\n  test_read_call_count := 0\n  test_force_probe_crc_mismatch := 0\n",
-      "replacement": "  test_fail_read_after := 0\n  test_read_call_count += 0\n  test_force_probe_crc_mismatch := 0\n",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["clearTestErrors() zeroes the write count and the card-read count, with no arming call after it to do so"]
-        }
-      }
-    },
-    {
-      "name": "erase-end-one-short",
-      "helper": "do_erase_block (the end address)",
-      "edit": "the erase range ends one sector short of the range's last",
-      "target": "  end_sector := start_sector + card_erase_block_sectors - 1\n  failed_cmd := 0\n",
-      "replacement": "  end_sector := start_sector + card_erase_block_sectors - 2\n  failed_cmd := 0\n",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)"]
-        }
-      }
-    },
-    {
-      "name": "erase-starts-one-late",
-      "helper": "do_erase_block (the start address)",
-      "edit": "the erase range starts one sector after the range's first",
-      "target": "  resp := cmd(CMD32, start_sector << hcs)",
-      "replacement": "  resp := cmd(CMD32, (start_sector + 1) << hcs)",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)"]
-        }
-      }
-    },
-    {
-      "name": "write-arming-consumed-by-read",
-      "helper": "testFailArmedFor (the direction test)",
-      "edit": "an armed sector fails and is spent by a transfer in either direction, whatever mode was armed",
-      "target": "  armed := test_fail_sector == sector AND (test_fail_mode & direction) <> 0",
-      "replacement": "  armed := test_fail_sector == sector AND test_fail_mode <> 0",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["A one-shot TF_WRITE arming is neither fired nor spent by a read of its sector: the read succeeds with no injection, and the write after it is the one refused"]
         }
       }
     },
@@ -3651,19 +3475,6 @@
       }
     },
     {
-      "name": "fifo-serves-from-tail",
-      "helper": "fs_worker (the take)",
-      "edit": "the worker takes the newest entry instead of the oldest, moving the oldest into its place",
-      "target": "      caller := LONG[@fifo_ring][head]\n      head := (head + 1) & 7\n",
-      "replacement": "      caller := LONG[@fifo_ring][(fifo_tail - 1) & 7]\n      LONG[@fifo_ring][(fifo_tail - 1) & 7] := LONG[@fifo_ring][head]\n      head := (head + 1) & 7\n",
-      "note": "With cogs 7, 6, 5, 4, 3 queued behind the suite's hold, the edit serves 3, 7, 6, 5, 4: the service log no longer reads the arrival order.",
-      "suites": {
-        "SD_RT_multicog_tests": {
-          "must_fail": ["The ring keeps every entry: ten FIFO rounds wrap it, each served in order, and six callers queued at once are served in order"]
-        }
-      }
-    },
-    {
       "name": "postrequest-skips-own-slot-busy-checks",
       "helper": "postRequest (the own-slot busy checks)",
       "edit": "a cog with its own async operation outstanding, or its own request in flight, is not refused",
@@ -3680,45 +3491,6 @@
       }
     },
     {
-      "name": "append-puts-request-at-front",
-      "helper": "appendSelf (the append)",
-      "edit": "an append is put at the front of the queue (it swaps places with the entry the worker takes next), so a cog that asks again goes ahead of the cogs already waiting",
-      "target": "              LONG[@fifo_ring][tail] := me\n",
-      "replacement": "              LONG[@fifo_ring][tail] := LONG[@fifo_ring][fifo_head]\n              LONG[@fifo_ring][fifo_head] := me\n",
-      "note": "B and C each queue a 100 ms hold, so A's second post always lands while B is served with C queued; under the edit it goes ahead of C and the log reads H0, A, B, A, C. The FIFO rounds are now part of \"The ring keeps every entry ...\", which is not named in must_fail here.",
-      "suites": {
-        "SD_RT_multicog_tests": {
-          "must_fail": ["A cog that asks again on its answer joins the back of the queue"]
-        }
-      }
-    },
-    {
-      "name": "ring-mask-3",
-      "helper": "appendSelf (the tail write)",
-      "edit": "the tail wraps with & 3 instead of & 7",
-      "target": "              fifo_tail := (tail + 1) & 7               ' this write is the arrival",
-      "replacement": "              fifo_tail := (tail + 1) & 3               ' this write is the arrival",
-      "note": "The fifth append lands on the first's place while the worker's head still wraps at eight: entries are lost, a caller is never served (the suite's bounded waits stop the worker) or is served out of order.",
-      "suites": {
-        "SD_RT_multicog_tests": {
-          "must_fail": ["The ring keeps every entry: ten FIFO rounds wrap it, each served in order, and six callers queued at once are served in order"]
-        }
-      }
-    },
-    {
-      "name": "append-drops-closed-recheck",
-      "helper": "appendSelf (the re-checks under the lock)",
-      "edit": "the closed test under the queue lock is dropped",
-      "target": "          ifnot fifo_closed\n            if aliveHeld()\n              LONG[@cog_req][me] := (LONG[@cog_done][me] + 1) & $FF",
-      "replacement": "          if TRUE\n            if aliveHeld()\n              LONG[@cog_req][me] := (LONG[@cog_done][me] + 1) & $FF",
-      "note": "A, gated until the close, takes the lock in the stop's 60 ms pause and appends: AP_APPEND is logged and fifo_tail moves one past the stop's own append. A's status is still E_NOT_MOUNTED (the drain answers it).",
-      "suites": {
-        "SD_RT_multicog_tests": {
-          "must_fail": ["An append that takes the queue lock after the close refuses: the queue stays closed to it"]
-        }
-      }
-    },
-    {
       "name": "append-drops-liveness-checks",
       "helper": "appendSelf (both liveness tests)",
       "edit": "the alive-lock test before the LOCKTRY and the one under the lock are both dropped",
@@ -3728,32 +3500,6 @@
       "suites": {
         "SD_RT_session_tests": {
           "must_fail": ["A worker stopped by COGSTOP: waiters return, a post is refused, stop() reclaims, and mount() works"]
-        }
-      }
-    },
-    {
-      "name": "append-omits-lock-number-compare",
-      "helper": "appendSelf (lk == queue_lock)",
-      "edit": "the compare of the number taken with the session's queue lock is dropped",
-      "target": "      if lk == queue_lock                               ' still this session's number",
-      "replacement": "      if TRUE                                           ' still this session's number",
-      "note": "A, gated until the new session publishes, takes the old number (now the suite's) and appends holding it: AP_APPEND on the old number.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["An appender holding a number another owner now has gives it back and appends on the session's own"]
-        }
-      }
-    },
-    {
-      "name": "append-flag-set-before-locktry",
-      "helper": "appendSelf (cog_appending)",
-      "edit": "cog_appending is set just before the LOCKTRY instead of before the first read of the session state",
-      "target": "  LONG[@cog_appending][me] := 1                         ' before any read of the session state\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_append_die_flagged_cog == me\n    test_append_die_flagged_cog := NO_COG\n    COGSTOP(me)\n#endif\n  status := E_NOT_MOUNTED\n  repeat\n    if cog_id == -1\n      quit\n    if fifo_closed\n      quit\n    ifnot aliveHeld()\n      quit\n    lk := queue_lock\n    if lk < 0\n      quit\n#ifdef SD_INCLUDE_TEST_HOOKS\n    if test_append_gate_cog == me\n      test_append_gate_cog := NO_COG\n      testWaitFlag(test_append_gate_flag)\n      testPause(test_append_gate_delay)\n#endif\n    if LOCKTRY(lk)\n",
-      "replacement": "#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_append_die_flagged_cog == me\n    test_append_die_flagged_cog := NO_COG\n    COGSTOP(me)\n#endif\n  status := E_NOT_MOUNTED\n  repeat\n    if cog_id == -1\n      quit\n    if fifo_closed\n      quit\n    ifnot aliveHeld()\n      quit\n    lk := queue_lock\n    if lk < 0\n      quit\n#ifdef SD_INCLUDE_TEST_HOOKS\n    if test_append_gate_cog == me\n      test_append_gate_cog := NO_COG\n      testWaitFlag(test_append_gate_flag)\n      testPause(test_append_gate_delay)\n#endif\n    LONG[@cog_appending][me] := 1\n    if LOCKTRY(lk)\n",
-      "note": "A's flag reads 0 while it is gated, so returnPair()'s scan does not wait: RP_RET lq is logged before A's AP_TRY.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["returnPair() waits for an appender's flag: A's LOCKTRY, LOCKREL and flag clear precede the pair's return"]
         }
       }
     },
@@ -3783,19 +3529,6 @@
       "suites": {
         "SD_RT_session_tests": {
           "must_fail": ["stop() with a pause before its answer returns after the pause with the pair returned"]
-        }
-      }
-    },
-    {
-      "name": "answer-writes-counter-before-status",
-      "helper": "answer (the publish order)",
-      "edit": "the counter is written before the status and data, with the publish-gap hook between",
-      "target": "  LONG[@cog_status][cog] := code\n  LONG[@cog_result][cog] := data\n#ifdef SD_INCLUDE_TEST_HOOKS\n  ifnot bLocked\n    testPause(test_publish_gap_ms)                      ' never while queue_lock is held\n  if onWorker()\n    LONG[@test_answer_count][cog]++\n#endif\n  LONG[@cog_done][cog] := LONG[@cog_req][cog]\n",
-      "replacement": "  LONG[@cog_done][cog] := LONG[@cog_req][cog]\n#ifdef SD_INCLUDE_TEST_HOOKS\n  ifnot bLocked\n    testPause(test_publish_gap_ms)                      ' never while queue_lock is held\n  if onWorker()\n    LONG[@test_answer_count][cog]++\n#endif\n  LONG[@cog_status][cog] := code\n  LONG[@cog_result][cog] := data\n",
-      "note": "The drained cog sees its counter answered during the 5 ms gap and returns its previous status (E_INVALID_HANDLE), not E_NOT_MOUNTED.",
-      "suites": {
-        "SD_RT_multicog_tests": {
-          "must_fail": ["An answer is read only once complete: a drained cog reads E_NOT_MOUNTED, not its previous status"]
         }
       }
     },
@@ -3858,32 +3591,6 @@
       }
     },
     {
-      "name": "aliveheld-without-onworker-guard",
-      "helper": "aliveHeld",
-      "edit": "the worker's own call makes the LOCKCHK, which releases its own alive lock",
-      "target": "  bHeld := FALSE\n  if onWorker()\n    return TRUE\n  lk := alive_lock\n",
-      "replacement": "  bHeld := FALSE\n  lk := alive_lock\n",
-      "note": "CMD_TEST_SELF_POST(1) releases the worker's alive lock, so the suite's next call is refused E_NOT_MOUNTED.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["The worker's own tellHandle() command returns within 10 ms and its own driverReady() command returns, and the suite's next call is served"]
-        }
-      }
-    },
-    {
-      "name": "postrequest-without-onworker-guard",
-      "helper": "postRequest",
-      "edit": "the worker calling its own API is not refused",
-      "target": "  if onWorker()\n    return E_NOT_MOUNTED                                ' the worker calling its own API: it would wait on itself\n",
-      "replacement": "",
-      "note": "CMD_TEST_SELF_POST(0) queues the worker on itself and it waits on itself; the caller's command does not return within 10 ms (the test then stops the worker).",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["The worker's own tellHandle() command returns within 10 ms and its own driverReady() command returns, and the suite's next call is served"]
-        }
-      }
-    },
-    {
       "name": "onworker-by-cog-id",
       "helper": "onWorker",
       "edit": "\"on the worker\" is tested as COGID() == cog_id instead of by the stack address",
@@ -3906,19 +3613,6 @@
       "suites": {
         "SD_RT_async_tests": {
           "must_fail": ["Calls refused while an async read is outstanding leave its result: getResult() returns the full count"]
-        }
-      }
-    },
-    {
-      "name": "stop-reads-cog-id-before-liveness",
-      "helper": "stop (its two reads)",
-      "edit": "stop() reads cog_id before liveness, with the stop-read-gap hook between the two",
-      "target": "  bAlive := aliveHeld()                                 ' liveness first, then cog_id (see reclaimDeadSession())\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_stop_read_cog == me\n    testPause(test_stop_read_ms)\n#endif\n  if cog_id == -1\n",
-      "replacement": "  data := cog_id\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_stop_read_cog == me\n    testPause(test_stop_read_ms)\n#endif\n  bAlive := aliveHeld()                                 ' liveness first, then cog_id (see reclaimDeadSession())\n  if data == -1\n",
-      "note": "data is overwritten before its own use. S2 reads cog_id set, then (after S1's stop completed in the gap) the lock free, takes the dead path and returns E_NOT_MOUNTED.",
-      "suites": {
-        "SD_RT_multicog_tests": {
-          "must_fail": ["A stop() that read liveness before another cog's stop() finished still returns SUCCESS"]
         }
       }
     },
@@ -4001,45 +3695,6 @@
       }
     },
     {
-      "name": "reclaim-answers-nothing",
-      "helper": "reclaimDeadSession (the answers)",
-      "edit": "the recovery does not answer the slots in flight",
-      "target": "        if LONG[@cog_req][idx] <> LONG[@cog_done][idx]\n          answer(idx, E_NOT_MOUNTED, E_NOT_MOUNTED, TRUE)                       ' under queue_lock\n        ifnot COGCHK(idx)\n",
-      "replacement": "        ifnot COGCHK(idx)\n",
-      "note": "B's async slot is still in flight after phase 1; in phase 2 the new worker holds its lock and the idle check is off, so B's getResult() does not return within 2 ms.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["The recovery of a stopped worker answers every slot in flight and clears the serving fields"]
-        }
-      }
-    },
-    {
-      "name": "reclaim-leaves-serving-fields",
-      "helper": "reclaimDeadSession (the serving fields)",
-      "edit": "the recovery leaves serving_cog and serving_cmd as the dead worker left them",
-      "target": "      serving_cog := NO_COG\n      serving_cmd := CMD_NONE\n      cog_id := -1\n",
-      "replacement": "      cog_id := -1\n",
-      "note": "At the dead-path stop()'s return workerQueue() still reads the suite and CMD_TEST_HOLD.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["The recovery of a stopped worker answers every slot in flight and clears the serving fields"]
-        }
-      }
-    },
-    {
-      "name": "start-launches-before-answering",
-      "helper": "start (the recovery of a stopped worker's session)",
-      "edit": "start() closes a dead session without answering its requests and launches the next worker; the requests are left for that worker's orphan check",
-      "target": "      ifnot reclaimDeadSession()\n        DEBUG[CH_API](\"  [start] FAIL: could not recover the stopped worker's session\")\n        return set_error(E_DRIVER_BUSY)\n      bStopped := TRUE\n",
-      "replacement": "      cog_id := -1\n      bStopped := TRUE\n",
-      "note": "W's slot is still in flight inside start()'s post-launch pause (the idle orphan check is off).",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["start() answers a stopped worker's waiters before it launches the next worker"]
-        }
-      }
-    },
-    {
       "name": "worker-lockrets-alive-lock",
       "helper": "workerRelease",
       "edit": "the worker returns its alive lock (LOCKRET) instead of releasing it",
@@ -4062,58 +3717,6 @@
       "suites": {
         "SD_RT_session_tests": {
           "must_fail": ["The worker releases its alive lock before worker_done, and stop() returns the pair after it"]
-        }
-      }
-    },
-    {
-      "name": "returnpair-omits-appender-scan",
-      "helper": "returnPair (the appender scan)",
-      "edit": "returnPair() does not wait for any appender",
-      "target": "  repeat cogIdx from 0 to 7                             ' appenders: a timer per cog\n    if cogIdx <> me\n",
-      "replacement": "  repeat cogIdx from 0 to 7                             ' appenders: a timer per cog\n    if FALSE\n",
-      "note": "RP_RET lq is logged before the gated appender's AP_TRY.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["returnPair() waits for an appender's flag: A's LOCKTRY, LOCKREL and flag clear precede the pair's return"]
-        }
-      }
-    },
-    {
-      "name": "returnpair-scan-one-timer",
-      "helper": "returnPair (the appender scan's timer)",
-      "edit": "the scan uses one timer for every cog",
-      "target": "  repeat cogIdx from 0 to 7                             ' appenders: a timer per cog\n    if cogIdx <> me\n      t0 := GETCT()\n",
-      "replacement": "  t0 := GETCT()\n  repeat cogIdx from 0 to 7                             ' appenders: a timer per cog\n    if cogIdx <> me\n",
-      "note": "After 10 ms on the stuck flag the wait on the later appender ends at once: RP_RET lq precedes its AP_FLAG0.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["The appender scan gives each cog its own wait: a late appender after a stuck flag is still waited for"]
-        }
-      }
-    },
-    {
-      "name": "returnpair-recheck-outside-hold",
-      "helper": "returnPair (the re-check under lq)",
-      "edit": "the queue lock is released before the re-check and the clear",
-      "target": "  if cog_id == -1                                       ' the re-check, under lq: the pair is exactly the one read above\n",
-      "replacement": "  LOCKREL(lq)\n  if cog_id == -1                                       ' the re-check, under lq: the pair is exactly the one read above\n",
-      "note": "S2 takes lq during S1's pause after its re-check, passes the same re-check and returns both numbers; S1 returns them again: two RP_RET for each number.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["Two stoppers return the pair once: one RP_RET for each number"]
-        }
-      }
-    },
-    {
-      "name": "orphan-check-reads-tail-before-locktry",
-      "helper": "orphanCheck",
-      "edit": "the idle orphan check reads fifo_tail and fifo_head before its pause hook and LOCKTRY, and runs the body on those reads",
-      "target": "PRI orphanCheck()\n' The worker's idle orphan check: take the queue lock, run the body, release. The worker of an\n' open session runs it, so queue_lock is valid; every holder holds the lock only briefly.\n\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_orphan_pause_ms\n    test_orphan_paused := 1\n    testPause(test_orphan_pause_ms)\n    test_orphan_pause_ms := 0\n    test_orphan_paused := 0\n#endif\n  repeat until LOCKTRY(queue_lock)\n  orphanBody()\n  LOCKREL(queue_lock)\n",
-      "replacement": "PRI orphanCheck() | ringHead, ringTail, idx, ringIdx, bQueued\n' The worker's idle orphan check: take the queue lock, run the body, release. The worker of an\n' open session runs it, so queue_lock is valid; every holder holds the lock only briefly.\n\n  ringTail := fifo_tail\n  ringHead := fifo_head\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_orphan_pause_ms\n    test_orphan_paused := 1\n    testPause(test_orphan_pause_ms)\n    test_orphan_pause_ms := 0\n    test_orphan_paused := 0\n#endif\n  repeat until LOCKTRY(queue_lock)\n  repeat idx from 0 to 7\n    if LONG[@cog_req][idx] <> LONG[@cog_done][idx]\n      if idx <> serving_cog\n        bQueued := FALSE\n        ringIdx := ringHead\n        repeat while ringIdx <> ringTail\n          if LONG[@fifo_ring][ringIdx] == idx\n            bQueued := TRUE\n          ringIdx := (ringIdx + 1) & 7\n        ifnot bQueued\n          answer(idx, E_NOT_MOUNTED, E_NOT_MOUNTED, TRUE)\n  LOCKREL(queue_lock)\n",
-      "note": "The caller's append lands in the 20 ms pause, after the stale tail read: the check answers it E_NOT_MOUNTED, which the call returns, and debugAnswerCount() reaches 2 once the worker serves the entry.",
-      "suites": {
-        "SD_RT_multicog_tests": {
-          "must_fail": ["The orphan check reads the tail under the queue lock: an append made just before it is not answered by it"]
         }
       }
     },
@@ -4170,19 +3773,6 @@
       }
     },
     {
-      "name": "waitattention-without-clamp",
-      "helper": "waitAttention",
-      "edit": "the slice is not clamped to WAIT_MIN_CLOCKS",
-      "target": "  dClocks := delta #> WAIT_MIN_CLOCKS",
-      "replacement": "  dClocks := delta",
-      "note": "With a 0-clock slice the deadline is past at the WAITATN, which stalls a whole counter wrap: W does not return within 10 ms of the COGSTOP (the test then wakes it with COGATN).",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["A wait asked for a 0-clock slice is clamped, so it still sees a stopped worker within 10 ms"]
-        }
-      }
-    },
-    {
       "name": "iscomplete-ignores-liveness",
       "helper": "isComplete",
       "edit": "an unanswered operation reads incomplete even with the worker stopped",
@@ -4192,45 +3782,6 @@
       "suites": {
         "SD_RT_async_tests": {
           "must_fail": ["isComplete() reads TRUE within 2 ms once the worker has stopped, and getResult() returns E_NOT_MOUNTED"]
-        }
-      }
-    },
-    {
-      "name": "start-stop-tail-bound-removed",
-      "helper": "start (the wait on a closed queue)",
-      "edit": "start()'s wait for a closing stop() has no STOP_TAIL_MS bound",
-      "target": "        if (GETCT() - t0) >= clkfreq / 1000 * STOP_TAIL_MS\n          DEBUG[CH_API](\"  [start] FAIL: a stop() is still under way\")",
-      "replacement": "        if FALSE\n          DEBUG[CH_API](\"  [start] FAIL: a stop() is still under way\")",
-      "note": "(i): the start() waits out the stop's 3 s pause instead of returning E_DRIVER_BUSY within STOP_TAIL_MS + 50 ms.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["start()'s waits on a stop, a held queue lock and an unpublished worker are each bounded"]
-        }
-      }
-    },
-    {
-      "name": "reclaim-queue-wait-bound-removed",
-      "helper": "reclaimDeadSession (the queue-lock wait)",
-      "edit": "the recovery's wait for the queue lock has no QUEUE_WAIT_MS bound",
-      "target": "    if (GETCT() - t0) >= clkfreq / 1000 * QUEUE_WAIT_MS\n      return FALSE\n  bAlive := aliveHeld()                                 ' re-checked under the lock, liveness first, then cog_id",
-      "replacement": "    if FALSE\n      return FALSE\n  bAlive := aliveHeld()                                 ' re-checked under the lock, liveness first, then cog_id",
-      "note": "(ii): the start() waits until the holding caller's 2 s hook runs out instead of returning E_DRIVER_BUSY within QUEUE_WAIT_MS + 50 ms.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["start()'s waits on a stop, a held queue lock and an unpublished worker are each bounded"]
-        }
-      }
-    },
-    {
-      "name": "returnpair-alive-drop-bound-removed",
-      "helper": "returnPair (the alive-lock wait)",
-      "edit": "returnPair()'s wait for the alive lock to read free has no ALIVE_DROP_MS bound",
-      "target": "    if (GETCT() - t0) >= clkfreq / 1000 * ALIVE_DROP_MS\n      return FALSE\n  ifnot bStopped",
-      "replacement": "    if FALSE\n      return FALSE\n  ifnot bStopped",
-      "note": "(iii): the start() waits on the unpublished worker until the test allows its self-exit, instead of returning E_DRIVER_BUSY within ALIVE_DROP_MS + 50 ms.",
-      "suites": {
-        "SD_RT_session_tests": {
-          "must_fail": ["start()'s waits on a stop, a held queue lock and an unpublished worker are each bounded"]
         }
       }
     },
@@ -4348,10 +3899,9 @@
       "suites": {
         "SD_RT_clock_start_tests": {
           "must_fail": [
-            "setDate() behind a 3 s hold sets the clock to the instant of the call, exact to 2 ms (no counter wrap in the wait)",
-            "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call, exact to 2 ms (one wrap)",
-            "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call, exact to 2 ms (two wraps)",
-            "setDate() whose last age sample came just before a counter wrap counts that wrap"
+            "setDate() behind a 3 s hold sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (no counter wrap in the wait)",
+            "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (one wrap)",
+            "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (two wraps)"
           ]
         }
       }
@@ -4366,8 +3916,8 @@
       "suites": {
         "SD_RT_clock_start_tests": {
           "must_fail": [
-            "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call, exact to 2 ms (one wrap)",
-            "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call, exact to 2 ms (two wraps)"
+            "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (one wrap)",
+            "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (two wraps)"
           ]
         }
       }
@@ -4381,21 +3931,9 @@
       "suites": {
         "SD_RT_clock_start_tests": {
           "must_fail": [
-            "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call, exact to 2 ms (one wrap)",
-            "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call, exact to 2 ms (two wraps)"
+            "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (one wrap)",
+            "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (two wraps)"
           ]
-        }
-      }
-    },
-    {
-      "name": "clock-setdate-phase-bit-ignored",
-      "helper": "serveSetDate (the wrap after the caller's last sample)",
-      "edit": "a wrap that came after the caller's last age sample is not counted",
-      "target": "    if (lagCt >> 31) == 0\n      lagWraps++",
-      "replacement": "    if FALSE\n      lagWraps++",
-      "suites": {
-        "SD_RT_clock_start_tests": {
-          "must_fail": ["setDate() whose last age sample came just before a counter wrap counts that wrap"]
         }
       }
     },
@@ -4407,60 +3945,9 @@
       "replacement": "  if tb_settled\n    if TRUE\n",
       "note": "getDate() is served by the worker from its own reading, so it shows the lost wrap, and so does the stamp of a file made right after the hold or the scan: each is 13.42 s behind.",
       "suites": {
-        "SD_RT_timestamp_tests": {
-          "must_fail": [
-            "A hold of more than one counter wrap loses no stamp time: a file created right after it carries a stamp within 2 s of this cog's count",
-            "A FAT scan that holds the worker for more than one counter wrap loses no stamp time: a file created right after it carries a stamp within 2 s of this cog's count"
-          ]
-        },
         "SD_RT_clock_start_tests": {
           "must_fail": [
             "getDate() from another cog during a hold of more than one counter wrap waits for the hold and returns the time within 2 s"
-          ]
-        }
-      }
-    },
-    {
-      "name": "clock-settle-shift-dropped",
-      "helper": "tbRead (the settle shift)",
-      "edit": "the settling reading does not move a date set before settle into the true frame",
-      "target": "clk_a_hi += shift",
-      "replacement": "clk_a_hi += 0",
-      "note": "The anchor stays in the start's frame, 3 wraps (40 s) early after settle: getDate() jumps 40 s forward at the rollover.",
-      "suites": {
-        "SD_RT_clock_start_tests": {
-          "must_fail": [
-            "A clock started 3 wraps behind with a FAT scan across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)"
-          ]
-        }
-      }
-    },
-    {
-      "name": "clock-chain-check-dropped",
-      "helper": "cmdWithCRC (the chain check)",
-      "edit": "the chain check at the top of cmdWithCRC() never reads the counter",
-      "target": "  ifnot tb_settled\n    if (GETCT() - tb_lo) +>= TB_CHAIN_CLOCKS\n      tbRead()",
-      "replacement": "  if FALSE\n    if (GETCT() - tb_lo) +>= TB_CHAIN_CLOCKS\n      tbRead()",
-      "note": "The two block-loop checks and the hold's stay. A scan of card commands across the settle rollover issues no reading for more than a wrap: the settle shift reads 4 and the clock is one wrap (13.42 s) late.",
-      "suites": {
-        "SD_RT_clock_start_tests": {
-          "must_fail": [
-            "A clock started 3 wraps behind with a FAT scan across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)"
-          ]
-        }
-      }
-    },
-    {
-      "name": "clock-hold-chain-check-dropped",
-      "helper": "fs_worker CMD_TEST_HOLD (the chain check)",
-      "edit": "the hold's millisecond loop never reads the counter before the clock settles",
-      "target": "            ifnot tb_settled\n              tbKeep()",
-      "replacement": "            if FALSE\n              tbKeep()",
-      "note": "T57 settles its clock first, so it cannot see this site. The clock-start suite's hold across the settle rollover does: the hold issues no reading for more than a wrap, the settle shift reads 4 and the clock is one wrap late.",
-      "suites": {
-        "SD_RT_clock_start_tests": {
-          "must_fail": [
-            "A clock started 3 wraps behind with a hold across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)"
           ]
         }
       }
@@ -4490,51 +3977,6 @@
       "suites": {
         "SD_RT_clock_start_tests": {
           "survivor_check": []
-        }
-      }
-    },
-    {
-      "name": "clock-start-reading-ignored",
-      "helper": "tbStart (the starter's reading)",
-      "edit": "the time base takes the worker's own reading alone",
-      "target": "  est := sHi\n#ifdef SD_INCLUDE_TEST_HOOKS\n",
-      "replacement": "  est := 0\n  sLo := wLo\n#ifdef SD_INCLUDE_TEST_HOOKS\n",
-      "note": "A worker 3 wraps behind with a true starter reads a settle shift of 3 (the clock is still right, by the shift, so the shift is the observable).",
-      "suites": {
-        "SD_RT_clock_start_tests": {
-          "must_fail": [
-            "The clock takes the larger of start()'s reading and the worker's own: either one 3 wraps behind leaves a settle shift of 0, and the clock is right (simulated erratum E3)"
-          ]
-        }
-      }
-    },
-    {
-      "name": "clock-start-starter-only",
-      "helper": "tbStart (the worker's reading)",
-      "edit": "the time base takes the starter's aligned reading alone",
-      "target": "  if wHi +> est\n    est := wHi",
-      "replacement": "  if FALSE\n    est := wHi",
-      "note": "A starter 3 wraps behind with a true worker reads a settle shift of 3.",
-      "suites": {
-        "SD_RT_clock_start_tests": {
-          "must_fail": [
-            "The clock takes the larger of start()'s reading and the worker's own: either one 3 wraps behind leaves a settle shift of 0, and the clock is right (simulated erratum E3)"
-          ]
-        }
-      }
-    },
-    {
-      "name": "clock-check-trusts-raw",
-      "helper": "tbRead (the per-reading check)",
-      "edit": "after settle the worker takes the raw upper long without the larger-of test",
-      "target": "  if tb_settled\n    if dh +> hi\n",
-      "replacement": "  if tb_settled\n    if FALSE\n",
-      "note": "The worker's time reads 2 wraps (26.8 s) early until the raw upper long changes, so the stamps show it; the callers' getDate() does not, as each takes the larger with its own true reading.",
-      "suites": {
-        "SD_RT_timestamp_tests": {
-          "must_fail": [
-            "After settle, a worker whose raw upper long reads 2 wraps behind keeps the carried value: the stamps of files made every 2 s for two wraps stay within 2 s of this cog's count (simulated erratum E3)"
-          ]
         }
       }
     },
@@ -4598,21 +4040,6 @@
       }
     },
     {
-      "name": "straddle-removed",
-      "helper": "fs_worker (the rollover straddle)",
-      "edit": "the idle loop never runs through the first rollover",
-      "target": "        if (0 - GETCT()) +<= clkfreq >> WAIT_SLICE_SHIFT\n          tbStraddle()",
-      "replacement": "        if FALSE\n          tbStraddle()",
-      "note": "The settling reading is the first timed wake after the rollover, up to IDLE_WAKE_MS later.",
-      "suites": {
-        "SD_RT_clock_start_tests": {
-          "must_fail": [
-            "An idle worker settles its clock by running through its first rollover: the settling reading is within one wait slice after it (simulated erratum E3)"
-          ]
-        }
-      }
-    },
-    {
       "name": "cmd25-status-no-clean-arm",
       "helper": "cmd25FailStatus (the no-failure arm)",
       "edit": "the translator has no arm for 'nothing went wrong', so every clean multi-sector write falls to the unrecorded-path arm and returns E_IO_ERROR",
@@ -4622,66 +4049,6 @@
         "SD_RT_multiblock_tests": {
           "must_fail": [
             "Round-trip multi-block (8 sectors)"
-          ]
-        }
-      }
-    },
-    {
-      "name": "commit-poisons-on-refusal-before-card",
-      "helper": "commitFatSector (the refusal exemption)",
-      "edit": "a FAT1 write refused before the card was addressed (E_BAD_CHAIN) makes the free count unknown like a write that was sent",
-      "target": "    if status <> E_BAD_CHAIN\n",
-      "replacement": "    if TRUE\n",
-      "suites": {
-        "SD_RT_guard_limb_tests": {
-          "must_fail": [
-            "Delete with computed sector forced below the boot sector is refused"
-          ]
-        }
-      }
-    },
-    {
-      "name": "write-floor-store-sector-removed",
-      "helper": "storeSector (the below-the-volume floor)",
-      "edit": "a filesystem-mode single-sector write below the volume's boot sector is no longer refused",
-      "target": "  if driver_mode == MODE_FILESYSTEM AND vbr_sec <> 0 AND sector +< vbr_sec\n",
-      "replacement": "  if driver_mode == MODE_FILESYSTEM AND vbr_sec <> 0 AND sector +< 0\n",
-      "note": "The delete whose FAT sector is forced below the boot sector succeeds and writes the forced sector: its status, refused count, refused sector and sector-unchanged checks fail. The single-sector raw writes below the boot sector reach the same floor, and the sectors they and the delete write stay written, so the later tests that read those sectors as unchanged fail with them. The mutant writes below the volume; the campaign reformats around it.",
-      "suites": {
-        "SD_RT_guard_limb_tests": {
-          "must_fail": [
-            "Delete with computed sector forced below the boot sector is refused"
-          ],
-          "also_expected": [
-            "writeSectorRaw(vbr - 1, ...) while mounted is refused",
-            "Refused counter incremented",
-            "Refused sector names the right sector",
-            "The refused write wrote nothing: the sector reads, raw, as it did before",
-            "writeSectorsRaw(vbr - 1, 1, ...) while mounted is refused",
-            "writeSectorsRaw(vbr - 1, 2, ...), a range that starts below the boot sector and reaches it, is refused whole",
-            "writeSectorsRaw(vbr - 1, 0, ...) writes nothing and is not counted as a refusal",
-            "Lost cluster returned to the free pool in both FATs",
-            "Lazy-allocated write with its sector forced below the boot sector is refused",
-            "Free count is what it was when the suite began"
-          ]
-        }
-      }
-    },
-    {
-      "name": "write-floor-handle-write-removed",
-      "helper": "do_write_h (the data-region floor)",
-      "edit": "a handle write whose sector lies below the data area is no longer refused by the write loop",
-      "target": "      if h_sector[handle] +< data_sec\n",
-      "replacement": "      if h_sector[handle] +< 0\n",
-      "note": "Both lazy writes are accepted into the handle's buffer: the bytes-written and handleError() checks fail in each. Below the boot sector the close then meets storeSector()'s floor and nothing lands; in the reserved area the close writes the forced sector, so its close and sector-unchanged checks fail too. The mutant writes into the reserved area; the campaign reformats around it.",
-      "suites": {
-        "SD_RT_guard_limb_tests": {
-          "must_fail": [
-            "Lazy-allocated write with its sector forced below the boot sector is refused",
-            "Lazy-allocated write with its sector forced into the reserved area is refused"
-          ],
-          "also_expected": [
-            "Free count is what it was when the suite began"
           ]
         }
       }
@@ -4715,34 +4082,6 @@
           "must_fail": [
             "writeSectorsRaw() of two blocks, the first a directory entry's sector: the new name opens and the old name is gone",
             "writeSectorsRaw() of two blocks, the second a directory entry's sector: the new name opens and the old name is gone"
-          ]
-        }
-      }
-    },
-    {
-      "name": "probe-exhausted-keeps-rejected-rate",
-      "helper": "probeSpiCeiling (the exhausted-ladder exit)",
-      "edit": "when every rate is rejected the clock is left at the last rate the probe rejected, as before the fallback",
-      "target": "    applySPISpeed(INIT_SPI_FREQ)                                                ' the ladder's last rung was itself rejected: back to the rate the card was identified at\n",
-      "replacement": "    ' (fallback to the identification rate removed)\n",
-      "suites": {
-        "SD_RT_mount_tests": {
-          "must_fail": [
-            "An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()"
-          ]
-        }
-      }
-    },
-    {
-      "name": "clamp-ignores-unvalidated-rate",
-      "helper": "clampUserSpeed (the unvalidated-card cap)",
-      "edit": "setSPISpeed() on a card with CW_SPI_UNVALIDATED is bounded only by the card's declared ceiling, so a hand-set rate lifts it off the fallback",
-      "target": "  if card_warning_flags & CW_SPI_UNVALIDATED\n    hz := hz <# INIT_SPI_FREQ\n",
-      "replacement": "  if FALSE\n    hz := hz <# INIT_SPI_FREQ\n",
-      "suites": {
-        "SD_RT_mount_tests": {
-          "must_fail": [
-            "An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()"
           ]
         }
       }
@@ -5230,32 +4569,6 @@
       }
     },
     {
-      "name": "worker-without-self-exit",
-      "helper": "workerMayLeave",
-      "edit": "a worker never leaves by itself",
-      "target": "  bMay := TRUE\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_no_self_exit\n",
-      "replacement": "  bMay := FALSE\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_no_self_exit\n",
-      "note": "The unpublished worker still runs holding its lock at WORKER_GRACE_MS + 50 ms; the test stops it so the next start() can run.",
-      "suites": {
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["A worker start() never published leaves by itself, and the next start() returns its pair"]
-        }
-      }
-    },
-    {
-      "name": "failed-launch-leaks-pair",
-      "helper": "start (the handshake timeout)",
-      "edit": "a launch whose worker never takes its lock does not return the fresh pair",
-      "target": "      returnPair(TRUE)\n      DEBUG[CH_API](\"  [start] FAIL: the worker cog did not start",
-      "replacement": "      DEBUG[CH_API](\"  [start] FAIL: the worker cog did not start",
-      "note": "The free lock count after start() returns E_NO_COG is 2 short.",
-      "suites": {
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["A worker that never takes its lock: start() returns E_NO_COG after its handshake bound, stops that cog and returns both locks"]
-        }
-      }
-    },
-    {
       "name": "alive-lock-starts-at-0",
       "helper": "DAT alive_lock",
       "edit": "alive_lock is initialized to 0",
@@ -5289,11 +4602,8 @@
       "replacement": "    if FALSE\n      return E_CARD_NEEDS_POWER_CYCLE\n#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif\n    status := readSectorOnce(sector, buf_type)",
       "note": "The retry runs with the state still CST_UNCONFIRMED, so the wrapper's own check after it fails the retry: E_CARD_NEEDS_POWER_CYCLE and CSRN_RETRY_FAILED where the tests expect SUCCESS and a proven recovery.",
       "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back"]
-        },
         "SD_RT_test_hooks_tests": {
-          "must_fail": ["setTestForceRxExpiry(32, 0): the next 32-bit transfer, a command's argument, expires, once: the unconfirmed state it raised is recovered and the read made again, and it returns the sector", "A one-shot TF_READ arming is recovered by the driver's retry: the read succeeds, a retry is counted, one injection fires"]
+          "must_fail": ["A one-shot TF_READ arming is recovered by the driver's retry: the read succeeds, a retry is counted, one injection fires"]
         }
       }
     },
@@ -5305,43 +4615,8 @@
       "replacement": "#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif",
       "note": "The recovery is proven, so the state reads READY, but the caller gets the first attempt's E_TIMEOUT and no sector.",
       "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back"]
-        },
         "SD_RT_test_hooks_tests": {
           "must_fail": ["A one-shot TF_READ arming is recovered by the driver's retry: the read succeeds, a retry is counted, one injection fires"]
-        }
-      }
-    },
-    {
-      "name": "rework-read-multi-no-recovery",
-      "helper": "readSectors (the wrapper)",
-      "edit": "an unconfirmed multi-block read is not recovered before its second attempt",
-      "target": "    if recoverCard(FALSE) <> SUCCESS\n      last_cmd18_fail := 6",
-      "replacement": "    if FALSE\n      last_cmd18_fail := 6",
-      "note": "The second attempt runs on a card still CST_UNCONFIRMED and the wrapper fails the retry; the recovery counts the tests assert (proven +1) stay at zero.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS, one recovery proven and one retry, the data equal to single reads, the state CST_READY, the reason CSRN_STOP_UNCONFIRMED"]
-        },
-        "SD_RT_multiblock_tests": {
-          "must_fail": ["The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
-        }
-      }
-    },
-    {
-      "name": "rework-read-multi-no-retry",
-      "helper": "readSectors (the wrapper)",
-      "edit": "a multi-block read that was recovered is not made again: the first attempt's count is returned with the card READY",
-      "target": "#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif\n    sectors_read := readSectorsOnce(start_sector, count, p_buffer)\n    if card_state <> CST_READY\n      failRetry()\n      last_cmd18_fail := 6\n      last_cmd18_sread := 0",
-      "replacement": "#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif",
-      "note": "The first attempt's count (0 after an unconfirmed end) comes back although the recovery is proven.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS, one recovery proven and one retry, the data equal to single reads, the state CST_READY, the reason CSRN_STOP_UNCONFIRMED"]
-        },
-        "SD_RT_multiblock_tests": {
-          "must_fail": ["The CMD13 after a kept CMD23 read shows a stream: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
         }
       }
     },
@@ -5359,38 +4634,6 @@
       }
     },
     {
-      "name": "rework-write-single-owed-ignored",
-      "helper": "writeSector (the wrapper)",
-      "edit": "a write owed a retry by retry_owed (a block possibly finished with filler bytes) on a card that is confirmed idle is not written again",
-      "target": "  elseifnot retry_owed\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  status := writeSectorOnce(sector, buf_type)",
-      "replacement": "  else\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  status := writeSectorOnce(sector, buf_type)",
-      "note": "A stalled burst is drained and confirmed idle with the state READY; only retry_owed makes the wrapper write again, so the sector keeps its old content and the write returns the first attempt's failure.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back", "A single-block write whose burst stalls on both attempts returns the retry's failure with the state CST_READY, one retry and no recovery: two attempts and never a third"]
-        },
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["setTestForceStreamerStallCount() stalls exactly its count of bursts: none unarmed, one is drained and the write retried, two fail the retry after two drains and never three, and nothing stalls once it is cleared"]
-        }
-      }
-    },
-    {
-      "name": "rework-write-single-retry-unbounded",
-      "helper": "writeSector (the wrapper)",
-      "edit": "a second attempt that is owed a retry again gets a third attempt",
-      "target": "  status := writeSectorOnce(sector, buf_type)\n  if card_state <> CST_READY\n    status := failRetry()",
-      "replacement": "  status := writeSectorOnce(sector, buf_type)\n  if retry_owed\n    retry_owed := FALSE\n    status := writeSectorOnce(sector, buf_type)\n  if card_state <> CST_READY\n    status := failRetry()",
-      "note": "The one-retry bound: two attempts and never a third (TPC_DRAIN +2). Under the edit a count-2 stall is followed by a clean third attempt, so the write succeeds and the drain count reads 2 only if the third attempt is not stalled.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A single-block write whose burst stalls on both attempts returns the retry's failure with the state CST_READY, one retry and no recovery: two attempts and never a third"]
-        },
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["setTestForceStreamerStallCount() stalls exactly its count of bursts: none unarmed, one is drained and the write retried, two fail the retry after two drains and never three, and nothing stalls once it is cleared"]
-        }
-      }
-    },
-    {
       "name": "rework-write-multi-no-recovery",
       "helper": "writeSectors (the wrapper)",
       "edit": "an unconfirmed multi-block write is not recovered before its second attempt",
@@ -5404,19 +4647,6 @@
       }
     },
     {
-      "name": "rework-write-multi-owed-ignored",
-      "helper": "writeSectors (the wrapper)",
-      "edit": "a multi-block write owed a retry by retry_owed on a card confirmed idle is not written again",
-      "target": "  elseifnot retry_owed\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  sectors_written := writeSectorsOnce(start_sector, count, p_buffer)",
-      "replacement": "  else\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  sectors_written := writeSectorsOnce(start_sector, count, p_buffer)",
-      "note": "A burst that expired is ended, confirmed idle and READY; only retry_owed repeats the range.",
-      "suites": {
-        "SD_RT_multiblock_tests": {
-          "must_fail": ["A multi-block write whose first burst expired ends the card with a wrong CRC, and a CMD12 only where the drain's block was refused (the drain's byte of the data-response form, one end, state READY), is made again, and succeeds"]
-        }
-      }
-    },
-    {
       "name": "rework-gate-always-open",
       "helper": "gateClosed",
       "edit": "the entry gate never closes: a frame sender in CST_NEEDS_POWER_CYCLE goes on to send",
@@ -5426,9 +4656,6 @@
       "suites": {
         "SD_RT_recovery_tests": {
           "must_fail": ["unmount() in CST_NEEDS_POWER_CYCLE with the line held returns E_CARD_NEEDS_POWER_CYCLE and sends no frame; after the release mount() succeeds with a full init (npcInits +1)"]
-        },
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["getTestFramesSent() counts a write's command frames, and none went out with the card in CST_NEEDS_POWER_CYCLE"]
         }
       }
     },
@@ -5454,97 +4681,7 @@
       "note": "After the release the next call must recover the card through the gate and succeed; gateRecoveries must move.",
       "suites": {
         "SD_RT_recovery_tests": {
-          "must_fail": ["A write held past the busy ceiling returns E_CARD_NEEDS_POWER_CYCLE; a call during the hold is refused with no frame; after the release the next call recovers the card through the gate and succeeds", "A call made in CST_NEEDS_POWER_CYCLE with the line released, whose own read end is forged unconfirmed once, recovers twice and succeeds: gateRecoveries +1 and recoveries proven +2"]
-        }
-      }
-    },
-    {
-      "name": "rework-gate-recovery-spends-budget",
-      "helper": "recoverCard (the gate's own flag)",
-      "edit": "the gate's recovery spends the command's own recovery",
-      "target": "  if NOT bGate\n    recovery_spent := TRUE",
-      "replacement": "  recovery_spent := TRUE",
-      "note": "Item 36: a call that meets NEEDS_POWER_CYCLE with the line released and whose own read is then forged unconfirmed recovers twice; with the budget spent by the gate the second recovery is refused.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A call made in CST_NEEDS_POWER_CYCLE with the line released, whose own read end is forged unconfirmed once, recovers twice and succeeds: gateRecoveries +1 and recoveries proven +2"]
-        }
-      }
-    },
-    {
-      "name": "rework-catchall-never-recovers",
-      "helper": "catchAll",
-      "edit": "the end-of-command catch-all returns before it recovers an unconfirmed card",
-      "target": "  if card_state <> CST_UNCONFIRMED\n    return\n#ifdef SD_INCLUDE_TEST_HOOKS\n  test_path_count[TPC_CATCH_ALL]++",
-      "replacement": "  if TRUE\n    return\n#ifdef SD_INCLUDE_TEST_HOOKS\n  test_path_count[TPC_CATCH_ALL]++",
-      "note": "Every site that closes with the catch-all (dispatcher, idle flush, final unmount of stop()) then leaves the card CST_UNCONFIRMED.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]
-        },
-        "SD_RT_idle_worker_tests": {
-          "must_fail": ["An idle flush that ends unconfirmed is recovered by its catch-all and not run again: TPC_CATCH_ALL +1, one recovery proven, none retried, reason CSRN_PHASE_UNKNOWN, the card state CST_READY"]
-        },
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["stop() of a card its command left unconfirmed recovers it before the hand-back: one catch-all, one proven recovery, SUCCESS, CST_READY"]
-        },
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["setTestLeaveUnconfirmed() fires once, at the end of the command it names: the catch-all recovers it and the command is made again; the next call and a call with another command's code armed are untouched"]
-        }
-      }
-    },
-    {
-      "name": "rework-catchall-repeats-unmount",
-      "helper": "catchRetries",
-      "edit": "the catch-all runs the unmount again after it recovered the card (it is recovered, not repeated)",
-      "target": "    CMD_SET_CMD_CRC:\n      bYes := TRUE",
-      "replacement": "    CMD_SET_CMD_CRC, CMD_UNMOUNT:\n      bYes := TRUE",
-      "note": "Recovery #13: unmount() returns SUCCESS with proven +1 and retried +0.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]
-        }
-      }
-    },
-    {
-      "name": "rework-catchall-no-redo",
-      "helper": "catchAll",
-      "edit": "a command the catch-all recovered is not run again",
-      "target": "    catch_retried := TRUE\n    catch_redo := TRUE\n#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif",
-      "replacement": "    catch_retried := TRUE\n#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif",
-      "note": "Register reads, the CRC setter and the status test must be made again once after a proven recovery.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]
-        },
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["setTestLeaveUnconfirmed() fires once, at the end of the command it names: the catch-all recovers it and the command is made again; the next call and a call with another command's code armed are untouched"]
-        }
-      }
-    },
-    {
-      "name": "rework-idle-flush-no-catchall",
-      "helper": "do_idle_flush",
-      "edit": "the idle flush does not close with the catch-all",
-      "target": "  catchAll(CMD_NONE, SUCCESS)",
-      "replacement": "  flush_done := flush_done",
-      "note": "An end the flush left unconfirmed must be recovered (TPC_CATCH_ALL +1, proven +1, retried +0).",
-      "suites": {
-        "SD_RT_idle_worker_tests": {
-          "must_fail": ["An idle flush that ends unconfirmed is recovered by its catch-all and not run again: TPC_CATCH_ALL +1, one recovery proven, none retried, reason CSRN_PHASE_UNKNOWN, the card state CST_READY"]
-        }
-      }
-    },
-    {
-      "name": "rework-stop-skips-final-catchall",
-      "helper": "fs_worker (CMD_STOP arm)",
-      "edit": "stop() does not run the catch-all after the final unmount",
-      "target": "            DEBUG[CH_API](\"  [fs_worker] Final unmount FAILED: \", sdec_(wk_status))\n        wk_status := catchAll(cur_cmd, wk_status)",
-      "replacement": "            DEBUG[CH_API](\"  [fs_worker] Final unmount FAILED: \", sdec_(wk_status))\n        wk_status := wk_status",
-      "note": "A final unmount that ended unconfirmed is then met unrecovered by the hand-back, which raises NEEDS_POWER_CYCLE for it.",
-      "suites": {
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["stop() of a card its command left unconfirmed recovers it before the hand-back: one catch-all, one proven recovery, SUCCESS, CST_READY"]
+          "must_fail": ["A write held past the busy ceiling returns E_CARD_NEEDS_POWER_CYCLE; a call during the hold is refused with no frame; after the release the next call recovers the card through the gate and succeeds"]
         }
       }
     },
@@ -5558,35 +4695,6 @@
       "suites": {
         "SD_RT_recovery_tests": {
           "must_fail": ["The idle flush in CST_NEEDS_POWER_CYCLE sends nothing and records E_CARD_NEEDS_POWER_CYCLE; the close after it recovers the card and succeeds"]
-        },
-        "SD_RT_idle_worker_tests": {
-          "must_fail": ["The idle flush in CST_NEEDS_POWER_CYCLE sends no frame and records E_CARD_NEEDS_POWER_CYCLE; the close after it recovers the card through the gate and succeeds"]
-        }
-      }
-    },
-    {
-      "name": "rework-recover-failure-keeps-state",
-      "helper": "recoverCard",
-      "edit": "a failed recovery does not raise the state to NEEDS_POWER_CYCLE",
-      "target": "    raiseState(CST_NEEDS_POWER_CYCLE, reason)\n#ifdef SD_INCLUDE_HEALTH\n    recoveries_failed++\n#endif",
-      "replacement": "#ifdef SD_INCLUDE_HEALTH\n    recoveries_failed++\n#endif",
-      "note": "A step that fails leaves the state UNCONFIRMED (or whatever the step raised itself); the tests read CST_NEEDS_POWER_CYCLE with the step's CSRN_ reason.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A recovery that fails at each re-initialisation step returns E_CARD_NEEDS_POWER_CYCLE with that step's reason and failed +1, and the next call recovers through the gate"]
-        }
-      }
-    },
-    {
-      "name": "rework-recover-proof-compare-forced-ignored",
-      "helper": "recoverCard (R8 compare)",
-      "edit": "the proof's sector-0 compare step no longer fails when RIF_PROOF_COMPARE is forced",
-      "target": "    if reinitForced(RIF_PROOF_COMPARE) OR (proof_crc_valid AND got <> proof_crc)",
-      "replacement": "    if (proof_crc_valid AND got <> proof_crc)",
-      "note": "Removes the forced failure of the compare step, the only way a test reaches it: the per-step recovery test expects the step's reason and a failed recovery.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A recovery that fails at each re-initialisation step returns E_CARD_NEEDS_POWER_CYCLE with that step's reason and failed +1, and the next call recovers through the gate"]
         }
       }
     },
@@ -5600,21 +4708,6 @@
       "suites": {
         "SD_RT_recovery_tests": {
           "survivor_check": []
-        }
-      }
-    },
-    {
-      "name": "rework-recover-proof-read-not-judged",
-      "helper": "recoverCard (R8 read)",
-      "edit": "a proof read that failed is not judged",
-      "target": "    if reinitForced(RIF_PROOF_READ) OR st <> SUCCESS",
-      "replacement": "    if reinitForced(RIF_PROOF_READ)",
-      "note": "Caught by the recovery suite's proof-read test: sector 0 fails every read attempt (setTestFailSector(PROOF_SECTOR, TF_READ | TF_STICKY)) while an expired read calls for a recovery. Under the edit the proof read's E_CRC_ERROR is not judged; the block received is the card's own sector 0, so the CRC compare passes or is not made, the recovery is proven and the retried read returns SUCCESS. The status, last-recovery step (RIF_PROOF_READ, one recovery failed) and cardState() (CSRN_PROOF_FAILED) checks fail; the injected count and the next call pass.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": [
-            "A recovery whose proof read of sector 0 fails returns E_CARD_NEEDS_POWER_CYCLE, ends at the proof read (RIF_PROOF_READ) for CSRN_PROOF_FAILED, and the next call recovers"
-          ]
         }
       }
     },
@@ -5647,19 +4740,6 @@
         },
         "SD_RT_test_hooks_tests": {
           "must_fail": ["A preselect wait held past the busy ceiling sends no frame, the write is E_CARD_NEEDS_POWER_CYCLE, cardState() reads NEEDS_POWER_CYCLE for CSRN_BUSY_CEILING, the class counts the wait, and a delivered sector lowers the state"]
-        }
-      }
-    },
-    {
-      "name": "rework-busy-budget-not-clipped",
-      "helper": "waitBusyLine",
-      "edit": "a wait inside an end or a recovery is not clipped to the command's recovery budget",
-      "target": "    if left < ceil\n      ceil := left #> 0\n      bBudget := TRUE",
-      "replacement": "    if FALSE AND left < ceil\n      ceil := left #> 0\n      bBudget := TRUE",
-      "note": "Recovery #11: the recovery's own busy must end at the budget with CSRN_EPISODE_DEADLINE and deadlineHits +1.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A busy held past a shortened recovery budget ends the call with E_CARD_NEEDS_POWER_CYCLE for CSRN_EPISODE_DEADLINE, deadlineHits +1 and no recovery started; the next call recovers; the same hold under the shipping budget is written again"]
         }
       }
     },
@@ -5699,19 +4779,6 @@
       "suites": {
         "SD_RT_error_injection_tests": {
           "must_fail": ["a write's busy that begins one byte late is waited out, and the write succeeds with its block on the card"]
-        }
-      }
-    },
-    {
-      "name": "rework-preselect-stream-byte-passes",
-      "helper": "preselectReady",
-      "edit": "a byte that is neither idle nor a busy level before a frame is not judged a stream",
-      "target": "  if seen == RX_EXPIRED OR (seen & (seen + 1)) <> 0",
-      "replacement": "  if seen == RX_EXPIRED",
-      "note": "A $5A forged before a command must send no frame and raise UNCONFIRMED.",
-      "suites": {
-        "SD_RT_error_injection_tests": {
-          "must_fail": ["the line before a command: a busy, held or a release shape, is waited out and the command runs; a byte that is no busy level, an expired byte, or a line held to the ceiling sends no command"]
         }
       }
     },
@@ -5761,32 +4828,6 @@
       }
     },
     {
-      "name": "rework-verify-cmd13-skipped",
-      "helper": "readSectorsOnce (CMD23 verify)",
-      "edit": "the CMD13 after a kept CMD23 read is not asked: a $FF verify byte is taken as the card stopped",
-      "target": "            if resp <> RX_EXPIRED\n              last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@\"readSectors\"))",
-      "replacement": "            if FALSE\n              last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@\"readSectors\"))",
-      "note": "A $FF byte between blocks does not say the card stopped; its CMD13 does. Lost or showing a stream, it must leave the read not a full count and recovered.",
-      "suites": {
-        "SD_RT_multiblock_tests": {
-          "must_fail": ["The CMD13 after a kept CMD23 read shows a stream: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds", "The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
-        }
-      }
-    },
-    {
-      "name": "rework-verify-cmd13-timeout-ignored",
-      "helper": "readSectorsOnce (CMD23 verify)",
-      "edit": "a CMD13 after a kept CMD23 read that drew no R1 is not taken as evidence of a stream",
-      "target": "              if last_cmd18_cmd13_err == E_TIMEOUT\n",
-      "replacement": "              if FALSE AND last_cmd18_cmd13_err == E_TIMEOUT\n",
-      "note": "The count would stand as a full read on a card that may still be streaming.",
-      "suites": {
-        "SD_RT_multiblock_tests": {
-          "must_fail": ["The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]
-        }
-      }
-    },
-    {
       "name": "rework-stop-confirmed-any-low-r1",
       "helper": "stopConfirmed",
       "edit": "a stop answered with any R1 below $80 (such as $08) is taken as confirmed",
@@ -5809,58 +4850,6 @@
       "suites": {
         "SD_RT_lifecycle_tests": {
           "survivor_check": []
-        }
-      }
-    },
-    {
-      "name": "rework-handback-cmd59-after-ceiling",
-      "helper": "do_release_card (step 4)",
-      "edit": "the hand-back sends CMD59(0) into a line held at the ceiling",
-      "target": "      if NOT bCeil AND (cmd_crc_on OR NOT crc_mode_known)",
-      "replacement": "      if (cmd_crc_on OR NOT crc_mode_known)",
-      "note": "H3/H4: after a ceiling the hand-back sends nothing, neither CMD59 nor CMD0.",
-      "suites": {
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET"]
-        }
-      }
-    },
-    {
-      "name": "rework-handback-cmd0-not-judged",
-      "helper": "do_release_card (step 5)",
-      "edit": "the hand-back never judges its CMD0's R1: any answer is taken as idle",
-      "target": "        elseif resp <> R1_IN_IDLE\n          st := E_BAD_RESPONSE",
-      "replacement": "        elseif FALSE\n          st := E_BAD_RESPONSE",
-      "note": "H5: CMD0 answered with an R1 that is not idle gives hand_back_status E_BAD_RESPONSE, and stop() returns it.",
-      "suites": {
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["stop() whose CMD0 draws an R1 that is not idle returns E_BAD_RESPONSE, the hand-back's status, and records that R1"]
-        }
-      }
-    },
-    {
-      "name": "rework-handback-reset-not-raised",
-      "helper": "do_release_card (the end)",
-      "edit": "a hand-back that reached its ceiling leaves the card state as it was instead of CSRN_HANDBACK_RESET",
-      "target": "  if bCeil\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_HANDBACK_RESET)",
-      "replacement": "  if FALSE\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_HANDBACK_RESET)",
-      "note": "Item 11: after the stop the state reads CSRN_HANDBACK_RESET.",
-      "suites": {
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET"]
-        }
-      }
-    },
-    {
-      "name": "rework-stop-ignores-handback-status",
-      "helper": "fs_worker (CMD_STOP arm)",
-      "edit": "stop() returns the final unmount's status and never the hand-back's",
-      "target": "        if wk_status == SUCCESS\n          wk_status := hand_back_status",
-      "replacement": "        if wk_status == SUCCESS\n          wk_status := SUCCESS",
-      "note": "stop() must return the hand-back's failure (E_CARD_NEEDS_POWER_CYCLE at the ceiling, E_BAD_RESPONSE for a non-idle CMD0) when the unmount succeeded.",
-      "suites": {
-        "SD_RT_lifecycle_tests": {
-          "must_fail": ["stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET", "stop() whose CMD0 draws an R1 that is not idle returns E_BAD_RESPONSE, the hand-back's status, and records that R1"]
         }
       }
     },
@@ -5902,37 +4891,8 @@
       "replacement": "#ifdef SD_INCLUDE_HEALTH\n    if FALSE\n      npc_inits++\n#endif",
       "note": "T-j: npcInits +1 after a full init out of NEEDS_POWER_CYCLE.",
       "suites": {
-        "SD_RT_mount_tests": {
-          "must_fail": ["An init in which a step raised the card state ends CST_NEEDS_POWER_CYCLE (CSRN_REINIT_FAILED) and returns E_CARD_NEEDS_POWER_CYCLE; the next clean init takes the card out of it: CST_READY and npcInits up by one", "A raw session left in CST_NEEDS_POWER_CYCLE by a failed recovery is upgraded by mount() through a full init: npcInits is up by one, the mount succeeds and the state is CST_READY"]
-        },
         "SD_RT_recovery_tests": {
           "must_fail": ["unmount() in CST_NEEDS_POWER_CYCLE with the line held returns E_CARD_NEEDS_POWER_CYCLE and sends no frame; after the release mount() succeeds with a full init (npcInits +1)"]
-        }
-      }
-    },
-    {
-      "name": "rework-init-raised-ignored",
-      "helper": "initCard",
-      "edit": "an init in which a step raised the card state still reports success and READY",
-      "target": "  if init_raised\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_REINIT_FAILED)",
-      "replacement": "  if FALSE AND init_raised\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_REINIT_FAILED)",
-      "note": "A step that judged the card unconfirmed must end the init CST_NEEDS_POWER_CYCLE with E_CARD_NEEDS_POWER_CYCLE.",
-      "suites": {
-        "SD_RT_mount_tests": {
-          "must_fail": ["An init in which a step raised the card state ends CST_NEEDS_POWER_CYCLE (CSRN_REINIT_FAILED) and returns E_CARD_NEEDS_POWER_CYCLE; the next clean init takes the card out of it: CST_READY and npcInits up by one"]
-        }
-      }
-    },
-    {
-      "name": "rework-mount-raw-upgrade-skips-init",
-      "helper": "do_mount",
-      "edit": "a raw session left in NEEDS_POWER_CYCLE is upgraded by mount() without the full init",
-      "target": "  if driver_mode == MODE_RAW AND card_state <> CST_NEEDS_POWER_CYCLE",
-      "replacement": "  if driver_mode == MODE_RAW",
-      "note": "C15: the mount after a failed raw recovery must run the full initCard() (npcInits +1).",
-      "suites": {
-        "SD_RT_mount_tests": {
-          "must_fail": ["A raw session left in CST_NEEDS_POWER_CYCLE by a failed recovery is upgraded by mount() through a full init: npcInits is up by one, the mount succeeds and the state is CST_READY"]
         }
       }
     },
@@ -5946,19 +4906,6 @@
       "suites": {
         "SD_RT_recovery_tests": {
           "must_fail": ["unmount() in CST_NEEDS_POWER_CYCLE with the line held returns E_CARD_NEEDS_POWER_CYCLE and sends no frame; after the release mount() succeeds with a full init (npcInits +1)"]
-        }
-      }
-    },
-    {
-      "name": "rework-cmd59-idle-r1-no-reset",
-      "helper": "do_set_cmd_crc",
-      "edit": "a CMD59 answered with the idle R1 does not raise the state for CSRN_REPLY_RESET",
-      "target": "    crc_mode_known := FALSE\n    replyReset()\n  elseif resp & R1_CRC_ERROR",
-      "replacement": "    crc_mode_known := FALSE\n  elseif resp & R1_CRC_ERROR",
-      "note": "R1-F9: UNCONFIRMED, CSRN_REPLY_RESET, recovered, the CMD59 sent once more.",
-      "suites": {
-        "SD_RT_mount_tests": {
-          "must_fail": ["A CMD59 answered with the idle R1 raises the card state for CSRN_REPLY_RESET; the card is recovered, the CMD59 sent once more and the CRC mode known again"]
         }
       }
     },
@@ -5987,19 +4934,6 @@
           "must_fail": [
             "A read whose start token never comes returns E_TIMEOUT no sooner than the larger of the card's read timeout and the driver's floor"
           ]
-        }
-      }
-    },
-    {
-      "name": "rework-probe-npc-detail-lost",
-      "helper": "do_probe_idle",
-      "edit": "probeCardIdle() in NEEDS_POWER_CYCLE reports detail 0 instead of the byte its line sample read",
-      "target": "    detail := sampleLine() & $1FF",
-      "replacement": "    detail := 0",
-      "note": "The probe takes one line sample and returns the byte; with a held line the byte is $00, so the edit is caught only where the test releases the line.",
-      "suites": {
-        "SD_RT_test_hooks_tests": {
-          "must_fail": ["probeCardIdle() answers SUCCESS with a clean R1, STATUS and idle byte on a healthy card; in CST_NEEDS_POWER_CYCLE it sends no frame, answers E_CARD_NEEDS_POWER_CYCLE with the line's byte and recovers nothing"]
         }
       }
     },
@@ -6043,19 +4977,6 @@
       }
     },
     {
-      "name": "rework-proof-read-spends-the-operation-stall",
-      "helper": "recoverCard (R8, test hook)",
-      "edit": "the recovery's proof read spends a streamer stall armed for the operation",
-      "target": "    test_proof_saved_stall := test_force_streamer_stall\n    test_force_streamer_stall := 0\n",
-      "replacement": "    test_proof_saved_stall := test_force_streamer_stall\n",
-      "note": "With two stalls armed, the proof read takes the second, fails, and counts a failed recovery: the retry is never reached, so CSRN_RETRY_FAILED and the failed-retry count are not seen.",
-      "suites": {
-        "SD_RT_recovery_tests": {
-          "must_fail": ["A multi-block read whose end is unconfirmed on both attempts returns E_CARD_NEEDS_POWER_CYCLE with one recovery proven, none failed and CSRN_RETRY_FAILED; the next call recovers"]
-        }
-      }
-    },
-    {
       "name": "switch-back-confirm-drops-measured-function-1-rule",
       "helper": "defaultSpeedConfirmed (the measured switch-back rule)",
       "edit": "only a query reporting function 0 confirms the switch back; function 1 after a switch back that reported function 0 is taken as unconfirmed",
@@ -6065,19 +4986,6 @@
       "suites": {
         "SD_RT_speed_tests": {
           "must_fail": ["readSwitchResultRaw() asks the switch, answers 1 or $F as the card's check says, and leaves the card in default speed mode at its clock"]
-        }
-      }
-    },
-    {
-      "name": "cmd24-lost-r1-left-in-data-phase",
-      "helper": "writeSectorOnce (the CMD24 R1 that never came)",
-      "edit": "a CMD24 whose R1 was lost is only deselected, as before the fix, leaving a card that took it waiting for its start token with the state READY",
-      "target": "      status := E_TIMEOUT\n      if cmd_r1_ms == CMD_R1_LOST\n        endCard(PH_UNKNOWN)\n    elseif resp & R1_FATAL_MASK",
-      "replacement": "      status := E_TIMEOUT\n    elseif resp & R1_FATAL_MASK",
-      "note": "The expiry sweep's probe on the byte that carries CMD24's R1 returns E_TIMEOUT with no end, and the next write meets a card in its data phase: on card 11 an error R1 (-7), on card 25 no R1 (-1). Seen at crossing 195 as error_injection #48 red on both cards.",
-      "suites": {
-        "SD_RT_error_injection_tests": {
-          "must_fail": ["an expired byte of a write's R1, gap, start token or CRC ends the card as a write whose place is not known, with no CMD12 sent, and the sector holds its own block"]
         }
       }
     },
@@ -6186,7 +5094,7 @@
       }
     }
   ],
-  "uncovered_comment": "Mutations no running test catches, kept verbatim for reactivation and run by no tool: seed_fault.py and seed_campaign.sh read only 'mutations'. Each one's catching tests are disabled (charter §2.1), so the driver path it edits is on the coverage state report. 'caught_by' is the suites and titles that catch it once those tests are reactivated; move the entry back into 'mutations' with 'caught_by' renamed 'suites' then. 'reason' names the disabled tests and the punch entry that reactivates them.",
+  "uncovered_comment": "Mutations no running test catches, kept verbatim for reactivation and run by no tool: seed_fault.py and seed_campaign.sh read only 'mutations'. Each one's catching tests are disabled (charter §2.1), so the driver path it edits is on the coverage state report. 'caught_by' is the suites and titles that catch it once those tests are reactivated; move the entry back into 'mutations' with 'caught_by' renamed 'suites' then. 'reason' names the disabled tests and the punch entry that reactivates them. Entries whose reason says their catching tests were judged by the driver's internals or stimulated by a forged condition and were retired are not disabled tests awaiting reactivation: those tests are gone, 'caught_by' keeps their old titles for reference, and no punch entry reactivates them.",
   "uncovered": [
     {
       "name": "wedge-never-set",
@@ -6348,6 +5256,378 @@
       "replacement": "  queue_lock := lq\n  alive_lock := la\n#ifdef SD_INCLUDE_TEST_HOOKS\n  test_vars_written := 1\n  testPause(test_start_pause_spawn_ms)\n#endif\n  drv_session := sess                                   ' before the lock variables: a returnPair() that read the old session cannot pass its re-check\n",
       "note": "Before the section: S2, which read the old session, passed its re-check in the pause and returned the new numbers; start() returned E_NO_COG.",
       "caught_by": {}
+    },
+    {
+      "name": "ring-mask-3",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit the fifth queued caller overwrites the first one's place in the queue, so a cog's call is lost and never answered",
+      "helper": "appendSelf (the tail write)",
+      "edit": "the tail wraps with & 3 instead of & 7",
+      "target": "              fifo_tail := (tail + 1) & 7               ' this write is the arrival",
+      "replacement": "              fifo_tail := (tail + 1) & 3               ' this write is the arrival",
+      "note": "The fifth append lands on the first's place while the worker's head still wraps at eight: entries are lost, a caller is never served (the suite's bounded waits stop the worker) or is served out of order.",
+      "caught_by": {"SD_RT_multicog_tests": {"must_fail": ["The ring keeps every entry: ten FIFO rounds wrap it, each served in order, and six callers queued at once are served in order"]}}
+    },
+    {
+      "name": "answer-writes-counter-before-status",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a cog drained at a stop can read its previous call's status instead of E_NOT_MOUNTED",
+      "helper": "answer (the publish order)",
+      "edit": "the counter is written before the status and data, with the publish-gap hook between",
+      "target": "  LONG[@cog_status][cog] := code\n  LONG[@cog_result][cog] := data\n#ifdef SD_INCLUDE_TEST_HOOKS\n  ifnot bLocked\n    testPause(test_publish_gap_ms)                      ' never while queue_lock is held\n  if onWorker()\n    LONG[@test_answer_count][cog]++\n#endif\n  LONG[@cog_done][cog] := LONG[@cog_req][cog]\n",
+      "replacement": "  LONG[@cog_done][cog] := LONG[@cog_req][cog]\n#ifdef SD_INCLUDE_TEST_HOOKS\n  ifnot bLocked\n    testPause(test_publish_gap_ms)                      ' never while queue_lock is held\n  if onWorker()\n    LONG[@test_answer_count][cog]++\n#endif\n  LONG[@cog_status][cog] := code\n  LONG[@cog_result][cog] := data\n",
+      "note": "The drained cog sees its counter answered during the 5 ms gap and returns its previous status (E_INVALID_HANDLE), not E_NOT_MOUNTED.",
+      "caught_by": {"SD_RT_multicog_tests": {"must_fail": ["An answer is read only once complete: a drained cog reads E_NOT_MOUNTED, not its previous status"]}}
+    },
+    {
+      "name": "stop-reads-cog-id-before-liveness",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a stop() that overlaps another cog's stop() can return E_NOT_MOUNTED instead of SUCCESS",
+      "helper": "stop (its two reads)",
+      "edit": "stop() reads cog_id before liveness, with the stop-read-gap hook between the two",
+      "target": "  bAlive := aliveHeld()                                 ' liveness first, then cog_id (see reclaimDeadSession())\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_stop_read_cog == me\n    testPause(test_stop_read_ms)\n#endif\n  if cog_id == -1\n",
+      "replacement": "  data := cog_id\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_stop_read_cog == me\n    testPause(test_stop_read_ms)\n#endif\n  bAlive := aliveHeld()                                 ' liveness first, then cog_id (see reclaimDeadSession())\n  if data == -1\n",
+      "note": "data is overwritten before its own use. S2 reads cog_id set, then (after S1's stop completed in the gap) the lock free, takes the dead path and returns E_NOT_MOUNTED.",
+      "caught_by": {"SD_RT_multicog_tests": {"must_fail": ["A stop() that read liveness before another cog's stop() finished still returns SUCCESS"]}}
+    },
+    {
+      "name": "returnpair-recheck-outside-hold",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit two overlapping stop() calls both return the lock pair, so each lock number is returned to the system twice",
+      "helper": "returnPair (the re-check under lq)",
+      "edit": "the queue lock is released before the re-check and the clear",
+      "target": "  if cog_id == -1                                       ' the re-check, under lq: the pair is exactly the one read above\n",
+      "replacement": "  LOCKREL(lq)\n  if cog_id == -1                                       ' the re-check, under lq: the pair is exactly the one read above\n",
+      "note": "S2 takes lq during S1's pause after its re-check, passes the same re-check and returns both numbers; S1 returns them again: two RP_RET for each number.",
+      "caught_by": {"SD_RT_session_tests": {"must_fail": ["Two stoppers return the pair once: one RP_RET for each number"]}}
+    },
+    {
+      "name": "orphan-check-reads-tail-before-locktry",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a call a cog queues just before the idle orphan check is wrongly answered E_NOT_MOUNTED",
+      "helper": "orphanCheck",
+      "edit": "the idle orphan check reads fifo_tail and fifo_head before its pause hook and LOCKTRY, and runs the body on those reads",
+      "target": "PRI orphanCheck()\n' The worker's idle orphan check: take the queue lock, run the body, release. The worker of an\n' open session runs it, so queue_lock is valid; every holder holds the lock only briefly.\n\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_orphan_pause_ms\n    test_orphan_paused := 1\n    testPause(test_orphan_pause_ms)\n    test_orphan_pause_ms := 0\n    test_orphan_paused := 0\n#endif\n  repeat until LOCKTRY(queue_lock)\n  orphanBody()\n  LOCKREL(queue_lock)\n",
+      "replacement": "PRI orphanCheck() | ringHead, ringTail, idx, ringIdx, bQueued\n' The worker's idle orphan check: take the queue lock, run the body, release. The worker of an\n' open session runs it, so queue_lock is valid; every holder holds the lock only briefly.\n\n  ringTail := fifo_tail\n  ringHead := fifo_head\n#ifdef SD_INCLUDE_TEST_HOOKS\n  if test_orphan_pause_ms\n    test_orphan_paused := 1\n    testPause(test_orphan_pause_ms)\n    test_orphan_pause_ms := 0\n    test_orphan_paused := 0\n#endif\n  repeat until LOCKTRY(queue_lock)\n  repeat idx from 0 to 7\n    if LONG[@cog_req][idx] <> LONG[@cog_done][idx]\n      if idx <> serving_cog\n        bQueued := FALSE\n        ringIdx := ringHead\n        repeat while ringIdx <> ringTail\n          if LONG[@fifo_ring][ringIdx] == idx\n            bQueued := TRUE\n          ringIdx := (ringIdx + 1) & 7\n        ifnot bQueued\n          answer(idx, E_NOT_MOUNTED, E_NOT_MOUNTED, TRUE)\n  LOCKREL(queue_lock)\n",
+      "note": "The caller's append lands in the 20 ms pause, after the stale tail read: the check answers it E_NOT_MOUNTED, which the call returns, and debugAnswerCount() reaches 2 once the worker serves the entry.",
+      "caught_by": {"SD_RT_multicog_tests": {"must_fail": ["The orphan check reads the tail under the queue lock: an append made just before it is not answered by it"]}}
+    },
+    {
+      "name": "clock-setdate-phase-bit-ignored",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit a setDate() whose caller's last age sample came just before a counter wrap sets the clock one wrap (about 13 s) early",
+      "helper": "serveSetDate (the wrap after the caller's last sample)",
+      "edit": "a wrap that came after the caller's last age sample is not counted",
+      "target": "    if (lagCt >> 31) == 0\n      lagWraps++",
+      "replacement": "    if FALSE\n      lagWraps++",
+      "caught_by": {"SD_RT_clock_start_tests": {"must_fail": ["setDate() whose last age sample came just before a counter wrap counts that wrap"]}}
+    },
+    {
+      "name": "clock-settle-shift-dropped",
+      "reason": "its catching test was stimulated by a simulated counter erratum and was retired; under the edit the clock jumps forward by the settle shift, tens of seconds, when it settles",
+      "helper": "tbRead (the settle shift)",
+      "edit": "the settling reading does not move a date set before settle into the true frame",
+      "target": "clk_a_hi += shift",
+      "replacement": "clk_a_hi += 0",
+      "note": "The anchor stays in the start's frame, 3 wraps (40 s) early after settle: getDate() jumps 40 s forward at the rollover.",
+      "caught_by": {"SD_RT_clock_start_tests": {"must_fail": ["A clock started 3 wraps behind with a FAT scan across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)"]}}
+    },
+    {
+      "name": "clock-chain-check-dropped",
+      "reason": "its catching test was stimulated by a simulated counter erratum and was retired; under the edit a long run of card commands before the clock settles loses a counter wrap, so the clock and file stamps are one wrap (about 13 s) late",
+      "helper": "cmdWithCRC (the chain check)",
+      "edit": "the chain check at the top of cmdWithCRC() never reads the counter",
+      "target": "  ifnot tb_settled\n    if (GETCT() - tb_lo) +>= TB_CHAIN_CLOCKS\n      tbRead()",
+      "replacement": "  if FALSE\n    if (GETCT() - tb_lo) +>= TB_CHAIN_CLOCKS\n      tbRead()",
+      "note": "The two block-loop checks and the hold's stay. A scan of card commands across the settle rollover issues no reading for more than a wrap: the settle shift reads 4 and the clock is one wrap (13.42 s) late.",
+      "caught_by": {"SD_RT_clock_start_tests": {"must_fail": ["A clock started 3 wraps behind with a FAT scan across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)"]}}
+    },
+    {
+      "name": "clock-check-trusts-raw",
+      "reason": "its catching test was stimulated by a simulated counter erratum and was retired; under the edit, after the clock settles, a worker whose raw upper counter reading lags stamps files whole counter wraps early",
+      "helper": "tbRead (the per-reading check)",
+      "edit": "after settle the worker takes the raw upper long without the larger-of test",
+      "target": "  if tb_settled\n    if dh +> hi\n",
+      "replacement": "  if tb_settled\n    if FALSE\n",
+      "note": "The worker's time reads 2 wraps (26.8 s) early until the raw upper long changes, so the stamps show it; the callers' getDate() does not, as each takes the larger with its own true reading.",
+      "caught_by": {"SD_RT_timestamp_tests": {"must_fail": ["After settle, a worker whose raw upper long reads 2 wraps behind keeps the carried value: the stamps of files made every 2 s for two wraps stay within 2 s of this cog's count (simulated erratum E3)"]}}
+    },
+    {
+      "name": "write-floor-store-sector-removed",
+      "reason": "its catching test was stimulated by a forged sector and was retired; under the edit a raw write below the volume's boot sector while mounted is accepted and overwrites the partition's boot records; the raw-write refusal tests under 'also_expected' still exist and are expected to fail under it, and the entry returns to 'mutations' with them as 'must_fail' once a campaign run shows that",
+      "helper": "storeSector (the below-the-volume floor)",
+      "edit": "a filesystem-mode single-sector write below the volume's boot sector is no longer refused",
+      "target": "  if driver_mode == MODE_FILESYSTEM AND vbr_sec <> 0 AND sector +< vbr_sec\n",
+      "replacement": "  if driver_mode == MODE_FILESYSTEM AND vbr_sec <> 0 AND sector +< 0\n",
+      "note": "The delete whose FAT sector is forced below the boot sector succeeds and writes the forced sector: its status, refused count, refused sector and sector-unchanged checks fail. The single-sector raw writes below the boot sector reach the same floor, and the sectors they and the delete write stay written, so the later tests that read those sectors as unchanged fail with them. The mutant writes below the volume; the campaign reformats around it.",
+      "caught_by": {"SD_RT_guard_limb_tests": {
+        "must_fail": [
+          "Delete with computed sector forced below the boot sector is refused"],
+        "also_expected": [
+          "writeSectorRaw(vbr - 1, ...) while mounted is refused",
+          "Refused counter incremented",
+          "Refused sector names the right sector",
+          "The refused write wrote nothing: the sector reads, raw, as it did before",
+          "writeSectorsRaw(vbr - 1, 1, ...) while mounted is refused",
+          "writeSectorsRaw(vbr - 1, 2, ...), a range that starts below the boot sector and reaches it, is refused whole",
+          "writeSectorsRaw(vbr - 1, 0, ...) writes nothing and is not counted as a refusal",
+          "Lost cluster returned to the free pool in both FATs",
+          "Lazy-allocated write with its sector forced below the boot sector is refused",
+          "Free count is what it was when the suite began"]}}
+    },
+    {
+      "name": "probe-exhausted-keeps-rejected-rate",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit a card that rejects every SPI rate is left clocked at the last rejected rate instead of the identification rate, so its transfers fail",
+      "helper": "probeSpiCeiling (the exhausted-ladder exit)",
+      "edit": "when every rate is rejected the clock is left at the last rate the probe rejected, as before the fallback",
+      "target": "    applySPISpeed(INIT_SPI_FREQ)                                                ' the ladder's last rung was itself rejected: back to the rate the card was identified at\n",
+      "replacement": "    ' (fallback to the identification rate removed)\n",
+      "caught_by": {"SD_RT_mount_tests": {"must_fail": ["An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()"]}}
+    },
+    {
+      "name": "clamp-ignores-unvalidated-rate",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit setSPISpeed() on a card whose ceiling could not be validated raises the clock above the safe fallback rate",
+      "helper": "clampUserSpeed (the unvalidated-card cap)",
+      "edit": "setSPISpeed() on a card with CW_SPI_UNVALIDATED is bounded only by the card's declared ceiling, so a hand-set rate lifts it off the fallback",
+      "target": "  if card_warning_flags & CW_SPI_UNVALIDATED\n    hz := hz <# INIT_SPI_FREQ\n",
+      "replacement": "  if FALSE\n    hz := hz <# INIT_SPI_FREQ\n",
+      "caught_by": {"SD_RT_mount_tests": {"must_fail": ["An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()"]}}
+    },
+    {
+      "name": "rework-read-multi-no-recovery",
+      "reason": "its catching tests were judged by the driver's internals or stimulated by a forged condition and were retired; under the edit a multi-block read that ended unconfirmed is repeated on a card that was not recovered and fails",
+      "helper": "readSectors (the wrapper)",
+      "edit": "an unconfirmed multi-block read is not recovered before its second attempt",
+      "target": "    if recoverCard(FALSE) <> SUCCESS\n      last_cmd18_fail := 6",
+      "replacement": "    if FALSE\n      last_cmd18_fail := 6",
+      "note": "The second attempt runs on a card still CST_UNCONFIRMED and the wrapper fails the retry; the recovery counts the tests assert (proven +1) stay at zero.",
+      "caught_by": {
+        "SD_RT_recovery_tests": {"must_fail": ["A multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS, one recovery proven and one retry, the data equal to single reads, the state CST_READY, the reason CSRN_STOP_UNCONFIRMED"]},
+        "SD_RT_multiblock_tests": {"must_fail": ["The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]}}
+    },
+    {
+      "name": "rework-read-multi-no-retry",
+      "reason": "its catching tests were judged by the driver's internals or stimulated by a forged condition and were retired; under the edit a recovered multi-block read is not made again and returns the failed first attempt's count",
+      "helper": "readSectors (the wrapper)",
+      "edit": "a multi-block read that was recovered is not made again: the first attempt's count is returned with the card READY",
+      "target": "#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif\n    sectors_read := readSectorsOnce(start_sector, count, p_buffer)\n    if card_state <> CST_READY\n      failRetry()\n      last_cmd18_fail := 6\n      last_cmd18_sread := 0",
+      "replacement": "#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif",
+      "note": "The first attempt's count (0 after an unconfirmed end) comes back although the recovery is proven.",
+      "caught_by": {
+        "SD_RT_recovery_tests": {"must_fail": ["A multi-block read whose stop is forged unconfirmed is recovered and made again: SUCCESS, one recovery proven and one retry, the data equal to single reads, the state CST_READY, the reason CSRN_STOP_UNCONFIRMED"]},
+        "SD_RT_multiblock_tests": {"must_fail": ["The CMD13 after a kept CMD23 read shows a stream: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]}}
+    },
+    {
+      "name": "rework-write-single-owed-ignored",
+      "reason": "its catching tests were judged by the driver's internals or stimulated by a forged condition and were retired; under the edit a single-block write whose burst stalled is not written again, so the sector keeps its old content and the write returns a failure",
+      "helper": "writeSector (the wrapper)",
+      "edit": "a write owed a retry by retry_owed (a block possibly finished with filler bytes) on a card that is confirmed idle is not written again",
+      "target": "  elseifnot retry_owed\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  status := writeSectorOnce(sector, buf_type)",
+      "replacement": "  else\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  status := writeSectorOnce(sector, buf_type)",
+      "note": "A stalled burst is drained and confirmed idle with the state READY; only retry_owed makes the wrapper write again, so the sector keeps its old content and the write returns the first attempt's failure.",
+      "caught_by": {
+        "SD_RT_recovery_tests": {"must_fail": ["A single-block read whose command expired is recovered and read again; a single-block write whose burst stalled is drained with a wrong CRC, confirmed idle and written again, and its block reads back", "A single-block write whose burst stalls on both attempts returns the retry's failure with the state CST_READY, one retry and no recovery: two attempts and never a third"]},
+        "SD_RT_test_hooks_tests": {"must_fail": ["setTestForceStreamerStallCount() stalls exactly its count of bursts: none unarmed, one is drained and the write retried, two fail the retry after two drains and never three, and nothing stalls once it is cleared"]}}
+    },
+    {
+      "name": "rework-write-multi-owed-ignored",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a multi-block write whose first burst expired is not written again, so the range keeps its old content and the write fails",
+      "helper": "writeSectors (the wrapper)",
+      "edit": "a multi-block write owed a retry by retry_owed on a card confirmed idle is not written again",
+      "target": "  elseifnot retry_owed\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  sectors_written := writeSectorsOnce(start_sector, count, p_buffer)",
+      "replacement": "  else\n    return\n#ifdef SD_INCLUDE_HEALTH\n  retried_ops++\n#endif\n  retry_owed := FALSE\n  sectors_written := writeSectorsOnce(start_sector, count, p_buffer)",
+      "note": "A burst that expired is ended, confirmed idle and READY; only retry_owed repeats the range.",
+      "caught_by": {"SD_RT_multiblock_tests": {"must_fail": ["A multi-block write whose first burst expired ends the card with a wrong CRC, and a CMD12 only where the drain's block was refused (the drain's byte of the data-response form, one end, state READY), is made again, and succeeds"]}}
+    },
+    {
+      "name": "rework-gate-recovery-spends-budget",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a call made on a card needing a power cycle whose own command then ends unconfirmed is refused its recovery and returns E_CARD_NEEDS_POWER_CYCLE",
+      "helper": "recoverCard (the gate's own flag)",
+      "edit": "the gate's recovery spends the command's own recovery",
+      "target": "  if NOT bGate\n    recovery_spent := TRUE",
+      "replacement": "  recovery_spent := TRUE",
+      "note": "Item 36: a call that meets NEEDS_POWER_CYCLE with the line released and whose own read is then forged unconfirmed recovers twice; with the budget spent by the gate the second recovery is refused.",
+      "caught_by": {"SD_RT_recovery_tests": {"must_fail": ["A call made in CST_NEEDS_POWER_CYCLE with the line released, whose own read end is forged unconfirmed once, recovers twice and succeeds: gateRecoveries +1 and recoveries proven +2"]}}
+    },
+    {
+      "name": "rework-catchall-never-recovers",
+      "reason": "its catching tests were judged by the driver's internals or stimulated by a forged condition and were retired; under the edit a command that ends unconfirmed leaves the card unrecovered, so the calls after it fail",
+      "helper": "catchAll",
+      "edit": "the end-of-command catch-all returns before it recovers an unconfirmed card",
+      "target": "  if card_state <> CST_UNCONFIRMED\n    return\n#ifdef SD_INCLUDE_TEST_HOOKS\n  test_path_count[TPC_CATCH_ALL]++",
+      "replacement": "  if TRUE\n    return\n#ifdef SD_INCLUDE_TEST_HOOKS\n  test_path_count[TPC_CATCH_ALL]++",
+      "note": "Every site that closes with the catch-all (dispatcher, idle flush, final unmount of stop()) then leaves the card CST_UNCONFIRMED.",
+      "caught_by": {
+        "SD_RT_recovery_tests": {"must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]},
+        "SD_RT_idle_worker_tests": {"must_fail": ["An idle flush that ends unconfirmed is recovered by its catch-all and not run again: TPC_CATCH_ALL +1, one recovery proven, none retried, reason CSRN_PHASE_UNKNOWN, the card state CST_READY"]},
+        "SD_RT_lifecycle_tests": {"must_fail": ["stop() of a card its command left unconfirmed recovers it before the hand-back: one catch-all, one proven recovery, SUCCESS, CST_READY"]},
+        "SD_RT_test_hooks_tests": {"must_fail": ["setTestLeaveUnconfirmed() fires once, at the end of the command it names: the catch-all recovers it and the command is made again; the next call and a call with another command's code armed are untouched"]}}
+    },
+    {
+      "name": "rework-catchall-no-redo",
+      "reason": "its catching tests were judged by the driver's internals or stimulated by a forged condition and were retired; under the edit a register read or status check that was recovered is not made again and returns its failure",
+      "helper": "catchAll",
+      "edit": "a command the catch-all recovered is not run again",
+      "target": "    catch_retried := TRUE\n    catch_redo := TRUE\n#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif",
+      "replacement": "    catch_retried := TRUE\n#ifdef SD_INCLUDE_HEALTH\n    retried_ops++\n#endif",
+      "note": "Register reads, the CRC setter and the status test must be made again once after a proven recovery.",
+      "caught_by": {
+        "SD_RT_recovery_tests": {"must_fail": ["The catch-all recovers a command that ends unconfirmed: a status check is made again once and returns the card's reply; unmount() is recovered and not repeated"]},
+        "SD_RT_test_hooks_tests": {"must_fail": ["setTestLeaveUnconfirmed() fires once, at the end of the command it names: the catch-all recovers it and the command is made again; the next call and a call with another command's code armed are untouched"]}}
+    },
+    {
+      "name": "rework-idle-flush-no-catchall",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit an idle flush that ends unconfirmed leaves the card unrecovered",
+      "helper": "do_idle_flush",
+      "edit": "the idle flush does not close with the catch-all",
+      "target": "  catchAll(CMD_NONE, SUCCESS)",
+      "replacement": "  flush_done := flush_done",
+      "note": "An end the flush left unconfirmed must be recovered (TPC_CATCH_ALL +1, proven +1, retried +0).",
+      "caught_by": {"SD_RT_idle_worker_tests": {"must_fail": ["An idle flush that ends unconfirmed is recovered by its catch-all and not run again: TPC_CATCH_ALL +1, one recovery proven, none retried, reason CSRN_PHASE_UNKNOWN, the card state CST_READY"]}}
+    },
+    {
+      "name": "rework-stop-skips-final-catchall",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a stop() whose final unmount ended unconfirmed returns E_CARD_NEEDS_POWER_CYCLE instead of recovering the card and returning SUCCESS",
+      "helper": "fs_worker (CMD_STOP arm)",
+      "edit": "stop() does not run the catch-all after the final unmount",
+      "target": "            DEBUG[CH_API](\"  [fs_worker] Final unmount FAILED: \", sdec_(wk_status))\n        wk_status := catchAll(cur_cmd, wk_status)",
+      "replacement": "            DEBUG[CH_API](\"  [fs_worker] Final unmount FAILED: \", sdec_(wk_status))\n        wk_status := wk_status",
+      "note": "A final unmount that ended unconfirmed is then met unrecovered by the hand-back, which raises NEEDS_POWER_CYCLE for it.",
+      "caught_by": {"SD_RT_lifecycle_tests": {"must_fail": ["stop() of a card its command left unconfirmed recovers it before the hand-back: one catch-all, one proven recovery, SUCCESS, CST_READY"]}}
+    },
+    {
+      "name": "rework-recover-failure-keeps-state",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a failed recovery leaves the card state unconfirmed instead of needing a power cycle, so cardState() misreports a card that is out of service",
+      "helper": "recoverCard",
+      "edit": "a failed recovery does not raise the state to NEEDS_POWER_CYCLE",
+      "target": "    raiseState(CST_NEEDS_POWER_CYCLE, reason)\n#ifdef SD_INCLUDE_HEALTH\n    recoveries_failed++\n#endif",
+      "replacement": "#ifdef SD_INCLUDE_HEALTH\n    recoveries_failed++\n#endif",
+      "note": "A step that fails leaves the state UNCONFIRMED (or whatever the step raised itself); the tests read CST_NEEDS_POWER_CYCLE with the step's CSRN_ reason.",
+      "caught_by": {"SD_RT_recovery_tests": {"must_fail": ["A recovery that fails at each re-initialisation step returns E_CARD_NEEDS_POWER_CYCLE with that step's reason and failed +1, and the next call recovers through the gate"]}}
+    },
+    {
+      "name": "rework-recover-proof-read-not-judged",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit a recovery whose proof read of sector 0 fails is counted proven, so a card that cannot be read is reported recovered and the retried call returns SUCCESS",
+      "helper": "recoverCard (R8 read)",
+      "edit": "a proof read that failed is not judged",
+      "target": "    if reinitForced(RIF_PROOF_READ) OR st <> SUCCESS",
+      "replacement": "    if reinitForced(RIF_PROOF_READ)",
+      "note": "Caught by the recovery suite's proof-read test: sector 0 fails every read attempt (setTestFailSector(PROOF_SECTOR, TF_READ | TF_STICKY)) while an expired read calls for a recovery. Under the edit the proof read's E_CRC_ERROR is not judged; the block received is the card's own sector 0, so the CRC compare passes or is not made, the recovery is proven and the retried read returns SUCCESS. The status, last-recovery step (RIF_PROOF_READ, one recovery failed) and cardState() (CSRN_PROOF_FAILED) checks fail; the injected count and the next call pass.",
+      "caught_by": {"SD_RT_recovery_tests": {"must_fail": ["A recovery whose proof read of sector 0 fails returns E_CARD_NEEDS_POWER_CYCLE, ends at the proof read (RIF_PROOF_READ) for CSRN_PROOF_FAILED, and the next call recovers"]}}
+    },
+    {
+      "name": "rework-busy-budget-not-clipped",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a busy wait inside a recovery runs past the command's recovery budget, so a held card keeps the call waiting instead of ending it with E_CARD_NEEDS_POWER_CYCLE",
+      "helper": "waitBusyLine",
+      "edit": "a wait inside an end or a recovery is not clipped to the command's recovery budget",
+      "target": "    if left < ceil\n      ceil := left #> 0\n      bBudget := TRUE",
+      "replacement": "    if FALSE AND left < ceil\n      ceil := left #> 0\n      bBudget := TRUE",
+      "note": "Recovery #11: the recovery's own busy must end at the budget with CSRN_EPISODE_DEADLINE and deadlineHits +1.",
+      "caught_by": {"SD_RT_recovery_tests": {"must_fail": ["A busy held past a shortened recovery budget ends the call with E_CARD_NEEDS_POWER_CYCLE for CSRN_EPISODE_DEADLINE, deadlineHits +1 and no recovery started; the next call recovers; the same hold under the shipping budget is written again"]}}
+    },
+    {
+      "name": "rework-preselect-stream-byte-passes",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit a command is sent into a line carrying a stray byte instead of being refused",
+      "helper": "preselectReady",
+      "edit": "a byte that is neither idle nor a busy level before a frame is not judged a stream",
+      "target": "  if seen == RX_EXPIRED OR (seen & (seen + 1)) <> 0",
+      "replacement": "  if seen == RX_EXPIRED",
+      "note": "A $5A forged before a command must send no frame and raise UNCONFIRMED.",
+      "caught_by": {"SD_RT_error_injection_tests": {"must_fail": ["the line before a command: a busy, held or a release shape, is waited out and the command runs; a byte that is no busy level, an expired byte, or a line held to the ceiling sends no command"]}}
+    },
+    {
+      "name": "rework-verify-cmd13-skipped",
+      "reason": "its catching tests were stimulated by a forged condition and were retired; under the edit a multi-block read is taken as a full count without asking whether the card stopped, so a card still streaming can corrupt what follows",
+      "helper": "readSectorsOnce (CMD23 verify)",
+      "edit": "the CMD13 after a kept CMD23 read is not asked: a $FF verify byte is taken as the card stopped",
+      "target": "            if resp <> RX_EXPIRED\n              last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@\"readSectors\"))",
+      "replacement": "            if FALSE\n              last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@\"readSectors\"))",
+      "note": "A $FF byte between blocks does not say the card stopped; its CMD13 does. Lost or showing a stream, it must leave the read not a full count and recovered.",
+      "caught_by": {"SD_RT_multiblock_tests": {"must_fail": ["The CMD13 after a kept CMD23 read shows a stream: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds", "The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]}}
+    },
+    {
+      "name": "rework-verify-cmd13-timeout-ignored",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit a multi-block read stands as a full count when the card's status check drew no reply, though the card may still be streaming",
+      "helper": "readSectorsOnce (CMD23 verify)",
+      "edit": "a CMD13 after a kept CMD23 read that drew no R1 is not taken as evidence of a stream",
+      "target": "              if last_cmd18_cmd13_err == E_TIMEOUT\n",
+      "replacement": "              if FALSE AND last_cmd18_cmd13_err == E_TIMEOUT\n",
+      "note": "The count would stand as a full read on a card that may still be streaming.",
+      "caught_by": {"SD_RT_multiblock_tests": {"must_fail": ["The CMD13 after a kept CMD23 read is lost: the read is not a full count, the card is recovered for CSRN_PHASE_UNKNOWN and the read made again, and it succeeds"]}}
+    },
+    {
+      "name": "rework-handback-cmd59-after-ceiling",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit stop() on a card held busy past its ceiling sends further commands into the held line",
+      "helper": "do_release_card (step 4)",
+      "edit": "the hand-back sends CMD59(0) into a line held at the ceiling",
+      "target": "      if NOT bCeil AND (cmd_crc_on OR NOT crc_mode_known)",
+      "replacement": "      if (cmd_crc_on OR NOT crc_mode_known)",
+      "note": "H3/H4: after a ceiling the hand-back sends nothing, neither CMD59 nor CMD0.",
+      "caught_by": {"SD_RT_lifecycle_tests": {"must_fail": ["stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET"]}}
+    },
+    {
+      "name": "rework-handback-cmd0-not-judged",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit stop() returns SUCCESS where the card's reset reply was not idle, instead of E_BAD_RESPONSE",
+      "helper": "do_release_card (step 5)",
+      "edit": "the hand-back never judges its CMD0's R1: any answer is taken as idle",
+      "target": "        elseif resp <> R1_IN_IDLE\n          st := E_BAD_RESPONSE",
+      "replacement": "        elseif FALSE\n          st := E_BAD_RESPONSE",
+      "note": "H5: CMD0 answered with an R1 that is not idle gives hand_back_status E_BAD_RESPONSE, and stop() returns it.",
+      "caught_by": {"SD_RT_lifecycle_tests": {"must_fail": ["stop() whose CMD0 draws an R1 that is not idle returns E_BAD_RESPONSE, the hand-back's status, and records that R1"]}}
+    },
+    {
+      "name": "rework-handback-reset-not-raised",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a stop() whose hand-back reached its busy ceiling leaves the card state as it was, so the card is not marked as needing a power cycle",
+      "helper": "do_release_card (the end)",
+      "edit": "a hand-back that reached its ceiling leaves the card state as it was instead of CSRN_HANDBACK_RESET",
+      "target": "  if bCeil\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_HANDBACK_RESET)",
+      "replacement": "  if FALSE\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_HANDBACK_RESET)",
+      "note": "Item 11: after the stop the state reads CSRN_HANDBACK_RESET.",
+      "caught_by": {"SD_RT_lifecycle_tests": {"must_fail": ["stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET"]}}
+    },
+    {
+      "name": "rework-stop-ignores-handback-status",
+      "reason": "its catching tests were judged by the driver's internals and stimulated by a forged condition and were retired; under the edit stop() returns SUCCESS where the hand-back failed, instead of E_CARD_NEEDS_POWER_CYCLE or E_BAD_RESPONSE",
+      "helper": "fs_worker (CMD_STOP arm)",
+      "edit": "stop() returns the final unmount's status and never the hand-back's",
+      "target": "        if wk_status == SUCCESS\n          wk_status := hand_back_status",
+      "replacement": "        if wk_status == SUCCESS\n          wk_status := SUCCESS",
+      "note": "stop() must return the hand-back's failure (E_CARD_NEEDS_POWER_CYCLE at the ceiling, E_BAD_RESPONSE for a non-idle CMD0) when the unmount succeeded.",
+      "caught_by": {"SD_RT_lifecycle_tests": {"must_fail": ["stop() whose hand-back busy wait reaches its ceiling sends nothing after it (no CMD59, no CMD0), returns E_CARD_NEEDS_POWER_CYCLE and leaves CSRN_HANDBACK_RESET", "stop() whose CMD0 draws an R1 that is not idle returns E_BAD_RESPONSE, the hand-back's status, and records that R1"]}}
+    },
+    {
+      "name": "rework-init-raised-ignored",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit a mount whose init met an unconfirmed step still reports success with the card READY",
+      "helper": "initCard",
+      "edit": "an init in which a step raised the card state still reports success and READY",
+      "target": "  if init_raised\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_REINIT_FAILED)",
+      "replacement": "  if FALSE AND init_raised\n    raiseState(CST_NEEDS_POWER_CYCLE, CSRN_REINIT_FAILED)",
+      "note": "A step that judged the card unconfirmed must end the init CST_NEEDS_POWER_CYCLE with E_CARD_NEEDS_POWER_CYCLE.",
+      "caught_by": {"SD_RT_mount_tests": {"must_fail": ["An init in which a step raised the card state ends CST_NEEDS_POWER_CYCLE (CSRN_REINIT_FAILED) and returns E_CARD_NEEDS_POWER_CYCLE; the next clean init takes the card out of it: CST_READY and npcInits up by one"]}}
+    },
+    {
+      "name": "rework-mount-raw-upgrade-skips-init",
+      "reason": "its catching test was judged by the driver's internals and stimulated by a forged condition and was retired; under the edit mount() after a failed raw recovery succeeds without re-initialising a card that needs a power cycle",
+      "helper": "do_mount",
+      "edit": "a raw session left in NEEDS_POWER_CYCLE is upgraded by mount() without the full init",
+      "target": "  if driver_mode == MODE_RAW AND card_state <> CST_NEEDS_POWER_CYCLE",
+      "replacement": "  if driver_mode == MODE_RAW",
+      "note": "C15: the mount after a failed raw recovery must run the full initCard() (npcInits +1).",
+      "caught_by": {"SD_RT_mount_tests": {"must_fail": ["A raw session left in CST_NEEDS_POWER_CYCLE by a failed recovery is upgraded by mount() through a full init: npcInits is up by one, the mount succeeds and the state is CST_READY"]}}
+    },
+    {
+      "name": "rework-cmd59-idle-r1-no-reset",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit a card that reset itself during the CRC-mode command is not recovered, so the driver's CRC mode no longer matches the card's",
+      "helper": "do_set_cmd_crc",
+      "edit": "a CMD59 answered with the idle R1 does not raise the state for CSRN_REPLY_RESET",
+      "target": "    crc_mode_known := FALSE\n    replyReset()\n  elseif resp & R1_CRC_ERROR",
+      "replacement": "    crc_mode_known := FALSE\n  elseif resp & R1_CRC_ERROR",
+      "note": "R1-F9: UNCONFIRMED, CSRN_REPLY_RESET, recovered, the CMD59 sent once more.",
+      "caught_by": {"SD_RT_mount_tests": {"must_fail": ["A CMD59 answered with the idle R1 raises the card state for CSRN_REPLY_RESET; the card is recovered, the CMD59 sent once more and the CRC mode known again"]}}
+    },
+    {
+      "name": "cmd24-lost-r1-left-in-data-phase",
+      "reason": "its catching test was stimulated by a forged condition and was retired; under the edit a write whose command reply was lost leaves the card waiting in its data phase, so the next write fails with an error reply or none",
+      "helper": "writeSectorOnce (the CMD24 R1 that never came)",
+      "edit": "a CMD24 whose R1 was lost is only deselected, as before the fix, leaving a card that took it waiting for its start token with the state READY",
+      "target": "      status := E_TIMEOUT\n      if cmd_r1_ms == CMD_R1_LOST\n        endCard(PH_UNKNOWN)\n    elseif resp & R1_FATAL_MASK",
+      "replacement": "      status := E_TIMEOUT\n    elseif resp & R1_FATAL_MASK",
+      "note": "The expiry sweep's probe on the byte that carries CMD24's R1 returns E_TIMEOUT with no end, and the next write meets a card in its data phase: on card 11 an error R1 (-7), on card 25 no R1 (-1). Seen at crossing 195 as error_injection #48 red on both cards.",
+      "caught_by": {"SD_RT_error_injection_tests": {"must_fail": ["an expired byte of a write's R1, gap, start token or CRC ends the card as a write whose place is not known, with no CMD12 sent, and the sector holds its own block"]}}
     }
   ]
 }

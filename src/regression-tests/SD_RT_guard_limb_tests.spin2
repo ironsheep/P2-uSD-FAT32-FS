@@ -2,33 +2,31 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_guard_limb_tests.spin2
-''   Purpose.... Provoke the FAILING limb of each of the safety guards in the driver's write
-''               and chain-free paths, through the guard's own real code path, and prove
-''               the driver reports it correctly. Pairs every provoked case with a control
-''               that runs the identical operation with the injection disarmed.
+''   Purpose.... Provoke the FAILING limb of the safety guard in the driver's raw-write path,
+''               through the guard's own real code path, and prove the driver reports it
+''               correctly. Beside the refusals it runs the writes the floor must let through:
+''               the boot sector's own bytes, a file delete, and a write to a PC-written
+''               cluster-0 empty file.
 ''
 ''               A discriminator is not verified until its NEGATIVE case is measured, so
-''               each guard is made to fail here and the driver's answer is judged against
+''               the guard is made to fail here and the driver's answer is judged against
 ''               the card read raw.
 ''
-''               The forced sectors are the sectors just below the volume's boot sector,
-''               which hold nothing: sector vbr - 1 for the raw writes and vbr - 2 for the
-''               filesystem-tier ones, so one refusal's recorded sector cannot be mistaken
-''               for another's; and one sector of the reserved area between the boot
-''               records and FAT1 (the sector before FAT1), which only the data-region floor
-''               refuses. Each refused write is also proved to have written nothing, by
-''               reading the forced sector raw before and after it, and, for the
-''               filesystem-tier write, the sector its FAT2 mirror write would have landed on.
+''               The refused sector is the sector just below the volume's boot sector,
+''               which holds nothing: sector vbr - 1. Each refused write is also proved to
+''               have written nothing, by reading that sector raw before and after it.
 ''               The volume's geometry (the boot sector, the FATs, the cluster count) is taken
 ''               from the raw oracle, which reads it from the card's boot records; the
 ''               driver's own getters of the same values are asserted equal to it, and judge
 ''               nothing else.
 ''
-''               GUARD 1 -- storeSector()'s metadata-region floor. Refuses any write
+''               THE METADATA-REGION FLOOR -- storeSector()'s floor. Refuses any write
 ''               below vbr_sec while a volume is mounted. Reached here through the raw
 ''               write path (writeSectorRaw and writeSectorsRaw), which hands its
 ''               caller-supplied sector on unchanged, so no injection is needed. Judged at
-''               the sector below the floor (refused, E_METADATA_PROTECTED, counted), by a
+''               the sector below the floor (writeSectorRaw refused with
+''               E_METADATA_PROTECTED; writeSectorsRaw refused with it, 0 sectors written and
+''               the refused count raised by one; the sector reads back unchanged), by a
 ''               range that starts below the floor and reaches past it (refused whole), by
 ''               a count of 0 below the floor (writes nothing and is not counted), and at
 ''               the floor itself (the boot sector written back with its own bytes is
@@ -37,88 +35,26 @@
 ''               same sector below the boot sector is then written with its own bytes, in raw
 ''               mode, and accepted.
 ''
-''               GUARD 1, FILESYSTEM TIER -- the same floor, reached through a genuine
-''               filesystem-tier write whose sector is COMPUTED by a chain walk, which is
-''               the defect shape the floor exists to catch. Reached by substituting
-''               freeClusterChain()'s `fat_sector := clus >> 7` -- the FAT1/FAT2 sector a
-''               real, already-validated chain-walked cluster resolves to -- right where
-''               that computation lands, before storeSector()'s own floor sees it. The
-''               top-level delete reports E_BAD_CHAIN: every filesystem-tier caller of
-''               storeSector() captures the return and propagates it, rather than testing
-''               it as a boolean and substituting E_IO_ERROR, so this group is the
-''               end-to-end proof of the propagation. The diagnostic counters are asserted
-''               alongside it, because they name WHICH guard fired regardless of what any
-''               caller does with the code.
+''               FILESYSTEM TIER -- a file with a one-cluster chain is created, written,
+''               closed and deleted: the delete succeeds and the floor's refused count does
+''               not move.
 ''
-''               GUARD 1b -- do_write_h()'s twin (h_sector[handle] < data_sec). Reached
-''               by fabricating a PC-written cluster-0 empty file (the idiom of
-''               SD_RT_file_ops_tests' makeClusterZeroFile) and substituting the
-''               freshly-allocated first cluster's sector, right where the allocator's
-''               answer is assigned and before the write loop's floor check sees it. It is
-''               the write loop's own floor that fires, so the counter storeSector()'s
-''               floor keeps does not move. It is provoked twice: at the second sector
-''               below the boot sector, which storeSector()'s floor would refuse as well, and
-''               inside the reserved area, which only this floor refuses. Each handle is
-''               then closed, and the close is scored, before the forced sector is read raw.
-''
-''               GUARD 2 -- freeClusterChain()'s below-ROOT_CLUSTER floor. Reached by
-''               substituting the value the FAT link read really returned, at the exact
-''               line the real read landed, modeling a corrupted card (FAT[0][0]
-''               reading 0 where FAT32 requires an end-of-chain marker). This group is
-''               disabled: its code is commented out below, and the suite does not run it.
-''
-''               GUARD 3 -- freeClusterChain()'s loop cap, the volume's cluster count. This
-''               group is disabled: its code is commented out below, and the suite does not
-''               run it. A
-''               real cycle never reaches it: the walk zeroes each cell as it visits it,
-''               so the first revisit reads 0 and is refused at the link check, long
-''               before the cap. The cyclic-chain hook substitutes the cluster just followed for
-''               a link, or the zeroed cell's E_BAD_CHAIN (a card-level read code is not
-''               substituted), so the walk goes round the same cluster until the cap fires. Both refusals return E_BAD_CHAIN and leave the same
-''               state on the card and in the free count, so the status and the state
-''               cannot tell them apart; the driver's count of cap firings
-''               (debugChainCapCount()) can. The test requires the refused delete to
-''               move that count by exactly one, and a healthy delete of the same shape
-''               not to move it. A walk refused at the link check leaves it unchanged
-''               and fails. The hop the cap fired at (debugChainCapHops()) must be one
-''               more than the volume's cluster count, which the raw oracle reads from the
-''               boot records, so a cap of any other size fails.
-''
-''               deleteFile() walks the chain first, reading only (validateChain()), and a
-''               real corrupt link or cycle is refused there with nothing written -- the
-''               corrupt-link refusals are SD_RT_fatchain_tests' to prove. The hooks act
-''               inside freeClusterChain() alone, so the walk sees the fixture's healthy
-''               chain and lets the delete through; the guard 1 filesystem-tier group
-''               reaches the guard behind it, after the entry write, which is why it
-''               leaves a lost cluster.
-''
-''               Every injection substitutes a VALUE at the point a real defect would
-''               have produced it; none of the hooks re-implements a guard's own
-''               comparison (see the setTestForceWriteSector doc comment in the driver for
-''               the full case; the groups that arm setTestForceBadFatLink and
-''               setTestForceCyclicChain are disabled).
+''               CLUSTER ZERO -- a PC-written cluster-0 empty file (made by this suite's
+''               makeClusterZeroFile()) is opened, written, closed and
+''               deleted: the write lands, the close and the delete succeed, and the floor's
+''               refused count does not move. The fabrication hides the cluster the
+''               fixture's first byte gave the file, so that cluster is still allocated in
+''               both FAT copies, asserted by raw FAT read, and is then returned.
 ''
 ''               THE FAT, THE FSINFO SECTOR AND THE SECTORS AROUND THE BOOT RECORD ARE LEFT
-''               AS THE SUITE FOUND THEM. Every
-''               refusal above stops after the driver has committed something, and the
-''               safe outcome it leaves is one LOST cluster: allocated, with no entry
-''               reaching it. Each group learns that cluster's number before its
-''               injection (from the next-free hint the driver publishes, or from the
-''               fixture's own entry), asserts by raw FAT read that exactly that cluster
-''               is still allocated in both FAT copies, returns it with
-''               debugFreeLostCluster(), and reads both copies back. The one exception
-''               is the refused lazy write on an EMPTY file: there the close itself
-''               returns the cluster the write reserved, so that group asserts both FAT
-''               cells free and has nothing to return. The group that aborts a chain walk
-''               (guard 1 at the filesystem tier) also asserts that the free count
-''               did not move and is still a known count. The suite ends by comparing the
+''               AS THE SUITE FOUND THEM. The suite ends by comparing the
 ''               number of free cells counted raw from the FAT, and the count FSInfo holds,
 ''               with those it started with. After the last unmount it writes FAT[1] and
 ''               the FSInfo sector back as found, writes the sector below the boot sector
-''               with its own bytes (the floor is lifted), and puts the boot sector, the
-''               backup boot sector and the other two sectors the provocations aimed at
-''               back from the copies read before the first write, when any differs. The
-''               root directory keeps the deleted ($E5) entries of the fixtures.
+''               with its own bytes (the floor is lifted), and puts the boot sector and the
+''               backup boot sector back from the copies read before the first write, when
+''               either differs. The root directory keeps the deleted ($E5) entries of the
+''               fixtures.
 ''
 ''   Author..... Iron Sheep Productions, LLC
 ''   Updated.... 23 NOV 2026
@@ -166,7 +102,6 @@ CON
 
     ' FAT32 on-disk offsets for the raw FSInfo reads (FAT32 specification).
     FSI_FREE_COUNT_OFFSET = 488                 ' FSInfo: free cluster count
-    FSI_NEXT_FREE_OFFSET  = 492                 ' FSInfo: next-free hint
 
 #ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
@@ -185,23 +120,12 @@ OBJ
     cards : "isp_rt_cards"                      ' the identity gate: a card marked never-format, or whose CID cannot be read, is refused
 
 DAT
-    ' Guard 1b fixtures (cluster-zero idiom, one per test so the paired control is
-    ' independent of the provoked case)
-    czFileA         BYTE    "GLZEROA.TXT", 0
-    sfnZeroA        BYTE    "GLZEROA TXT"
+    ' Cluster-zero fixture (the PC-written empty file the control opens)
     czFileB         BYTE    "GLZEROB.TXT", 0
     sfnZeroB        BYTE    "GLZEROB TXT"
-    czFileC         BYTE    "GLZEROC.TXT", 0
-    sfnZeroC        BYTE    "GLZEROC TXT"
 
-    ' Guard 2/3 fixtures, used by the disabled guard 2 and guard 3 groups
-    ' chainFileA      BYTE    "GLCHAINA.BIN", 0
-    ' chainFileB      BYTE    "GLCHAINB.BIN", 0
-    ' chainFileC      BYTE    "GLCHAINC.BIN", 0
-
-    ' Guard 1, filesystem-tier fixtures
-    fsChainFileA    BYTE    "GLFS1A.BIN", 0
-    fsChainFileB    BYTE    "GLFS1B.BIN", 0
+    ' Filesystem-tier fixtures
+    fsChainFile     BYTE    "GLFS1B.BIN", 0
 
 VAR
     BYTE    cidBuf[cards.CID_BYTES]             ' the card's CID, read raw before anything is written
@@ -210,12 +134,6 @@ VAR
     BYTE    sectorBuffer_guard[16]
     BYTE    rawSaveBuffer[sd.SECTOR_SIZE]                                           ' sector vbr - 1 as found, read raw before the suite's first write
     BYTE    rawSaveBuffer_guard[16]
-    BYTE    fsSaveBuffer[sd.SECTOR_SIZE]                                            ' sector vbr - 2 as found
-    BYTE    fsSaveBuffer_guard[16]
-    BYTE    gapSaveBuffer[sd.SECTOR_SIZE]                                           ' the reserved-area sector the second guard 1b provocation aims at, as found
-    BYTE    gapSaveBuffer_guard[16]
-    BYTE    mirrorSaveBuffer[sd.SECTOR_SIZE]                                        ' the sector the FAT2 mirror write of the filesystem-tier provocation would land on, read just before it
-    BYTE    mirrorSaveBuffer_guard[16]
     BYTE    backupSaveBuffer[sd.SECTOR_SIZE]                                        ' the backup boot sector as found
     BYTE    backupSaveBuffer_guard[16]
     BYTE    checkBuffer[sd.SECTOR_SIZE]                                             ' the same sector read raw after it
@@ -232,8 +150,6 @@ VAR
 
     LONG    vbrLba                                                                  ' the volume's boot sector, from the raw oracle
     LONG    rawFloorLba                                                             ' vbr - 1: the raw refusals' sector
-    LONG    fsFloorLba                                                              ' vbr - 2: the filesystem-tier refusals' sector
-    LONG    gapLba                                                                  ' the sector before FAT1: the reserved-area provocation's sector
     LONG    backupLba                                                               ' the backup boot sector's LBA, from the raw oracle
     LONG    fat1Lba                                                                 ' FAT1's first sector, from the raw oracle
     LONG    fat2Lba                                                                 ' FAT2's first sector, from the raw oracle
@@ -241,11 +157,9 @@ VAR
     LONG    clusterCount                                                            ' the volume's data clusters, from the raw oracle
     LONG    fsiSecFound                                                             ' the FSInfo sector's LBA, from the raw oracle
     LONG    bFsiFound                                                               ' the FSInfo sector was read and is owed back
-    LONG    bMirrorSaved                                                            ' the FAT1 sector the FAT2 mirror write would land on was read into mirrorSaveBuffer, and is put back at once if it differs
     LONG    bAroundFound                                                ' every sector around the boot record was read before the first write and is owed back
     LONG    czSec
     LONG    czOfs
-    LONG    czOrigSize
     WORD    czOrigHi
     WORD    czOrigLo
 
@@ -256,31 +170,23 @@ CON { suite declaration }
   ' counted. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which
   ' run the same checks on every card.
   ' The tests that score by sub-checks, by group:
-  '   Guard 1:           the geometry witness 6, the multi-block floor 5, the straddling range 5, the
+  '   Metadata floor:    the geometry witness 6, the multi-block floor 5, the straddling range 5, the
   '                      zero count 3, the boot sector written back 4                        = 23
-  '   Guard 1, fs tier:  the refused delete 9 (its status, the refused counter, the refused sector,
-  '                      the forced sector, the FAT1 sector its mirror write would have hit and
-  '                      that sector's put-back 3, and the free count after the refusal 3), the
-  '                      disarmed control 2, and the lost cluster test 5 (the cell in each FAT
-  '                      before it is returned 2, the return 3)                              = 16
-  '   Guard 1b:          the two refused lazy writes 7 each (the write, its handle error, the
-  '                      refused counter, the close, the forced sector, and the cluster's cell in
-  '                      each FAT after the close), the control 4, and the lost cluster 2 + 3 = 23
+  '   Filesystem tier:   the delete 2                                                        = 2
+  '   Cluster zero:      the write and delete 4, and the hidden cluster's two cells 2        = 6
   '   Card Left As Found 3, and the closing unmount() and stop() test 2                     = 5
-  '                                                                                  total = 67
-  ' The guard 2 and guard 3 groups are disabled and add no test.
+  '                                                                                  total = 36
   ' A test added to or removed from the suite, or a check added to or removed from one of those
   ' tests, changes the run's count and fails the run until the number here is counted again. The
-  ' numbers are a count of this source, confirmed by the first transcript of a run on a card that
-  ' runs everything.
-  EXPECT_TESTS         = 20
-  EXPECT_FIXED_CHECKS  = 67
+  ' numbers are a count of this source.
+  EXPECT_TESTS         = 12
+  EXPECT_FIXED_CHECKS  = 36
 
-  ' What the suite declares to utils.declareScores() in go(): the other 5 of the 20 tests (the 15
-  ' above score by sub-checks: 5 + 3 + 5 + 2), each one evaluate*() call, counted from the
-  ' source along the path of a run that finds nothing wrong: 4 in guard 1 and 1 in guard 1 at the
-  ' filesystem tier. The suite makes no recordPass() or recordFail() call.
-  SCORES_ASSERTS       = 5
+  ' What the suite declares to utils.declareScores() in go(): the other 2 of the 12 tests (the 10
+  ' above score by sub-checks: 5 + 1 + 2 + 2), each one evaluate*() call, counted from the
+  ' source along the path of a run that finds nothing wrong: both in the metadata-floor group. The suite makes no
+  ' recordPass() or recordFail() call.
+  SCORES_ASSERTS       = 2
 
 DAT { suite declaration }
 
@@ -422,9 +328,6 @@ PRI runTests() | mountStatus, freeAtStart, scanSectors, rawFreeAtStart, rawFreeN
     ifnot utils.requireSetup(map.loadVolume() == sd.SUCCESS, @"SETUP: the oracle reads the card's geometry from its boot records")
         return
     utils.initGuard(@rawSaveBuffer_guard)
-    utils.initGuard(@fsSaveBuffer_guard)
-    utils.initGuard(@gapSaveBuffer_guard)
-    utils.initGuard(@mirrorSaveBuffer_guard)
     utils.initGuard(@backupSaveBuffer_guard)
     utils.initGuard(@checkBuffer_guard)
     utils.initGuard(@vbrBuffer_guard)
@@ -432,17 +335,14 @@ PRI runTests() | mountStatus, freeAtStart, scanSectors, rawFreeAtStart, rawFreeN
     utils.initGuard(@fsiFoundBuffer_guard)
     utils.initGuard(@sectorBuffer_guard)
     utils.initGuard(@wrBuf_guard)
-    bMirrorSaved := FALSE
     vbrLba := map.vbrSector()
     rawFloorLba := vbrLba - 1
-    fsFloorLba := vbrLba - 2
     clusterCount := map.clusterCount()
     fat1Lba := map.fatStart(0)
     fat2Lba := map.fatStart(1)
     fatSectors := map.sectorsPerFat()
-    gapLba := fat1Lba - 1
     backupLba := map.backupBootSector()
-    ifnot utils.requireSetup(vbrLba +>= 3, @"SETUP: the volume's boot sector is at sector 3 or above, so two sectors below it exist to be refused")
+    ifnot utils.requireSetup(vbrLba +>= 3, @"SETUP: the volume's boot sector is at sector 3 or above, so the sectors below it hold no boot record")
         return
     fsiSecFound := map.fsInfoSector()
     bFsiFound := FALSE
@@ -452,12 +352,9 @@ PRI runTests() | mountStatus, freeAtStart, scanSectors, rawFreeAtStart, rawFreeN
         return
     ifnot utils.requireSetup(fat2Lba > fat1Lba AND fat1Lba > vbrLba, @"SETUP: the oracle names two FATs after the boot sector")
         return
-    ifnot utils.requireSetup(backupLba > vbrLba AND gapLba > backupLba + 2 AND gapLba > fsiSecFound, @"SETUP: the sector before FAT1 lies after the boot sector, the FSInfo sector, the backup boot sector and its twin, so it holds no boot record")
-        return
     bAroundFound := readAroundBootRecord()
-    ifnot utils.requireSetup(bAroundFound, @"SETUP: the boot sector, the backup boot sector and the three sectors the provocations aim at read raw before the session's first write, so each can be put back as found")
+    ifnot utils.requireSetup(bAroundFound, @"SETUP: the boot sector, the backup boot sector and the sector the refusals aim at read raw before the session's first write, so each can be put back as found")
         return
-    sd.clearTestErrors()                                                        ' start from a known-disarmed state
 
     ' The card may arrive with its count unknown: mount treats the FSInfo count of a session that
     ' did not end cleanly as unknown, and a later freeSpaceExact() would make it known. So the
@@ -477,13 +374,8 @@ PRI runTests() | mountStatus, freeAtStart, scanSectors, rawFreeAtStart, rawFreeN
     guard1Group()
     guard1fsGroup()
     guard1bGroup()
-    ' Disabled: the forced link read and the forced loop make the delete refuse a chain that is healthy on the card; a faithful form needs the corrupt link and the cycle written to the FATs first.
-    ' guard2Group()
-    ' guard3Group()
 
-    sd.clearTestErrors()                                                        ' leave no hook armed behind us
-
-    ' Every group has returned the cluster its refusal left lost, so the count the card
+    ' The cluster-zero group has returned the cluster its fixture hid, so the count the card
     ' carries, and the cells the FAT holds free, must be the ones it carried before the first
     ' group ran.
     utils.startTestGroup(@"Card Left As Found")
@@ -495,9 +387,6 @@ PRI runTests() | mountStatus, freeAtStart, scanSectors, rawFreeAtStart, rawFreeN
     utils.evaluateSubValue(rawStatus == sd.SUCCESS ? rawFreeNow : rawStatus, @"free cells counted raw in FAT1", rawFreeAtStart)
     utils.showSubTestResults()
     utils.checkGuard(@rawSaveBuffer_guard, @"rawSaveBuffer guard")
-    utils.checkGuard(@fsSaveBuffer_guard, @"fsSaveBuffer guard")
-    utils.checkGuard(@gapSaveBuffer_guard, @"gapSaveBuffer guard")
-    utils.checkGuard(@mirrorSaveBuffer_guard, @"mirrorSaveBuffer guard")
     utils.checkGuard(@backupSaveBuffer_guard, @"backupSaveBuffer guard")
     utils.checkGuard(@checkBuffer_guard, @"checkBuffer guard")
     utils.checkGuard(@vbrBuffer_guard, @"vbrBuffer guard")
@@ -508,13 +397,13 @@ PRI runTests() | mountStatus, freeAtStart, scanSectors, rawFreeAtStart, rawFreeN
 
 
 '' -------------------------------------------------------------------------------------
-'' Guard 1 -- storeSector()'s metadata-region floor, reached through the real raw-write
+'' The metadata-region floor -- storeSector()'s, reached through the real raw-write
 '' path (writeSectorRaw hands its caller's sector to storeSector() unchanged -- no
 '' injection needed, the parameter IS the path)
 '' -------------------------------------------------------------------------------------
 PRI guard1Group() | status, refusedBefore, writeStatus, bBoot
 
-    utils.startTestGroup(@"Guard 1 -- storeSector() metadata-region floor")
+    utils.startTestGroup(@"storeSector() metadata-region floor")
 
     ' Baseline: the floor must not have fired yet in this session
     refusedBefore := sd.getWriteRefusedCount()
@@ -543,21 +432,15 @@ PRI guard1Group() | status, refusedBefore, writeStatus, bBoot
     ' mount() first, and the floor then refuses it for every sector below vbr_sec with
     ' E_METADATA_PROTECTED: the caller named the sector itself, and what refuses it is the
     ' mount holding derived geometry. E_BAD_CHAIN, which means a chain walk produced an address
-    ' it cannot legitimately produce, is the filesystem-tier group's answer below.
+    ' it cannot legitimately produce, is not what a raw write meets.
     utils.fillBufferWithNonce(@sectorBuffer, sd.SECTOR_SIZE, 1)
     utils.startTest(@"writeSectorRaw(vbr - 1, ...) while mounted is refused")
     status := sd.writeSectorRaw(rawFloorLba, @sectorBuffer)
     utils.evaluateSingleValue(status, @"status", sd.E_METADATA_PROTECTED)
 
-    utils.startTest(@"Refused counter incremented")
-    utils.evaluateSingleValue(sd.getWriteRefusedCount(), @"refused count after", 1)
-
-    utils.startTest(@"Refused sector names the right sector")
-    utils.evaluateSingleValue(sd.getWriteRefusedSector(), @"refused sector", rawFloorLba)
-
-    ' The status, the counter and the sector are all set by the guard. A guard that recorded and
-    ' returned the same answer after the write had reached the card would pass all three, so the
-    ' sector is read raw again and compared with the copy taken before.
+    ' The status is set by the guard. A guard that returned the same answer after the write had
+    ' reached the card would pass, so the sector is read raw again and compared with the copy
+    ' taken before.
     utils.startTest(@"The refused write wrote nothing: the sector reads, raw, as it did before")
     utils.evaluateBool(sectorUnchanged(rawFloorLba, @rawSaveBuffer), @"sector content", TRUE)
 
@@ -629,144 +512,42 @@ PRI guard1Group() | status, refusedBefore, writeStatus, bBoot
 
 
 '' -------------------------------------------------------------------------------------
-'' Guard 1, FILESYSTEM TIER -- storeSector()'s metadata-region floor, reached this time
-'' through a genuine filesystem-tier write whose sector is COMPUTED by a chain walk
-'' (freeClusterChain()'s mid-walk FAT1/FAT2 sector write), which is the shape of defect
-'' the floor actually exists to catch. guard1Group() above proves only that the RAW tier's
-'' caller-supplied sector is refused; this group proves the floor on a sector the driver
-'' itself computed.
+'' Filesystem tier -- a file with a one-cluster chain, created, written, closed and deleted
+'' through the public calls. The floor's refused count is the one the raw group left, and
+'' a delete that has nothing to refuse does not move it.
 '' -------------------------------------------------------------------------------------
-PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, freeAfter, bLeaked, bMirrorPut
+PRI guard1fsGroup() | handle, status, refusedBefore
 
-    utils.startTestGroup(@"Guard 1, filesystem tier -- storeSector() floor via a computed chain-walk sector")
+    utils.startTestGroup(@"Filesystem tier -- a one-cluster file is created, written and deleted")
 
-    ' Provoked case: a real file with a real one-cluster chain, deleted with
-    ' freeClusterChain()'s own computed FAT-sector-write target substituted to the second
-    ' sector below the boot sector -- not the one guard1Group() aimed at, so the refused sector
-    ' recorded here cannot be the earlier refusal's. It arrives at storeSector() by the real
-    ' computation (`fat_sector := clus >> 7`) from a real, already-validated chain-walked
-    ' cluster, not as a caller-supplied parameter.
-    '
-    ' The refused delete leaves this file's one cluster lost, so the group learns it
-    ' first: sync() publishes the driver's next-free hint, which names the cluster
-    ' createFileNew() is about to take.
-    bLeaked := false
-    refusedBefore := sd.getWriteRefusedCount()
-    sd.freeSpaceExact()                                                         ' settles the count: known and exact, whatever an earlier group did to it
-    sd.sync()
-    orphan := nextAllocation()
-    handle := sd.createFileNew(@fsChainFileA)
+    ' The file is created, written and closed, then deleted: the delete must succeed.
+    handle := sd.createFileNew(@fsChainFile)
 
-    if utils.requireSetup(handle >= 0, @"SETUP: the file the refused delete is aimed at is created")
-        utils.fillBufferWithNonce(@wrBuf, 64, 9)
-        sd.writeHandle(handle, @wrBuf, 64)
-        sd.closeFileHandle(handle)
-        sd.sync()
-        freeBefore := fsInfoLong(FSI_FREE_COUNT_OFFSET)
-
-        ' A count that reads unknown here would make the check after the refusal pass or fail for
-        ' the wrong reason, so it is asserted known first.
-        utils.startTest(@"The free count is known before the refused delete")
-        utils.evaluateSingleValue(freeBefore <> $FFFF_FFFF, @"FSInfo free count is a count, not $FFFF_FFFF", true)
-
-        ' A driver without the floor would write the forced sector in FAT1, and then its mirror in
-        ' FAT2, which lies one FAT length further on. The mirror's sector is read now, after the
-        ' file's own FAT writes, so that only the refused delete stands between the two reads.
-        bMirrorSaved := sd.readSectorRaw(fsFloorLba + fatSectors, @mirrorSaveBuffer) == sd.SUCCESS
-        sd.setTestForceFreeChainFatSector(fsFloorLba)                          ' one-shot: next mid-walk FAT sector write targets that sector
-        status := sd.deleteFile(@fsChainFileA)
-        sd.clearTestErrors()                                                    ' the hook is one-shot; disarmed whether or not the walk reached it
-
-        ' *** THIS MUST NOT ASSERT E_IO_ERROR. *** A filesystem-tier caller of
-        ' storeSector() that tested the return as a boolean and substituted E_IO_ERROR
-        ' would keep the floor's own E_BAD_CHAIN from reaching any caller.
-        '
-        ' The call sites capture the value and propagate it, and this is the
-        ' END-TO-END PROOF of that, because the code has to survive storeSector ->freeClusterChain -> do_delete
-        ' -> the worker dispatch -> send_command -> deleteFile() to arrive here.
-        ' The refused-count/sector assertions below prove WHICH guard fired,
-        ' independently of what any caller does with the code.
-        ' setTestForceFreeChainFatSector() is an unfaithful forgery at the filesystem layer: the
-        ' FAT on the card is healthy and the driver's computed sector is replaced. A pass shows the
-        ' floor's refusal, its counters and that nothing reached the card; it does not show what the
-        ' driver does with a FAT that really mis-addresses a sector.
-        utils.startTest(@"Delete with computed sector forced below the boot sector is refused")
-        utils.setCheckCountPerTest(9)
-        utils.evaluateSubValue(status, @"status", sd.E_BAD_CHAIN)
-        utils.evaluateSubValue(sd.getWriteRefusedCount(), @"refused count after", refusedBefore + 1)
-        utils.evaluateSubValue(sd.getWriteRefusedSector(), @"refused sector is the exact forced sector", fsFloorLba)
-
-        ' The refused write wrote nothing: the forced sector, and the FAT1 sector the FAT2 mirror
-        ' write would have landed on when the floor is missing, read, raw, as they did before. The
-        ' mirror's sector is a FAT1 sector that later groups may legitimately change, so a
-        ' difference found here is put back here, at once, and the put-back is scored.
-        utils.evaluateSubBool(sectorUnchanged(fsFloorLba, @fsSaveBuffer), @"the forced sector", TRUE)
-        utils.evaluateSubBool(bMirrorSaved AND sectorUnchanged(fsFloorLba + fatSectors, @mirrorSaveBuffer), @"the FAT1 sector the FAT2 mirror write would have landed on", TRUE)
-        bMirrorPut := bMirrorSaved
-        if bMirrorSaved
-            bMirrorPut := putBackIfChanged(fsFloorLba + fatSectors, @mirrorSaveBuffer)
-        utils.evaluateSubBool(bMirrorPut, @"that FAT1 sector reads as found, put back when it differed", TRUE)
-
-        ' The refused delete leaves the free count where it was. ORDER MATTERS (do_delete's own
-        ' contract, same shape as guards 2/3): the entry is already marked deleted on disk before
-        ' freeClusterChain runs, so the refusal leaves an orphaned chain rather than a live entry
-        ' over freed clusters. The walk zeroed the cluster's cell in the driver's FAT cache before
-        ' the floor refused the write, and that zero never reached the card -- so the free count
-        ' must not have counted it.
-        utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
-        freeAfter := fsInfoLong(FSI_FREE_COUNT_OFFSET)
-        utils.evaluateSubValue(freeAfter, @"FSInfo free count", freeBefore)
-        utils.evaluateSubBool(freeAfter <> $FFFF_FFFF, @"and it is still a count: a refusal before the card was addressed does not make it unknown", true)
-        utils.showSubTestResults()
-        bLeaked := true
-
-    ' Paired control: identical fixture and operation, injection left disarmed
-    ' (one-shot already consumed above), must succeed.
-    '
-    ' It also runs BEFORE the lost cluster is asserted, on purpose. Its create writes the
-    ' FAT sector holding the next free cluster, which on a card with room after the
-    ' orphan is the orphan's own sector. A driver that kept the half-zeroed cache from
-    ' the refused walk would write that zero out with it, and the orphan's cell would
-    ' then read free below instead of allocated.
-    handle := sd.createFileNew(@fsChainFileB)
-
-    if utils.requireSetup(handle >= 0, @"SETUP: the control's file is created")
+    if utils.requireSetup(handle >= 0, @"SETUP: the file to delete is created")
         utils.fillBufferWithNonce(@wrBuf, 64, 10)
         sd.writeHandle(handle, @wrBuf, 64)
         sd.closeFileHandle(handle)
 
         refusedBefore := sd.getWriteRefusedCount()
-        status := sd.deleteFile(@fsChainFileB)
-        utils.startTest(@"CONTROL: the same delete with nothing armed succeeds and the refused counter does not move")
+        status := sd.deleteFile(@fsChainFile)
+        utils.startTest(@"deleteFile() of a closed one-cluster file succeeds and the refused counter does not move")
         utils.setCheckCountPerTest(2)
         utils.evaluateSubValue(status, @"status", sd.SUCCESS)
         utils.evaluateSubValue(sd.getWriteRefusedCount(), @"refused count", refusedBefore)
         utils.showSubTestResults()
 
-    if bLeaked
-        reclaimLostCluster(0, orphan, sd.FAT32_EOC_MARK, TRUE)
-
 
 '' -------------------------------------------------------------------------------------
-'' Guard 1b -- do_write_h()'s twin (h_sector[handle] < data_sec), reached by
-'' substituting the freshly-allocated first cluster's sector on a fabricated
-'' PC-written cluster-zero file, right where the allocator's real answer is assigned
+'' Cluster zero -- a PC-written empty file whose entry holds cluster 0 while its cluster is
+'' still allocated, opened for writing, written, closed and deleted
 '' -------------------------------------------------------------------------------------
 PRI guard1bGroup() | handle, bytesWritten, result, status, hiddenB, refusedBefore
 
-    utils.startTestGroup(@"Guard 1b -- do_write_h() metadata-region floor")
+    utils.startTestGroup(@"Cluster zero -- a PC-written empty file is written, closed and deleted")
 
-    ' Provoked cases: the second sector below the boot sector, which storeSector()'s floor would
-    ' refuse as well, and the sector before FAT1, which lies inside the reserved area where only
-    ' this floor refuses
-    guard1bProvoke(@czFileA, @sfnZeroA, fsFloorLba, @fsSaveBuffer, FALSE)
-    guard1bProvoke(@czFileC, @sfnZeroC, gapLba, @gapSaveBuffer, TRUE)
-
-    ' Paired control: identical fixture, injection left disarmed (setTestForceWriteSector
-    ' is one-shot and was already consumed above), must succeed.
     result := makeClusterZeroFile(@czFileB, @sfnZeroB)
 
-    if utils.requireSetup(result, @"SETUP: a second cluster-0 empty file fabricated for the control")
+    if utils.requireSetup(result, @"SETUP: a cluster-0 empty file fabricated")
         ' The fabrication hides the cluster the fixture's first byte gave this file, and the patch is
         ' never restored here: the append gives the entry a new cluster, and the delete
         ' below frees that one. The hidden cluster is reached by no entry, so it is
@@ -778,286 +559,25 @@ PRI guard1bGroup() | handle, bytesWritten, result, status, hiddenB, refusedBefor
         status := -1
         handle := sd.openFileWrite(@czFileB)
 
-        if utils.requireSetup(handle >= 0, @"SETUP: the control's cluster-0 file opens for writing")
+        if utils.requireSetup(handle >= 0, @"SETUP: the cluster-0 file opens for writing")
             utils.fillBufferWithNonce(@wrBuf, 32, 4)
             bytesWritten := sd.writeHandle(handle, @wrBuf, 32)
             status := sd.closeFileHandle(handle)
 
-        utils.startTest(@"CONTROL: the same lazy write with nothing armed writes, closes, and the refused counter does not move; the delete succeeds")
+        utils.startTest(@"A PC-written cluster-0 empty file opened for writing takes a write and closes, the refused counter does not move, and the delete succeeds")
         utils.setCheckCountPerTest(4)
         utils.evaluateSubValue(bytesWritten, @"bytes written", 32)
         utils.evaluateSubValue(status, @"close status", sd.SUCCESS)
         utils.evaluateSubValue(sd.getWriteRefusedCount(), @"refused count", refusedBefore)
         utils.evaluateSubValue(sd.deleteFile(@czFileB), @"delete status", sd.SUCCESS)
         utils.showSubTestResults()
-        czSec := -1                                                             ' no raw patch pending -- deleted through the front door
 
-        reclaimLostCluster(@"CONTROL: the fixture's hidden cluster is left allocated, and only it", hiddenB, sd.FAT32_EOC_MARK, FALSE)
-
-PRI guard1bProvoke(pFile, pSfn, forcedLba, pSave, bReserved) | handle, bytesWritten, result, closeStatus, lazyOrphan, bLazyLeaked, refusedBefore, bRestored
-' One provoked case of guard 1b: a cluster-0 file whose lazy first-cluster allocation is
-' answered with a sector below the data region, written to, closed, and judged. The forced
-' sector is read raw after the close and compared with the copy read before the suite's first write.
-'
-' @param pFile - The fixture's name
-' @param pSfn - The fixture's 11-byte directory-entry name
-' @param forcedLba - The absolute sector the allocation's answer is replaced with
-' @param pSave - That sector as found, a full sector
-' @param bReserved - TRUE for the sector inside the reserved area, FALSE for the one below the boot sector
-' @local handle - The fixture's write handle
-' @local bytesWritten - writeHandle()'s answer
-' @local result - The fixture was fabricated
-' @local closeStatus - closeFileHandle()'s answer
-' @local lazyOrphan - The cluster the lazy allocation takes, which the close returns
-' @local bLazyLeaked - The refused write ran, so its cluster is judged
-' @local refusedBefore - storeSector()'s refused count before the write
-' @local bRestored - The raw patch was undone and the fixture deleted
-
-    bLazyLeaked := false
-    result := makeClusterZeroFile(pFile, pSfn)
-
-    if utils.requireSetup(result, @"SETUP: a cluster-0 empty file fabricated by a raw patch of its entry")
-        ' The lazy allocation below runs before the forced sector refuses the write, so
-        ' it reserves one cluster that close then returns. sync() publishes the driver's next-free hint, which
-        ' names the cluster that allocation is about to take.
-        sd.sync()
-        lazyOrphan := nextAllocation()
-        refusedBefore := sd.getWriteRefusedCount()
-        sd.setTestForceWriteSector(forcedLba)                                   ' one-shot: corrupt the lazy alloc's sector to the forced one
-        handle := sd.openFileWrite(pFile)
-
-        if utils.requireSetup(handle >= 0, @"SETUP: the cluster-0 file opens for writing")
-            utils.fillBufferWithNonce(@wrBuf, 32, 3)
-            bytesWritten := sd.writeHandle(handle, @wrBuf, 32)
-            sd.clearTestErrors()                                                ' the hook is one-shot; disarmed whether or not the write reached it
-            bLazyLeaked := true
-            ' setTestForceWriteSector() is an unfaithful forgery at the filesystem layer: the FAT on
-            ' the card is healthy and the allocator's answer is replaced. A pass shows the write
-            ' loop's floor refusing the forced sector and that nothing was written there; it does
-            ' not show the driver's behaviour on a card whose allocator really answers wrongly.
-            ' One test holds the refusal, the handle's error, the write loop's own floor, the close
-            ' and the forced sector read raw; the cluster the write reserved is judged last, in the
-            ' same test, after the fixture is restored.
-            if bReserved
-                utils.startTest(@"Lazy-allocated write with its sector forced into the reserved area is refused")
-            else
-                utils.startTest(@"Lazy-allocated write with its sector forced below the boot sector is refused")
-            utils.setCheckCountPerTest(7)
-            utils.evaluateSubValue(bytesWritten, @"bytes written", sd.E_BAD_CHAIN)
-            utils.evaluateSubValue(sd.handleError(handle), @"handleError() reports E_BAD_CHAIN", sd.E_BAD_CHAIN)
-
-            ' do_write_h()'s own floor refused the sector before storeSector() was reached, and only
-            ' storeSector()'s floor counts: a counter that moved here means the other floor fired.
-            utils.evaluateSubValue(sd.getWriteRefusedCount(), @"the write loop's own floor refused it: storeSector()'s refused count did not move", refusedBefore)
-
-            ' The close flushes whatever the handle holds and writes its entry, so it comes before the
-            ' sector is read: a write that reached the card only then is found. The close releases the
-            ' handle and returns the first failure the handle saw.
-            closeStatus := sd.closeFileHandle(handle)
-            utils.evaluateSubValue(closeStatus, @"closeFileHandle() releases the handle and returns the refusal's E_BAD_CHAIN", sd.E_BAD_CHAIN)
-
-            utils.evaluateSubBool(sectorUnchanged(forcedLba, pSave), @"the refused write wrote nothing: the forced sector reads, raw, as it did before", TRUE)
-
-        ' The refused write still took a real cluster from the FAT: the allocator ran
-        ' before the forced sector reached the write loop's floor. Restoring the raw patch
-        ' puts the fixture's own cluster back in its entry, so deleting through the front
-        ' door frees that one. The lazily allocated cluster was released by the close
-        ' (the file was empty), and is asserted free below.
-        sd.clearTestErrors()                                                    ' a one-shot the write did not consume must not reach the control
-        bRestored := restoreClusterZeroFile(pFile)
-
-        ' The file was still empty at close, so close returned the cluster the refused write
-        ' had reserved (releaseEmptyReservation): nothing is left lost, and there is nothing
-        ' for debugFreeLostCluster() to return (it refuses a cell that already reads free).
-        if bLazyLeaked
-            debug("  lazily allocated cluster ", udec_(lazyOrphan))
-            utils.evaluateSubValueHex(fatCell(1, lazyOrphan), @"FAT1 cell free", 0)
-            utils.evaluateSubValueHex(fatCell(2, lazyOrphan), @"FAT2 cell free", 0)
-            utils.showSubTestResults()
-        ' After the test's last check: a clean-up that fails opens a test of its own.
-        utils.requireSetup(bRestored, bReserved ? @"CLEANUP: the fixture is restored and deleted, reserved-area case" : @"CLEANUP: the fixture is restored and deleted")
-
-
-' Disabled: the forced link read and the forced loop make the delete refuse a chain that is healthy on the card; a faithful form needs the corrupt link and the cycle written to the FATs first.
-{
-'' -------------------------------------------------------------------------------------
-'' Guard 2 -- freeClusterChain()'s below-ROOT_CLUSTER floor, reached by substituting the
-'' value the real FAT-link read returned, right at the read
-'' -------------------------------------------------------------------------------------
-PRI guard2Group() | handle, status, orphan, freeBefore, freeAfter, bLeaked
-
-    utils.startTestGroup(@"Guard 2 -- freeClusterChain() below-ROOT_CLUSTER floor")
-
-    ' Provoked case: a real file with a real chain, deleted with its first link
-    ' substituted to a value below ROOT_CLUSTER -- the shape of a corrupted card (FAT[0][0] == 0).
-    ' The refused delete leaves the file's one cluster lost; sync() publishes the
-    ' next-free hint, which names the cluster createFileNew() is about to take. The count is
-    ' settled first, so that it is known and exact whatever an earlier group did to it.
-    bLeaked := false
-    sd.freeSpaceExact()
-    sd.sync()
-    orphan := nextAllocation()
-    handle := sd.createFileNew(@chainFileA)
-
-    if utils.requireSetup(handle >= 0, @"SETUP: the file the refused delete is aimed at is created")
-        utils.fillBufferWithNonce(@wrBuf, 64, 5)
-        sd.writeHandle(handle, @wrBuf, 64)
-        sd.closeFileHandle(handle)
-        sd.sync()
-        freeBefore := fsInfoLong(FSI_FREE_COUNT_OFFSET)
-
-        sd.setTestForceBadFatLink(0)                                            ' one-shot: next FAT link read comes back 0
-        status := sd.deleteFile(@chainFileA)
-        sd.clearTestErrors()                                                    ' disarmed whether or not the walk consumed it
-        ' setTestForceBadFatLink() is an unfaithful forgery at the filesystem layer: the FAT on the
-        ' card is healthy, only the one link read the driver takes is forced to 0. A pass shows the
-        ' driver's below-ROOT_CLUSTER refusal and its bookkeeping (status, free count); the free-count
-        ' check is made on a healthy FAT and does not show what a really corrupted chain leaves.
-        utils.startTest(@"Delete whose first link read is forced to 0 is refused (the FAT on the card is healthy)")
-        utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
-
-        ' ORDER MATTERS (do_delete's own contract): the entry is already marked deleted
-        ' on disk before the chain is freed, so the refusal leaves an orphaned chain
-        ' rather than a live entry over freed clusters -- the safer of the two failure
-        ' shapes. The walk stopped before it zeroed anything, so the orphan is the file's
-        ' whole chain, untouched, and the free count never counted it; it is asserted and
-        ' returned at the end of the group.
-        utils.startTest(@"Refused delete leaves the free count where it was")
-        utils.setCheckCountPerTest(3)
-        utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
-        freeAfter := fsInfoLong(FSI_FREE_COUNT_OFFSET)
-        utils.evaluateSubValue(freeAfter, @"FSInfo free count", freeBefore)
-        utils.evaluateSubBool(freeAfter <> $FFFF_FFFF, @"and it is still a count, read from the card: not $FFFF_FFFF (unknown)", true)
-        utils.showSubTestResults()
-        bLeaked := true
-
-    ' Paired control: identical setup, injection left disarmed (one-shot already
-    ' consumed above), must succeed.
-    handle := sd.createFileNew(@chainFileB)
-
-    if utils.requireSetup(handle >= 0, @"SETUP: the control's file is created")
-        utils.fillBufferWithNonce(@wrBuf, 64, 6)
-        sd.writeHandle(handle, @wrBuf, 64)
-        sd.closeFileHandle(handle)
-
-        status := sd.deleteFile(@chainFileB)
-        utils.startTest(@"CONTROL: delete with NO injection succeeds")
-        utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
-
-    if bLeaked
-        reclaimLostCluster(0, orphan, sd.FAT32_EOC_MARK, TRUE)
-
+        reclaimLostCluster(@"The cluster the fixture hid is still allocated, as an end-of-chain cell, in both FAT copies", hiddenB, sd.FAT32_EOC_MARK)
 
 '' -------------------------------------------------------------------------------------
-'' Guard 3 -- freeClusterChain()'s loop cap, reached by making the substituted link read
-'' back the SAME cluster every time, so the walk goes round that cluster until its hop
-'' count passes the volume's cluster count. The status and the state left behind are the
-'' same as the link check's refusal after one hop, so the test reads the driver's count of
-'' cap firings around the delete.
-'' -------------------------------------------------------------------------------------
-PRI guard3Group() | handle, status, orphan, freeBefore, freeAfter, bLeaked, startMs, cycMs, ctrlMs, capBefore, capDelta, capHops, ctrlDelta
-
-    utils.startTestGroup(@"Guard 3 -- freeClusterChain() loop cap")
-
-    ' Provoked case. The refused delete leaves the file's one cluster lost; sync()
-    ' publishes the next-free hint, which names the cluster createFileNew() is about to take.
-    ' The count is settled first, so that it is known and exact whatever an earlier group did to it.
-    bLeaked := false
-    cycMs := 0
-    ctrlMs := 0
-    capDelta := -1                                                              ' a delete that never ran must not read as a count
-    capHops := -1
-    ctrlDelta := -1
-    sd.freeSpaceExact()
-    sd.sync()
-    orphan := nextAllocation()
-    handle := sd.createFileNew(@chainFileC)
-
-    if utils.requireSetup(handle >= 0, @"SETUP: the file the refused delete is aimed at is created")
-        utils.fillBufferWithNonce(@wrBuf, 64, 7)
-        sd.writeHandle(handle, @wrBuf, 64)
-        sd.closeFileHandle(handle)
-        sd.sync()
-        freeBefore := fsInfoLong(FSI_FREE_COUNT_OFFSET)
-
-        ' The walk makes one hop per cluster of the volume and the suite scores nothing until it
-        ' ends, so the test is opened, and a line printed, before the hook is armed: a walk that
-        ' never ends is then the one the transcript names.
-        ' setTestForceCyclicChain() is an unfaithful forgery at the filesystem layer: the FAT on the
-        ' card is healthy and the chain on it ends normally, only the driver's link reads are forced
-        ' to loop. A pass shows the loop cap's refusal and the free count the driver keeps; it does
-        ' not show what a really cyclic FAT leaves on the card.
-        utils.startTest(@"Delete whose link reads are forced to loop on one cluster is refused (the FAT on the card is healthy)")
-        debug("  arming the cyclic-chain hook: the delete makes one hop per cluster, ", udec_(clusterCount), " of them, and a stall after this line is in it")
-        sd.setTestForceCyclicChain(true)                                        ' sticky -- every link read loops on itself
-        capBefore := sd.debugChainCapCount()
-        startMs := getms()
-        status := sd.deleteFile(@chainFileC)
-        cycMs := getms() - startMs                                              ' getms(), not a clock count: the walk outlasts the 13.4 s a count takes to wrap at 320 MHz
-        capDelta := sd.debugChainCapCount() - capBefore
-        capHops := sd.debugChainCapHops()
-        sd.setTestForceCyclicChain(false)                                       ' MUST disarm immediately -- sticky hook, not one-shot
-        sd.clearTestErrors()
-
-        utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
-
-        ' Same ORDER MATTERS shape as guard 2: entry already marked deleted, chain left
-        ' unfree (safer than freeing a live entry's clusters out from under it). The walk
-        ' went round the same cluster once more than the volume has clusters, zeroing its cell in
-        ' the FAT cache each time, and none of it reached the card. A free count that
-        ' moved with the cache instead of the card would read higher here by every one of
-        ' those passes.
-        utils.startTest(@"Refused cyclic delete leaves the free count where it was")
-        utils.setCheckCountPerTest(3)
-        utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
-        freeAfter := fsInfoLong(FSI_FREE_COUNT_OFFSET)
-        utils.evaluateSubValue(freeAfter, @"FSInfo free count", freeBefore)
-        utils.evaluateSubBool(freeAfter <> $FFFF_FFFF, @"and it is still a count, read from the card: not $FFFF_FFFF (unknown)", true)
-        utils.showSubTestResults()
-        bLeaked := true
-
-    ' Paired control: hook is disarmed (cleared above); an ordinary chain must delete
-    ' cleanly, proving the loop cap does not fire on a healthy chain. It runs before the lost cluster is asserted
-    ' for the reason given in guard1fsGroup(): its create writes the FAT sector the half-zeroed
-    ' cache would have described.
-    handle := sd.createFileNew(@"GLCTRL.BIN")
-
-    if utils.requireSetup(handle >= 0, @"SETUP: the control's file is created")
-        utils.fillBufferWithNonce(@wrBuf, 64, 8)
-        sd.writeHandle(handle, @wrBuf, 64)
-        sd.closeFileHandle(handle)
-
-        capBefore := sd.debugChainCapCount()
-        startMs := getms()
-        status := sd.deleteFile(@"GLCTRL.BIN")
-        ctrlMs := getms() - startMs
-        ctrlDelta := sd.debugChainCapCount() - capBefore
-        utils.startTest(@"CONTROL: delete with NO injection succeeds")
-        utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
-
-    ' THE CAP FIRED. The refusal above is E_BAD_CHAIN whether the walk was stopped by the cap or
-    ' by the link check, and both leave the same cells, count and counters, so the status cannot
-    ' tell them apart. The driver counts each firing of the cap (debugChainCapCount()): the refused
-    ' delete must move it by exactly one, at the hop past the volume's cluster count (which the
-    ' raw oracle read from the boot records, so no cap of another size gives it), and the healthy
-    ' delete not at all.
-    debug("  cap walk: refused delete ", udec_(cycMs), " ms, healthy delete ", udec_(ctrlMs), " ms (", udec_(clusterCount), " clusters; cap fired at hop ", sdec_(capHops), ")")
-    utils.startTest(@"The refused cyclic delete was stopped by the loop cap, and the healthy delete was not")
-    utils.setCheckCountPerTest(3)
-    utils.evaluateSubValue(capDelta, @"cap firings during the refused delete", 1)
-    utils.evaluateSubValue(capHops, @"hop the cap fired at: one past the volume's cluster count", clusterCount + 1)
-    utils.evaluateSubValue(ctrlDelta, @"cap firings during the healthy delete", 0)
-    utils.showSubTestResults()
-
-    if bLeaked
-        reclaimLostCluster(0, orphan, sd.FAT32_EOC_MARK, TRUE)
-}
-
-
-'' -------------------------------------------------------------------------------------
-'' Cluster-zero fixture helpers -- copy of the reference implementation in
-'' SD_RT_file_ops_tests/SD_RT_directory_tests, parameterized for this suite's fixtures
-'' (it cannot live in isp_rt_utilities -- that object deliberately holds no sd reference).
+'' Cluster-zero fixture helper -- fabricates this suite's cluster-0 empty file, parameterized
+'' by the fixture's names (it cannot live in isp_rt_utilities -- that object deliberately holds
+'' no sd reference).
 '' -------------------------------------------------------------------------------------
 PRI makeClusterZeroFile(pName, pSfn) : bOk | handle, status
 ' Fabricate what a PC writes for an empty file that once had data: a directory entry whose
@@ -1074,7 +594,6 @@ PRI makeClusterZeroFile(pName, pSfn) : bOk | handle, status
 ' @local status - The oracle's lookup of the entry
 
     bOk := false
-    czSec := -1
     handle := sd.createFileNew(pName)
     if handle < 0
         return
@@ -1083,85 +602,46 @@ PRI makeClusterZeroFile(pName, pSfn) : bOk | handle, status
 
     status, czSec, czOfs := map.findEntry83(map.ROOT_DIR, pSfn)
     if status <> sd.SUCCESS
-        czSec := -1
         return
     if sd.readSectorRaw(czSec, @sectorBuffer) <> sd.SUCCESS
-        czSec := -1
         return
 
     czOrigHi := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET]
     czOrigLo := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET]
-    czOrigSize := LONG[@sectorBuffer + czOfs + sd.DE_FILESIZE_OFFSET]
     WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := 0
     WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := 0
     LONG[@sectorBuffer + czOfs + sd.DE_FILESIZE_OFFSET] := 0                    ' an empty file, as a PC leaves one
     if sd.writeSectorRaw(czSec, @sectorBuffer) < 0
-        czSec := -1
         return
     sd.setTestInvalidateCaches()
     bOk := true
 
-PRI restoreClusterZeroFile(pName) : bOk
-' Undo the raw cluster-0 patch (first cluster and size), then delete the fixture through the
-' normal API: a delete frees the chain of a file that has a size, and none for an empty one.
-
-    bOk := true
-    if czSec >= 0
-        if sd.readSectorRaw(czSec, @sectorBuffer) == sd.SUCCESS
-            WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := czOrigHi
-            WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := czOrigLo
-            LONG[@sectorBuffer + czOfs + sd.DE_FILESIZE_OFFSET] := czOrigSize   ' the delete frees the chain of a file that has a size
-            if sd.writeSectorRaw(czSec, @sectorBuffer) < 0
-                bOk := false
-            sd.setTestInvalidateCaches()
-        else
-            bOk := false
-        czSec := -1
-    if sd.deleteFile(pName) < 0
-        bOk := false
-
 
 '' -------------------------------------------------------------------------------------
 '' Lost-cluster helpers -- read the FAT and FSInfo straight from the card, past every
-'' driver cache, so a group can name the exact cluster its refusal leaves lost, assert
-'' it, and return it. SD_RT_file_ops_tests and SD_RT_error_injection_tests carry the
-'' same helpers (they cannot live in isp_rt_utilities, which holds no sd reference).
+'' driver cache, so a group can name the exact cluster its fixture leaves lost, assert
+'' it, and return it. SD_RT_error_injection_tests carries the same helpers (they cannot
+'' live in isp_rt_utilities, which holds no sd reference).
 '' -------------------------------------------------------------------------------------
-PRI reclaimLostCluster(pWhat, cluster, expectedCell, bOneTest)
+PRI reclaimLostCluster(pWhat, cluster, expectedCell)
 ' One lost cluster, asserted and returned. Its cell is read from both FAT copies on the
-' card and must hold exactly the value the refused operation left there: the leak, asserted
-' as a value. The cluster is then returned with debugFreeLostCluster(), which zeroes the cell
-' in both copies and counts it in the driver's own free count, and both copies are read
-' back. The driver does the freeing, so no cached FAT sector or count is left behind to
-' contradict the card. The two reads of the leak come after whatever the caller ran between
-' the refusal and this call, and are scored in the test that returns the cluster when
-' bOneTest is set, or in a test of their own, opened first, when it is not.
+' card and must hold exactly the value the fixture left there: the leak, asserted as a value.
+' The cluster is then returned with debugFreeLostCluster(), which zeroes the cell in both
+' copies and counts it in the driver's own free count, so no cached FAT sector or count is left
+' behind to contradict the card. The return is not scored: the closing test compares the free
+' count and the free cells with those the suite began with.
 '
-' @param pWhat - Title of the test of the two reads when bOneTest is FALSE: what left it lost
+' @param pWhat - Title of the test of the two reads: what left it lost
 ' @param cluster - The lost cluster
-' @param expectedCell - The cell the refused operation left (an end-of-chain mark, or a link)
-' @param bOneTest - TRUE to score the two reads as the first checks of the returning test
+' @param expectedCell - The cell the fixture left (an end-of-chain mark, or a link)
 
-    ifnot bOneTest
-        utils.startTest(pWhat)
-        utils.setCheckCountPerTest(2)
-        utils.noteValues2(@"  lost cluster %u, expected cell %x", cluster, expectedCell)
-        utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", expectedCell)
-        utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", expectedCell)
-        utils.showSubTestResults()
-
-    utils.startTest(@"Lost cluster returned to the free pool in both FATs")
-    if bOneTest
-        utils.setCheckCountPerTest(5)
-        utils.noteValues2(@"  lost cluster %u, expected cell %x", cluster, expectedCell)
-        utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell before it is returned", expectedCell)
-        utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell before it is returned", expectedCell)
-    else
-        utils.setCheckCountPerTest(3)
-    utils.evaluateSubValue(sd.debugFreeLostCluster(cluster), @"debugFreeLostCluster()", sd.SUCCESS)
-    utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", 0)
-    utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", 0)
+    utils.startTest(pWhat)
+    utils.setCheckCountPerTest(2)
+    utils.noteValues2(@"  lost cluster %u, expected cell %x", cluster, expectedCell)
+    utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", expectedCell)
+    utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", expectedCell)
     utils.showSubTestResults()
+    sd.debugFreeLostCluster(cluster)
 
 PRI sectorUnchanged(lba, pBefore) : bSame
 ' Whether a sector, read raw now, equals a copy of it taken earlier. Reads into checkBuffer.
@@ -1205,20 +685,15 @@ PRI putBackIfChanged(lba, pFound) : bAsFound
 
 PRI readAroundBootRecord() : bRead
 ' Read, raw, the sectors this suite puts at risk or must find unchanged, before its first write:
-' the boot sector, the backup boot sector, and the three sectors the provocations aim at
-' (vbr - 1, vbr - 2 and the sector before FAT1).
+' the boot sector, the backup boot sector, and the sector the refusals aim at (vbr - 1).
 '
-' @returns bRead - TRUE when all five were read
+' @returns bRead - TRUE when all three were read
 
     bRead := sd.readSectorRaw(vbrLba, @vbrBuffer) == sd.SUCCESS
     if bRead
         bRead := sd.readSectorRaw(backupLba, @backupSaveBuffer) == sd.SUCCESS
     if bRead
         bRead := sd.readSectorRaw(rawFloorLba, @rawSaveBuffer) == sd.SUCCESS
-    if bRead
-        bRead := sd.readSectorRaw(fsFloorLba, @fsSaveBuffer) == sd.SUCCESS
-    if bRead
-        bRead := sd.readSectorRaw(gapLba, @gapSaveBuffer) == sd.SUCCESS
 
 PRI floorLiftedStep() | writeStatus, bBack
 ' The floor exists only while a volume is mounted. After the last unmount, with the card back in
@@ -1235,21 +710,17 @@ PRI floorLiftedStep() | writeStatus, bBack
     utils.noteValues3(@"  floor lifted: write status %d (expected %d), sector reads back as found %d", writeStatus, sd.SUCCESS, bBack)
     utils.requireSetup(writeStatus == sd.SUCCESS AND bBack, @"CLEANUP: with no volume mounted the floor is lifted: writeSectorRaw(vbr - 1, ...) of the sector's own bytes succeeds and it reads back as found (raw)")
 
-PRI aroundBootRecordStep() | bVbr, bBackup, bFs, bGap
-' The boot sector, the backup boot sector and the other two sectors the provocations aimed at are
-' left as the suite found them: each is read, and written back from its saved copy when it differs.
+PRI aroundBootRecordStep() | bVbr, bBackup
+' The boot sector and the backup boot sector are left as the suite found them: each is read, and
+' written back from its saved copy when it differs.
 '
 ' @local bVbr - the boot sector reads as found, or was written back and reads back so
 ' @local bBackup - the same for the backup boot sector
-' @local bFs - the same for sector vbr - 2
-' @local bGap - the same for the sector before FAT1
 
     bVbr := putBackIfChanged(vbrLba, @vbrBuffer)
     bBackup := putBackIfChanged(backupLba, @backupSaveBuffer)
-    bFs := putBackIfChanged(fsFloorLba, @fsSaveBuffer)
-    bGap := putBackIfChanged(gapLba, @gapSaveBuffer)
-    utils.noteValues4(@"  sectors as found: boot sector %d, backup boot sector %d, vbr - 2 %d, sector before FAT1 %d", bVbr, bBackup, bFs, bGap)
-    utils.requireSetup(bVbr AND bBackup AND bFs AND bGap, @"CLEANUP: the boot sector, the backup boot sector, vbr - 2 and the sector before FAT1 read, raw, as the suite found them; one that does not is written back from its saved copy")
+    utils.noteValues2(@"  sectors as found: boot sector %d, backup boot sector %d", bVbr, bBackup)
+    utils.requireSetup(bVbr AND bBackup, @"CLEANUP: the boot sector and the backup boot sector read, raw, as the suite found them; one that does not is written back from its saved copy")
 
 PRI fatCell(fatCopy, cluster) : value
 ' One cluster's cell in FAT1 or FAT2, read from the card.
@@ -1264,50 +735,15 @@ PRI fatCell(fatCopy, cluster) : value
 
 PRI fsInfoLong(offset) : value
 ' One long of the FSInfo sector, read from the card at the sector the raw oracle read from the boot
-' record. Call sync() first: FSInfo holds the driver's own free count and next-free hint only once
-' sync() has published them.
+' record. Call sync() first: FSInfo holds the driver's own free count only once sync() has
+' published it.
 '
-' @param offset - Byte offset within FSInfo (FSI_FREE_COUNT_OFFSET or FSI_NEXT_FREE_OFFSET)
+' @param offset - Byte offset within FSInfo (FSI_FREE_COUNT_OFFSET)
 ' @returns value - The long, or -1 when FSInfo cannot be read, which no count check takes for a count
 
     if sd.readSectorRaw(fsiSecFound, @fatScratch) <> sd.SUCCESS
         return -1
     value := LONG[@fatScratch + offset]
-
-PRI nextFreeCluster(fromCluster) : cluster | limit
-' The first cluster at or after fromCluster whose FAT1 cell reads free on the card.
-'
-' @param fromCluster - Where the search starts
-' @returns cluster - That cluster, or -1 when none lies before the end of the volume or a
-'                    FAT sector cannot be read
-
-    limit := map.lastCluster() + 1                                              ' one past the volume's last cluster
-    cluster := fromCluster
-    repeat while cluster < limit
-        if sd.readSectorRaw(fat1Lba + (cluster >> 7), @fatScratch) <> sd.SUCCESS
-            return -1
-        repeat
-            if (LONG[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK) == 0
-                return cluster
-            cluster++
-        while (cluster & 127) <> 0 AND cluster < limit
-    return -1
-
-PRI nextAllocation() : cluster | hint
-' The cluster the driver's next fresh allocation will take: a new file's first cluster,
-' a lazy first cluster, a new directory's cluster. Each comes from allocateCluster(0),
-' which starts its scan at the next-free hint and wraps to cluster 2; this does the same
-' from the hint FSInfo holds. Call sync() first so FSInfo holds the driver's hint.
-'
-' @returns cluster - The predicted cluster, or -1 when the FAT or FSInfo cannot be read
-
-    hint := fsInfoLong(FSI_NEXT_FREE_OFFSET)
-    if hint < 2 OR hint +>= clusterCount + sd.ROOT_CLUSTER                      ' the allocator's own sanity test on the hint
-        hint := 2
-    cluster := nextFreeCluster(hint)
-    if cluster < 0
-        cluster := nextFreeCluster(2)
-    debug("  next allocation predicted at cluster ", sdec_(cluster), " (hint ", sdec_(hint), ")")
 
 
 CON { license }

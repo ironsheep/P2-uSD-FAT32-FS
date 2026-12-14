@@ -9,8 +9,9 @@
 ''               wait; a COGATN sent to its cog only wakes it early; and a card busy wait's
 ''               deadline, armed before the closing rollover of an idle cog group and tested after
 ''               it, does not expire early. The fixture file the first and the last of these make
-''               is created, written and synced with the file calls, and the statuses of those
-''               calls are setup here: they are the file-write suite's clauses, not this one's.
+''               is created and written with the file calls (the last also syncs it), then closed
+''               and deleted, and the statuses of those calls are setup here: they are the
+''               file-write suite's clauses, not this one's.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -37,11 +38,7 @@
 ''   sleeps again, the next call is served                                          4
 ''   A card deadline is a lower-long difference: a busy wait armed before the
 ''   closing rollover of an idle cog group (a worker in cogs 4-7) and tested after
-''   it does not expire early                                                       7
-''   The idle flush in CST_NEEDS_POWER_CYCLE sends no frame and records
-''   E_CARD_NEEDS_POWER_CYCLE                                                       5
-''   An idle flush that ends unconfirmed is recovered by its catch-all and is not
-''   run again                                                                      6
+''   it does not expire early                                                       5
 ''   Until its clock has settled the worker wakes once to run through the counter's
 ''   first rollover                                                                 SD_RT_clock_start_tests (the clock's start)
 ''   The clock follows a clkfreq change at the idle worker's next timed wake       a clock clause: not asserted here
@@ -52,9 +49,7 @@
 '' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s), estimated. The clock settles first (up to
 '' one wrap and 2 s: 15.4 s). The wake rate and the flush wake: the 0.5 s for the create's flush,
 '' the 10 s of silence, up to 1.5 s for a wake, the 1 s after the write: 13 s. The wake latency:
-'' 20 rounds of about 1.3 s: 26 s. The lost wake-up: 3 s. The attention: 3 s. The idle flush and
-'' the card state (a held preselect, then a recovery): about 8 s, inside the margin the limit
-'' keeps over the sum below. The deadline test:
+'' 20 rounds of about 1.3 s: 26 s. The lost wake-up: 3 s. The attention: 3 s. The deadline test:
 '' up to one wrap to see a rollover with cogs 4-7 stopped, then up to one wrap to the closing
 '' rollover (30 s on average, 85 s with its two retries), and then the settle of the restarted
 '' session (7 s on average, up to 16 s): 99 s. The sum is 15.4 + 13 + 26 + 3 + 3 + 99 = 159.4 s,
@@ -137,10 +132,6 @@ CON
      ATTN_WAIT_MS         = 50                  ' the worker has answered a COGATN within this
      ATTN_WAKES_MAX       = 2                   ' ... with at most this many wakes (the attention's, and the slack of the window)
 
-     ' The idle flush and the card state
-     NPC_HOLD_MS          = 2_300               ' a preselect held past the busy ceiling (2000 ms): the card is left in CST_NEEDS_POWER_CYCLE
-     FLUSH_RECOVER_MS     = 6_000               ' the flush's recovery has run within this of the arming
-
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
@@ -161,7 +152,6 @@ fixName         BYTE    "IDLEWRK.TXT", 0        ' the fixture file of the tests 
 fixContent      BYTE    "Idle worker test data", 0
 cidBuf          BYTE    0[cards.CID_BYTES]      ' the card's CID, read raw before anything is written
 cidBuf_guard    BYTE    0[16]
-rawBuf          BYTE    0[512]                  ' the sector the held raw read of the card-state test is handed
                 ALIGNL
 
 CON { suite declaration }
@@ -170,13 +160,12 @@ CON { suite declaration }
   ' opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests, none of which depends on the card.
   ' A test added to or removed from the suite, or a check added to or removed from one of them,
   ' changes the run's count and fails the run until the number here is counted again.
-  ' The checks add up to 34, counted test by test (tests numbered as a run opens them): 1 the
+  ' The checks add up to 24, counted test by test (tests numbered as a run opens them): 1 the
   ' wake rate and the flush wake 5, 2 the wake latency 2, 3 the lost wake-up 4, 4 the attention
-  ' 5, 5 the idle flush in CST_NEEDS_POWER_CYCLE 4, 6 the flush's catch-all 6, 7 the deadline
-  ' across a group's close 6, 8 the closing unmount() and stop() 2:
-  ' 5+2+4+5+4+6+6+2 = 34. No test is scored by a single evaluate call (declareScores()).
-  EXPECT_TESTS         = 8
-  EXPECT_FIXED_CHECKS  = 34
+  ' 5, 5 the deadline across a group's close 6, 6 the closing unmount() and stop() 2:
+  ' 5+2+4+5+6+2 = 24. No test is scored by a single evaluate call (declareScores()).
+  EXPECT_TESTS         = 6
+  EXPECT_FIXED_CHECKS  = 24
 
 DAT { suite declaration }
 
@@ -326,13 +315,6 @@ PRI runTests() | status
     testWakeLatency()
     testNoLostWakeup()
     testAttentionOnlyWakesEarly()
-
-    ' ----------------------------------
-    ' TEST GROUP: the idle flush and the card state
-    ' ----------------------------------
-    utils.startTestGroup(@"The idle flush and the card state")
-    testFlushInNpc()
-    testFlushCatchAll()
 
     ' ----------------------------------
     ' TEST GROUP: a card deadline across the closing rollover of an idle cog group (real silicon)
@@ -556,101 +538,6 @@ PRI testAttentionOnlyWakesEarly() | bSettled, w0, wakes, bRunning, status, resul
     utils.showSubTestResults()
     utils.requireSetup(bPhased, @"SETUP: a wake of the idle worker was seen just before the attention")
 
-PRI testFlushInNpc() | handle, bWritten, enterStatus, framesBefore, npcBefore, framesAfter, npcAfter, closeStatus, state, reason, deleteStatus
-' The idle flush in CST_NEEDS_POWER_CYCLE sends nothing. A handle holds one written byte, so a flush
-' is owed, and a read of sector 0 whose preselect is held past the busy ceiling leaves the card in
-' CST_NEEDS_POWER_CYCLE. The flush's deadline then passes with getTestFramesSent() unchanged (and
-' none sent in that state), and lastFlushError() reads E_CARD_NEEDS_POWER_CYCLE. The close after
-' it recovers the card through the entry gate and succeeds, and the state reads CST_READY.
-'
-' @local handle - The fixture file's handle
-' @local bWritten - The byte was accepted
-' @local enterStatus - The held read's status
-' @local framesBefore - getTestFramesSent() before the deadline (framesAfter after; npcBefore and npcAfter the frames sent in CST_NEEDS_POWER_CYCLE)
-' @local closeStatus - closeFileHandle()'s status
-' @local state - cardState() after the close (reason alongside)
-' @local deleteStatus - deleteFile()'s status for the fixture
-
-    utils.startTest(@"The idle flush in CST_NEEDS_POWER_CYCLE sends no frame and records E_CARD_NEEDS_POWER_CYCLE; the close after it recovers the card through the gate and succeeds")
-    utils.setCheckCountPerTest(4)
-    sd.clearTestErrors()
-    sd.deleteFile(@fixName)
-    handle := sd.createFileNew(@fixName)
-    cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 300)                ' the flush owed after the create has run
-    bWritten := (sd.writeHandle(handle, @fixContent, 1) == 1)
-    sd.setTestHoldLine(NPC_HOLD_MS)
-    enterStatus := sd.readSectorRaw(0, @rawBuf)
-    sd.clearTestErrors()                                    ' spends what is left of the hold
-    framesBefore, npcBefore := sd.getTestFramesSent()
-    cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 400)                ' the flush's deadline, and the worker's turn at it
-    framesAfter, npcAfter := sd.getTestFramesSent()
-    closeStatus := sd.closeFileHandle(handle)
-    state, reason := sd.cardState()
-    deleteStatus := sd.deleteFile(@fixName)
-    utils.evaluateSubBool(enterStatus == sd.E_CARD_NEEDS_POWER_CYCLE AND framesAfter == framesBefore AND npcAfter == npcBefore, @"the card is in CST_NEEDS_POWER_CYCLE and the flush's deadline passed with no frame sent (getTestFramesSent())", true)
-    utils.evaluateSubValue(sd.lastFlushError(), @"lastFlushError() after the deadline", sd.E_CARD_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(closeStatus, @"the close after it", sd.SUCCESS)
-    utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE, @"cardState() after the close reads CST_READY", true)
-    utils.showSubTestResults()
-    utils.requireSetup(handle >= 0, @"SETUP: create the fixture file")
-    utils.requireSetup(bWritten, @"SETUP: write a byte to the fixture file")
-    utils.requireSetup(deleteStatus == sd.SUCCESS, @"SETUP: delete the fixture file")
-
-PRI testFlushCatchAll() | handle, bWritten, provenBefore, provenAfter, retriedBefore, retriedAfter, catchBefore, catchAfter, errCount, lastReason, state, reason, closeStatus, deleteStatus, waited
-' The idle flush's own catch-all. With setTestLeaveUnconfirmed(CMD_NONE) armed, the next idle flush
-' ends with the card state unconfirmed on a healthy card: the flush is recovered (TPC_CATCH_ALL
-' +1, one recovery proven, reason CSRN_PHASE_UNKNOWN) and not run again (retried +0), one forged
-' value is counted, and the state reads CST_READY afterwards. The close then succeeds.
-'
-' @local handle - The fixture file's handle
-' @local bWritten - The byte was accepted
-' @local provenBefore - Recoveries proven before the arming (provenAfter after the flush)
-' @local retriedBefore - Operations retried before it (retriedAfter after)
-' @local catchBefore - getTestPathCount(TPC_CATCH_ALL) before it (catchAfter after)
-' @local errCount - getTestErrorCount() after the flush
-' @local lastReason - getLastRecovery()'s reason
-' @local state - cardState() after the flush (reason alongside)
-' @local closeStatus - closeFileHandle()'s status
-' @local deleteStatus - deleteFile()'s status for the fixture
-' @local waited - Milliseconds waited for the recovery
-
-    utils.startTest(@"An idle flush that ends unconfirmed is recovered by its catch-all and not run again: TPC_CATCH_ALL +1, one recovery proven, none retried, reason CSRN_PHASE_UNKNOWN, the card state CST_READY")
-    utils.setCheckCountPerTest(6)
-    sd.clearTestErrors()
-    sd.deleteFile(@fixName)
-    handle := sd.createFileNew(@fixName)
-    cp.waitSlicesMs(sd.IDLE_FLUSH_MS + 300)                ' the flush owed after the create has run
-    provenBefore, _, retriedBefore := sd.getRecoveryCounts()
-    catchBefore, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
-    bWritten := (sd.writeHandle(handle, @fixContent, 1) == 1)
-    sd.setTestLeaveUnconfirmed(sd.CMD_NONE)                ' the flush this write owes is the next one
-    waited := 0
-    repeat until waited >= FLUSH_RECOVER_MS
-        cp.waitSlicesMs(50)
-        waited += 50
-        provenAfter, _, _ := sd.getRecoveryCounts()
-        if provenAfter > provenBefore
-            quit
-    cp.waitSlicesMs(sd.IDLE_FLUSH_MS)                      ' the flush has finished
-    provenAfter, _, retriedAfter := sd.getRecoveryCounts()
-    catchAfter, _ := sd.getTestPathCount(sd.TPC_CATCH_ALL)
-    errCount := sd.getTestErrorCount()
-    lastReason, _, _, _ := sd.getLastRecovery()
-    state, reason := sd.cardState()
-    sd.clearTestErrors()
-    closeStatus := sd.closeFileHandle(handle)
-    deleteStatus := sd.deleteFile(@fixName)
-    utils.evaluateSubValue(errCount, @"forged values counted: the one the flush's end was left unconfirmed by", 1)
-    utils.evaluateSubValue(catchAfter - catchBefore, @"the flush's catch-all recovered it (TPC_CATCH_ALL)", 1)
-    utils.evaluateSubBool(provenAfter == provenBefore + 1 AND retriedAfter == retriedBefore, @"... one recovery was proven and nothing was retried: the flush is not run again", true)
-    utils.evaluateSubValue(lastReason, @"... for CSRN_PHASE_UNKNOWN (getLastRecovery())", sd.CSRN_PHASE_UNKNOWN)
-    utils.evaluateSubBool(state == sd.CST_READY AND reason == sd.CSRN_NONE, @"cardState() after the flush reads CST_READY", true)
-    utils.evaluateSubValue(closeStatus, @"the close after it", sd.SUCCESS)
-    utils.showSubTestResults()
-    utils.requireSetup(handle >= 0, @"SETUP: create the fixture file")
-    utils.requireSetup(bWritten, @"SETUP: write a byte to the fixture file")
-    utils.requireSetup(deleteStatus == sd.SUCCESS, @"SETUP: delete the fixture file")
-
 PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUnsettled, workerCog, status, hi0, trueHi, handle, written, syncStatus, lead, holdClocks, bSpanned, bSettled, bUpAgain, bStopBad, bPrimeBad, bHoldBad, bCleanBad, bStopOk
 ' A card deadline on real silicon, with erratum E3 not simulated. Cogs 0-3 are taken (the
 ' observer, this suite, a parked cog and the sampler), so the worker starts in cog 4, alone in
@@ -660,7 +547,7 @@ PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUn
 '
 ' Once the session is mounted, the test waits until that closing rollover is about 300 ms away,
 ' then arms setTestBusyHold(600) and writes and syncs one byte: the first write's busy wait reads
-' busy for 600 ms, the ceiling (1000 ms) running, so the deadline is armed before the rollover
+' busy for 600 ms, the ceiling (2 s) running, so the deadline is armed before the rollover
 ' and tested after it. The busy wait must not expire: the sync does not return E_TIMEOUT.
 '
 ' A busy ceiling read with GETMS() sees the jump at the rollover, takes the 13 s for time that

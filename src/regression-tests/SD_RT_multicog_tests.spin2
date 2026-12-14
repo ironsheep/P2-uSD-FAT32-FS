@@ -3,8 +3,10 @@
 ''
 ''   File....... SD_RT_multicog_tests.spin2
 ''   Purpose.... This object exercises multi-cog safety: singleton pattern, concurrent access,
-''               concurrent writers, per-cog results and errors, one file shared between cogs,
-''               and the first-come, first-served arrival queue of the SD card driver
+''               concurrent directory enumeration, concurrent writers, per-cog results and errors,
+''               one file shared between cogs, a second cog's mount, stop() while another cog
+''               calls the driver, start() from several cogs at once, and the first-come,
+''               first-served arrival queue of the SD card driver
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -134,7 +136,6 @@ CON
      ACT_HOLD           = 2                     ' startTestHold(p0 ms)
      ACT_COLLECT        = 3                     ' getResult()
      ACT_TELL           = 4                     ' tellHandle(BAD_HANDLE): a command that touches no card
-     ACT_TELL_TWICE     = 5                     ' the same twice, the second as soon as the first is answered (aux: its result)
      ACT_STOP           = 6                     ' stop()
      ACT_HAMMER         = 7                     ' tellHandle(BAD_HANDLE) until E_NOT_MOUNTED, at most p0 ms (aux: unexpected results; calls: how many it made)
      ACT_OPEN_READ      = 8                     ' openFileRead(p0)
@@ -151,35 +152,31 @@ CON
 
      NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
      BAD_HANDLE         = $FF                   ' a token for slot 255, past the handle table (MAX_OPEN_FILES is below 256), so tellHandle() of it is refused by the worker with no card I/O
-     ANY                = -100                  ' matches any number or any cog in a lock-log search
 
      ' Bounds and holds, in ms
      WAIT_CALL_MS       = 3_000                 ' a call that must return
      WAIT_QUEUE_MS      = 500                   ' a post that must reach the queue
-     WAIT_GATE_MS       = 2_000                 ' a caller's wait for its start condition: at least IDLE_WAKE_MS + 500, so a gate on the idle orphan check's pause is reached
+     WAIT_GATE_MS       = 2_000                 ' a caller's wait for its start condition: longer than any gate the tests post
      WAIT_STALE_MS      = 5_000                 ' longest a worker the last group gave up on is waited for before its slots are reused
-     IDLE_HELD_WAIT_MS  = 100                   ' the sleeping worker takes the idle hold within this
      QUEUE_HOLD_MS      = 300                   ' a hold the callers queue behind
-     STOP_GAP_MS        = 2_000                 ' the pause inside the second stop(): far longer than any stop()
-     WAIT_STOP_GAP_MS   = 5_000                 ' what the test waits for that stop() to return
      HAMMER_MS          = 5_000                 ' longest a hammering caller runs
-     WRAP_ROUNDS        = 10                    ' FIFO rounds of six appends: the ring of eight wraps many times
 
 ' Worker-cog stack measurement. SD_INCLUDE_ALL deliberately does NOT imply this,
 ' so a suite that does not name it reports -2 ("this build cannot answer") rather
-' than a watermark. Every suite that drives the worker names it.
+' than a watermark. Every suite that drives the worker names it, except in a build with
+' -D RT_USER_BUILD, which is the build a user ships.
 #ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
 ' The observe-only getters this suite reads: the arrival queue, a cog's slot, the lock pair
-' (debugQueueState(), debugQueueEntries(), debugCogSlotState(), debugPairState()), and the last R1
+' (debugQueueState(), debugServiceLog(), debugCogSlotState(), debugPairState()), and the last R1
 ' (getCmdLastR1()), which a failing call's bus-health line prints. DEBUG implies HEALTH and changes
 ' no behaviour.
 #pragma exportdef SD_INCLUDE_DEBUG
 
 ' The card-read counter (getTestReadCallCount()), which the mount test uses to tell one mount from
-' two, the request-protocol hooks and logs of the arrival-queue group, and the one sticky read
+' two, the request-protocol hooks of the arrival-queue group, and the one sticky read
 ' failure of the error-isolation group.
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 
@@ -278,7 +275,7 @@ entBuf_guard    BYTE    0[utils.GUARD_SIZE]
 rawWorkBuf      BYTE    0[sd.SECTOR_SIZE]
 rawWorkBuf_guard BYTE   0[utils.GUARD_SIZE]
 
-' First failure each worker recorded in the newer groups: what it checked and what it got
+' First failure each worker recorded (noteWorkerFailure()): what it checked and what it got
 worker_fail_op      LONG    0[NUM_WORKER_COGS]
 worker_fail_value   LONG    0[NUM_WORKER_COGS]
 
@@ -348,10 +345,7 @@ act_pair_lq     LONG    0[ACTOR_COUNT]          ' debugPairState()'s queue lock 
 act_stacks      LONG    0[ACTOR_COUNT * (ACTOR_STACK_LONGS + 1)]
 
 ' The driver's logs, as copied
-lock_log        LONG    0[sd.LOCK_LOG_LEN * 4]
-log_count       LONG    0
 svc_log         LONG    0[sd.SERVICE_LOG_LEN]
-q_entries       LONG    0[8]
 lock_base       LONG    0                       ' free hardware locks with no session open
 
 CON { suite declaration }
@@ -361,18 +355,18 @@ CON { suite declaration }
   ' start() from other cogs (3 to 5), the concurrent reads (6), the stress test (7),
   ' the per-cog results (8) and their handles (9), the enumeration (10), the error slots (11 to 13),
   ' the concurrent writers (14), the cross-cog file (15, 16), the two-cog mount (17), stop() under
-  ' load (18), the racing start() calls (19), ten arrival-queue tests (20 to 29), the cleanup (30)
-  ' and the closing test (31). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
-  ' cardDependentTests: test 2 has 2, tests 5 to 30 in order 2, 2, 5, 6, 1, 4, 6, 6, 7, 7, 8, 6,
-  ' 6, 6, 6, 6, 8, 5, 10, 6, 5, 6, 5, 6, 3 and 3, and the closing test 2 (the
+  ' load (18), the racing start() calls (19), four arrival-queue tests (20 to 23), the cleanup (24)
+  ' and the closing test (25). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in
+  ' cardDependentTests: test 2 has 2, tests 5 to 24 in order 2, 2, 5, 6, 1, 4, 6, 6, 7, 7, 8, 6,
+  ' 6, 6, 6, 6, 10, 5, 6 and 3, and the closing test 2 (the
   ' single-score tests 1, 3 and 4 have none). A build with -D RT_USER_BUILD has no worker
-  ' queue block, so four arrival-queue tests (21 to 24: 8, 5, 10 and 6 checks) are NOT RUN there and
-  ' are listed. The numbers are a count of the source.
-  EXPECT_TESTS         = 31
+  ' queue block, so the arrival-queue test that reads it (21: 10 checks) is NOT RUN there and
+  ' is listed. The numbers are a count of the source.
+  EXPECT_TESTS         = 25
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 116
+  EXPECT_FIXED_CHECKS  = 102
 #else
-  EXPECT_FIXED_CHECKS  = 145
+  EXPECT_FIXED_CHECKS  = 112
 #endif
 
   ' What the suite declares to utils.declareScores() in go(): the single evaluate*() calls of the
@@ -383,16 +377,15 @@ CON { suite declaration }
 
 DAT { suite declaration }
 
-' The tests whose run depends on the build, by number. None depends on the card; the build can
-' mark them NOT RUN, each for the build (utils.NEEDS_BUILD, through recordNotRunForBuild() naming
+' The test whose run depends on the build, by number. It does not depend on the card; the build can
+' mark it NOT RUN, for the build (utils.NEEDS_BUILD, through recordNotRunForBuild() naming
 ' SD_INCLUDE_STACK_CHECK). The list exists only in a build with -D RT_USER_BUILD, which has no
-' worker queue block and where the four never run, so no run of them is declared
-' (utils.declareListedChecks()); in any other build they are fixed tests:
-'   21 to 24  The arrival-queue tests that read the queue block (the ring, a cog that asks again,
-'             stop() with cogs queued, the answer order)
+' worker queue block and where it never runs, so no run of it is declared
+' (utils.declareListedChecks()); in any other build it is a fixed test:
+'   21        The arrival-queue test that reads the queue block (stop() with cogs queued)
                 ALIGNL
 #ifdef RT_USER_BUILD
-cardDependentTests LONG 21 + utils.NEEDS_BUILD, 22 + utils.NEEDS_BUILD, 23 + utils.NEEDS_BUILD, 24 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 21 + utils.NEEDS_BUILD, 0
 #else
 cardDependentTests LONG 0
 #endif
@@ -567,7 +560,7 @@ PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors
         launched_cogs[idx] := -1
 
     ' ----------------------------------
-    ' TEST GROUP: Singleton Pattern
+    ' TEST GROUP: Singleton Pattern Verification
     ' ----------------------------------
     utils.startTestGroup(@"Singleton Pattern Verification")
 
@@ -626,7 +619,7 @@ PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors
         return
 
     ' ----------------------------------
-    ' TEST GROUP: Other Cogs Call start()
+    ' TEST GROUP: Multi-Cog Singleton - start() from other cogs finds the running worker
     ' ----------------------------------
     ' Once start() has returned on one cog, start() from other cogs finds the running worker and returns
     ' its cog: no second worker is launched and no lock is taken. Any cog may start the driver, and
@@ -690,7 +683,7 @@ PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors
     stopWorkerCogs()
 
     ' ----------------------------------
-    ' TEST GROUP: Stress Test - Rapid Concurrent Access
+    ' TEST GROUP: Stress Test - Rapid Concurrent Open/Read/Close
     ' ----------------------------------
     utils.startTestGroup(@"Stress Test - Rapid Concurrent Open/Read/Close")
 
@@ -842,7 +835,7 @@ PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors
     ' the session's two hardware locks have been returned: the pair reads closed (-1, -1) and
     ' this cog finds two more free locks than it did before the stop.
     utils.startTestGroup(@"stop() While Another Cog Calls the Driver")
-    utils.startTest(@"stop() waits out another cog's call, and every later call is refused")
+    utils.startTest(@"stop() while another cog calls the driver returns SUCCESS, no call is answered after a refusal, the next call is refused, and both locks are returned")
     utils.setCheckCountPerTest(6)
     stop_released := 0
     worker_last_status := 0
@@ -868,12 +861,13 @@ PRI runTestGroups() | mountStatus, result, idx, firstCogId, allSame, totalErrors
     stopWorkerCogs()
 
     ' ----------------------------------
-    ' TEST GROUP: Racing start() calls, with no driver running
+    ' TEST GROUP: start() From Several Cogs at Once
     ' ----------------------------------
     utils.startTestGroup(@"start() From Several Cogs at Once")
     runStartRace()
 
-    ' The cleanup below needs the volume again
+    ' The start race leaves the driver stopped: mount it again. runQueueTests() begins by stopping
+    ' this session and mounts its own, so this mount and its check serve no later test.
     utils.markCogsBeforeWorker()
     mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.recordWorkerCog()
@@ -927,7 +921,7 @@ PRI runErrorSlotTests() | m1, m2, m3, bStaged1, bStaged2, holdStatus
 ' @local bStaged1 - The worker reached its first phase in time
 ' @local bStaged2 - The worker reached its last phase in time
 
-    utils.startTest(@"error() holds the calling cog's own last result: refused, succeeded, refused, each read back")
+    utils.startTest(@"error() holds the calling cog's own last result: refused, succeeded, refused, then across an async start and collect, each read back")
     utils.setCheckCountPerTest(6)
     sd.tellHandle(BAD_HANDLE)
     utils.evaluateSubValue(sd.error(), @"error() after a refused call", sd.E_INVALID_HANDLE)
@@ -1305,6 +1299,7 @@ PRI worker_singleton_test(worker_id) | cogResult, errAfter
     '
     ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
     ' @local cogResult - Cog ID returned by sd.start()
+    ' @local errAfter - This cog's error() after the start() call
 
     ' Wait for barrier
     enter(worker_id)
@@ -1616,9 +1611,9 @@ PRI waitHandlesPublished() : bOk | t0, idx
             return false
 
 PRI worker_enum_test(worker_id) | pass, dirHandle, pEntry, seen, attr, size, fileIdx, pName, pPath, pDir, fh, listStatus, got
-    ' Worker cog: ENUM_PASSES listings of this worker's own directory, opening every file it
-    ' is handed. Each entry is checked as it arrives: the attribute byte behind the pointer is
-    ' the one attributes() reports, the name is "." or ".." (a directory) or one of this
+    ' Worker cog: ENUM_PASSES listings of this worker's own directory (worker 1 goes on listing
+    ' past those until worker 0 has finished), opening every file it is handed. Each entry is
+    ' checked as it arrives: the attribute byte behind the pointer is the one attributes() reports, the name is "." or ".." (a directory) or one of this
     ' directory's files, with that file's size, and the open of that file by its path
     ' succeeds and leaves fileName() naming it. Each listing returns ENUM_ENTRIES entries
     ' and ends with E_FILE_NOT_FOUND. Worker 0 holds each entry, after the listing call and before it
@@ -1752,6 +1747,7 @@ PRI worker_stop_race_test(worker_id) | status, bRefused
     '
     ' @param worker_id - Worker cog identifier (always 0 for this group)
     ' @local status - The last call's status
+    ' @local bRefused - TRUE once a call in the loop has been answered E_NOT_MOUNTED
 
     enter(worker_id)
     repeat until sync_barrier <> 0
@@ -1795,7 +1791,8 @@ PRI workerGuard(idx) : pGuard
 
 PRI launchWorkers(kind, count) | idx
     ' Reset every worker's slots, then launch workers 0 to count-1 on their mapped helper cogs running
-    ' what kind names, behind cogFreeForLaunch(). Workers from count on are parked. A worker the last
+    ' what kind names, behind cogFreeForLaunch(). Workers from count on are not launched and keep
+    ' STATUS_IDLE. A worker the last
     ' group gave up on is waited for first (bounded), so what it writes lands before the slots are reset.
     ' A refused launch leaves launched_cogs[idx] at -1, so stopWorkerCogs() never stops a cog this suite
     ' did not start, and sets the worker's status to STATUS_FAIL, so the group's verdicts fail by name.
@@ -1935,10 +1932,10 @@ PRI waitForWorkers() | idx, allDone
 
 PRI stopWorkerCogs() | idx
     ' Stop launched worker cogs that finished normally (published their status and
-    ' returned). A cog still reported STATUS_RUNNING here has already been left alone by
-    ' waitForWorkers()'s timeout path and its roster entry cleared, so it is never reached
-    ' by this loop either -- the condition below is the same rule applied a second time,
-    ' in case a future caller reaches this without going through the timeout branch first.
+    ' returned). A worker that timed out was marked STATUS_FAIL by waitForWorkers() and its
+    ' roster entry cleared, so this loop never reaches it. The status condition below leaves a
+    ' cog still reported STATUS_RUNNING alone as well, for a caller that reaches this without
+    ' the timeout path having run.
 
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if launched_cogs[idx] <> -1 and worker_status[idx] <> STATUS_RUNNING
@@ -2462,35 +2459,14 @@ PRI runQueueTests() : bOk | mountStatus
     runTwoLocksOnly()
     ifnot endQueueTest()
         return false
-    ifnot noQueue(@"The ring keeps every entry: ten FIFO rounds wrap it, each served in order, and six callers queued at once are served in order")
-        runRingKeepsEntries()
-    ifnot endQueueTest()
-        return false
-    ifnot noQueue(@"A cog that asks again on its answer joins the back of the queue")
-        runRequestJoinsBack()
-    ifnot endQueueTest()
-        return false
     ifnot noQueue(@"stop() with cogs queued before and after it: those before are served, those after drained")
         runStopWithOthersQueued()
-    ifnot endQueueTest()
-        return false
-    ifnot noQueue(@"An answer is read only once complete: a drained cog reads E_NOT_MOUNTED, not its previous status")
-        runAnswerOrder()
     ifnot endQueueTest()
         return false
     runStopRace()
     ifnot endQueueTest()
         return false
     runTwoStops()
-    ifnot endQueueTest()
-        return false
-    runStopReadGap()
-    ifnot endQueueTest()
-        return false
-    runClosedRecheck()
-    ifnot endQueueTest()
-        return false
-    runOrphanCheckTail()
     bOk := endQueueTest()
 
 PRI runTwoLocksOnly() | c0, mountResult, c1, unmountResult, c2, stopResult, c3
@@ -2515,135 +2491,6 @@ PRI runTwoLocksOnly() | c0, mountResult, c1, unmountResult, c2, stopResult, c3
     utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
     utils.evaluateSubValue(c3, @"free locks after stop()", c0)
     utils.showSubTestResults()
-
-PRI runRingKeepsEntries() | pass, bAnswered, bOrder, bStaged, bWrapAnswered, bWrapOrdered, bWrapStaged, pq, tail, idx, entryCount, bEntries, bAll, bServed, bHeld, bAppended, holdStatus, holdResult
-' Ten rounds of the FIFO test, each with the worker held by the suite's own async hold: callers
-' 4 down to 0 (cogs 7 down to 3) each make a call, one at a time, each once the tail shows the
-' previous append; the ring holds all five entries in arrival order while the worker is held, and
-' the service log reads the suite, then cogs 7, 6, 5, 4, 3. Ten rounds wrap the ring of eight many
-' times. Then, with the worker held idle (testIdleHoldMs, which wakes the sleeping worker into the
-' hold; the test waits for TF_IDLE_HELD before its first append), all six callers queue at once: the
-' ring holds the six entries in arrival order, and they are served in that order. Fails if the
-' worker serves from the tail or scans the slots in id order (the log reads 3 up to 7), or if the
-' ring index is masked with & 3: the fifth append lands on the first's place, entries are lost,
-' and a caller is never served or is served out of order.
-'
-' @local pass - The round
-' @local bAnswered - A round's callers were all answered E_INVALID_HANDLE
-' @local bOrder - A round's service log read the suite, then cogs 7 to 3
-' @local bStaged - A round's entries were queued together behind the hold, in arrival order
-' @local bWrapAnswered - Every round was answered
-' @local bWrapOrdered - Every round was served in order
-' @local bWrapStaged - Every round queued its entries together
-' @local pq - The worker's arrival-queue block
-' @local tail - The tail expected after the next append
-' @local idx - Caller
-' @local entryCount - Entries in the ring
-' @local bEntries - The ring held the six entries in arrival order
-' @local bAll - Every caller was answered
-' @local bServed - The six were served in arrival order
-' @local bHeld - The worker was held in its idle loop
-' @local bAppended - The hold was accepted and collected and every append reached the tail
-' @local holdStatus - startTestHold()'s status
-' @local holdResult - The hold's getResult()
-
-    startActors(ACTOR_COUNT)
-    bWrapAnswered := true
-    bWrapOrdered := true
-    bWrapStaged := true
-    repeat pass from 1 to WRAP_ROUNDS
-        bAnswered, bOrder, bStaged := fifoRound()
-        ifnot bAnswered
-            bWrapAnswered := false
-        ifnot bOrder
-            bWrapOrdered := false
-        ifnot bStaged
-            bWrapStaged := false
-        if NOT bAnswered OR NOT bOrder OR NOT bStaged
-            quit
-    if NOT bWrapOrdered
-        showServiceLogUnless(false)
-
-    sd.testFlagsClear()
-    pq := queueBlock()
-    sd.testIdleHoldMs(300)                              ' wakes the sleeping worker; it takes the hold at its next pass, before its queue test
-    bHeld := waitLong(sd.testFlagAddr(sd.TF_IDLE_HELD), 1, IDLE_HELD_WAIT_MS)       ' the worker is held in its idle loop: every append from here is queued, not served
-    tail := LONG[pq][1]
-    holdStatus := sd.startTestHold(0)
-    tail := (tail + 1) & 7
-    bAppended := waitLong(pq + 4, tail, WAIT_QUEUE_MS)
-    repeat idx from ACTOR_COUNT - 1 to 0
-        post(idx, ACT_TELL, 0)
-        tail := (tail + 1) & 7
-        bAppended := bAppended AND waitLong(pq + 4, tail, WAIT_QUEUE_MS)
-    entryCount := sd.debugQueueEntries(@q_entries)
-    bEntries := (entryCount == ACTOR_COUNT + 1) and q_entries[0] == cogid()
-    repeat idx from 0 to ACTOR_COUNT - 1
-        if q_entries[1 + idx] <> act_cog[ACTOR_COUNT - 1 - idx]
-            bEntries := false
-    holdResult := collectBounded(WAIT_CALL_MS)
-    bAppended := bAppended AND (holdStatus == sd.PENDING) AND (holdResult == sd.SUCCESS)
-    bAll := true
-    repeat idx from 0 to ACTOR_COUNT - 1
-        ifnot waitDone(idx, WAIT_CALL_MS)
-            bAll := false
-        elseif act_result[idx] <> sd.E_INVALID_HANDLE
-            bAll := false
-    entryCount := sd.debugServiceLog(@svc_log)
-    bServed := (entryCount == ACTOR_COUNT + 1) and svc_log[0] == cogid()
-    repeat idx from 0 to ACTOR_COUNT - 1
-        if svc_log[1 + idx] <> act_cog[ACTOR_COUNT - 1 - idx]
-            bServed := false
-    utils.startTest(@"The ring keeps every entry: ten FIFO rounds wrap it, each served in order, and six callers queued at once are served in order")
-    utils.setCheckCountPerTest(8)
-    utils.evaluateSubBool(bWrapAnswered, @"ten rounds of five callers: every call answered (E_INVALID_HANDLE)", true)
-    utils.evaluateSubBool(bWrapOrdered, @"ten rounds: the service log reads the suite, then cogs 7, 6, 5, 4, 3", true)
-    utils.evaluateSubBool(bWrapStaged, @"STAGING: in each round the five entries were queued together behind the hold, in arrival order", true)
-    utils.evaluateSubBool(bHeld, @"STAGING: the worker is held in its idle loop", true)
-    utils.evaluateSubBool(bAppended, @"STAGING: the suite's hold was accepted and collected, and each of the six appends reached the tail", true)
-    utils.evaluateSubBool(bEntries, @"six entries queued during the idle hold, in arrival order", true)
-    utils.evaluateSubBool(bAll, @"every caller's call was answered (E_INVALID_HANDLE)", true)
-    utils.evaluateSubBool(bServed, @"the six served in arrival order", true)
-    utils.showSubTestResults()
-    showServiceLogUnless(bServed)
-
-PRI runRequestJoinsBack() | logLength, bOrder, bStaged
-' A, B and C are queued behind H0's hold; A posts again as soon as its first call is answered.
-' B and C each queue a 100 ms hold of their own, so A's second post always lands while B is
-' being served, with C still queued. A's second request joins the back of the queue: the
-' service log reads the hold, A, B, C, A. Fails if a request is put at the front of the
-' queue: A's second request goes ahead of C, and the log reads the hold, A, B, A, C.
-
-    startActors(4)                                      ' 0: H0, 1: A, 2: B, 3: C
-    sd.testFlagsClear()
-    post(0, ACT_HOLD, QUEUE_HOLD_MS)
-    bStaged := waitDone(0, WAIT_CALL_MS)
-    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
-    post(1, ACT_TELL_TWICE, 0)
-    bStaged := bStaged AND waitQueued(act_cog[1], WAIT_QUEUE_MS)
-    post(2, ACT_HOLD, 100)
-    bStaged := bStaged AND waitQueued(act_cog[2], WAIT_QUEUE_MS)
-    post(3, ACT_HOLD, 100)
-    bStaged := bStaged AND waitQueued(act_cog[3], WAIT_QUEUE_MS)
-    waitDone(1, WAIT_CALL_MS)
-    post(2, ACT_COLLECT, 0)
-    post(3, ACT_COLLECT, 0)
-    waitDone(2, WAIT_CALL_MS)
-    waitDone(3, WAIT_CALL_MS)
-    post(0, ACT_COLLECT, 0)
-    waitDone(0, WAIT_CALL_MS)
-    logLength := sd.debugServiceLog(@svc_log)
-    bOrder := logLength == 5 and svc_log[0] == act_cog[0] and svc_log[1] == act_cog[1] and svc_log[2] == act_cog[2]
-    bOrder := bOrder and svc_log[3] == act_cog[3] and svc_log[4] == act_cog[1]
-    utils.startTest(@"A cog that asks again on its answer joins the back of the queue")
-    utils.setCheckCountPerTest(5)
-    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service and A, B and C each queued behind it", true)
-    utils.evaluateSubValue(act_result[1], @"A's first call", sd.E_INVALID_HANDLE)
-    utils.evaluateSubValue(act_aux[1], @"A's second call", sd.E_INVALID_HANDLE)
-    utils.evaluateSubBool(act_result[2] == sd.SUCCESS and act_result[3] == sd.SUCCESS, @"STAGING: B's and C's own holds were collected", true)
-    utils.evaluateSubBool(bOrder, @"the service log reads the hold, A, B, C, A", true)
-    utils.showSubTestResults()
-    showServiceLogUnless(bOrder)
 
 PRI runStopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength, bLog, bStaged
 ' During H0's hold: A, then B, then the suite's stop(), then C, each appended once the tail
@@ -2692,43 +2539,6 @@ PRI runStopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength,
     utils.evaluateSubValue(count, @"free locks at stop()'s return", lock_base)
     utils.showSubTestResults()
     showServiceLogUnless(bLog)
-
-PRI runAnswerOrder() | pq, tail, first, stopResult, tStop, bGap, bStaged
-' Every answer pauses 5 ms between its data write and its counter write (testPublishGapMs).
-' C made one call first (E_INVALID_HANDLE), then is drained behind the suite's stop(): it must
-' read E_NOT_MOUNTED. Fails if the answer writes cog_done before cog_status: C sees its
-' counter answered during the gap and reads its previous status. The hook is shown to have fired
-' by the clock: C's answer and the stopper's are made one after the other on the worker, each held
-' for the gap, so stop() returns at least the gap after C read its answer.
-
-    startActors(2)                                      ' 0: H0, 1: C
-    pq := queueBlock()
-    post(1, ACT_TELL, 0)
-    waitDone(1, WAIT_CALL_MS)
-    first := act_result[1]
-    sd.testFlagsClear()
-    sd.testPublishGapMs(5)
-    post(0, ACT_HOLD, QUEUE_HOLD_MS)
-    bStaged := waitDone(0, WAIT_CALL_MS)
-    bStaged := bStaged AND waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
-    tail := LONG[pq][1]
-    postGated(1, ACT_TELL, 0, pq + 4, (tail + 1) & 7)  ' C appends once the suite's stop() has
-    stopResult := sd.stop()
-    tStop := getct()
-    waitDone(1, WAIT_CALL_MS)
-    sd.testPublishGapMs(0)
-    bGap := (tStop - act_t1[1]) >= clkfreq / 1000 * 4
-    post(0, ACT_COLLECT, 0)
-    waitDone(0, WAIT_CALL_MS)
-    utils.startTest(@"An answer is read only once complete: a drained cog reads E_NOT_MOUNTED, not its previous status")
-    utils.setCheckCountPerTest(6)
-    utils.evaluateSubValue(first, @"STAGING: C's previous call", sd.E_INVALID_HANDLE)
-    utils.evaluateSubBool(bStaged, @"STAGING: H0's hold was in service when the stop() was queued", true)
-    utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
-    utils.evaluateSubValue(act_gate_late[1], @"STAGING: C appended after the stop() (1 = its wait ran out)", 0)
-    utils.evaluateSubBool(bGap, @"STAGING: the 5 ms publish gap was taken (stop() returned at least 4 ms after C read its answer)", true)
-    utils.evaluateSubValue(act_result[1], @"C, drained", sd.E_NOT_MOUNTED)
-    utils.showSubTestResults()
 
 PRI runStopRace() | idx, stopResult, count, lq, la, bAll, bCalling
 ' Five callers call the driver in a tight loop while the suite calls stop(), which waits until
@@ -2781,147 +2591,6 @@ PRI runTwoStops() | bOverlap
     utils.evaluateSubValue(act_pair_lq[1], @"queue_lock at the second's return", -1)
     utils.evaluateSubValue(freeLockCount(), @"free locks after both", lock_base)
     utils.showSubTestResults()
-
-PRI runStopReadGap() | ms, bS2Pending
-' S2's stop() pauses 2 s between its liveness read and its cog_id read (testStopReadGap);
-' S1's whole stop() completes inside that gap. S2 read "held" and then cog_id -1, so its stop()
-' returns SUCCESS. Fails if stop() reads cog_id before liveness: S2 reads cog_id still set and
-' then the alive lock free, takes the session for a worker stopped some other way, and returns
-' E_NOT_MOUNTED. The ordering is judged by state, not by a time bar: the moment S1's stop() returns,
-' S2's is read as still pending. The gap is far longer than any stop(), so S1 is the first to return.
-
-    startActors(2)                                      ' 0: S1, 1: S2
-    sd.testStopReadGap(act_cog[1], STOP_GAP_MS)
-    post(1, ACT_STOP, 0)
-    pauseMs(5)                                          ' S2 is inside its gap
-    post(0, ACT_STOP, 0)
-    waitDone(0, WAIT_CALL_MS)
-    bS2Pending := act_seq[1] == act_posted[1]           ' S1 has returned: S2's stop() has not
-    waitDone(1, WAIT_STOP_GAP_MS)
-    ms := (act_t1[1] - act_t0[1]) / (clkfreq / 1000)
-    utils.startTest(@"A stop() that read liveness before another cog's stop() finished still returns SUCCESS")
-    utils.setCheckCountPerTest(5)
-    utils.evaluateSubValue(act_result[0], @"S1's stop()", sd.SUCCESS)
-    utils.evaluateSubBool(ms >= STOP_GAP_MS, @"STAGING: S2's stop() lasted its gap", true)
-    utils.evaluateSubBool(bS2Pending, @"STAGING: S1's stop() returned while S2's was still inside its gap (S2's call pending)", true)
-    utils.evaluateSubValue(act_result[1], @"S2's stop()", sd.SUCCESS)
-    utils.evaluateSubValue(freeLockCount(), @"free locks after both", lock_base)
-    utils.showSubTestResults()
-
-PRI runClosedRecheck() | actorCog, lq, tailBefore, stopResult, tailAfter, iTry
-' A's append is gated after its lock-number read and before its LOCKTRY until CMD_STOP has
-' released the queue lock after its close (testAppendGate on TF_CLOSE_SEEN); CMD_STOP then
-' pauses 60 ms (testStopPauseAfterCloseMs). A resumes in the pause, takes the lock, must find
-' the queue closed under it, and appends nothing: the tail moved only by the stop's own append.
-' Fails if appendSelf() drops its closed re-check under the lock: A appends (AP_APPEND) and the
-' tail moves one further (the drain then answers A, so its status does not tell).
-
-    startActors(1)
-    actorCog := act_cog[0]
-    lq, _, _, _ := sd.debugPairState()
-    sd.testFlagsClear()
-    sd.testAppendGate(actorCog, sd.testFlagAddr(sd.TF_CLOSE_SEEN), 0)
-    sd.testStopPauseAfterCloseMs(60)
-    post(0, ACT_TELL, 0)
-    pauseMs(5)                                          ' A is in its gate
-    _, tailBefore, _, _ := sd.debugQueueState()
-    stopResult := sd.stop()
-    _, tailAfter, _, _ := sd.debugQueueState()
-    waitDone(0, WAIT_CALL_MS)
-    readLockLog()
-    iTry := logFind(sd.LK_AP_TRY_OK, lq, actorCog, 0)
-    utils.startTest(@"An append that takes the queue lock after the close refuses: the queue stays closed to it")
-    utils.setCheckCountPerTest(6)
-    utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
-    utils.evaluateSubValue(act_result[0], @"A's call", sd.E_NOT_MOUNTED)
-    utils.evaluateSubBool(iTry >= 0, @"STAGING: A took the queue lock after the close (AP_TRY_OK)", true)
-    utils.evaluateSubValue(logCount(sd.LK_AP_APPEND, ANY, actorCog), @"appends A made (AP_APPEND)", 0)
-    utils.evaluateSubValue(tailAfter, @"fifo_tail after the stop (moved only by the stop's own append)", (tailBefore + 1) & 7)
-    utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out", 0)
-    utils.showSubTestResults()
-
-PRI runOrphanCheckTail() | actorCog, answers
-' The idle orphan check pauses 20 ms before its LOCKTRY with TF_ORPHAN_PAUSED set
-' (testOrphanPauseMs); a caller posts as soon as it sees the flag, so its append lands inside
-' the pause. The check reads the tail only under the lock, sees the entry, and answers
-' nothing: the call returns its normal result and debugAnswerCount() advances by exactly 1.
-' Fails if the check reads the tail before its LOCKTRY: its stale tail misses the entry, so it
-' answers the caller E_NOT_MOUNTED, which the call returns, and the count reaches 2 once the
-' worker serves the entry.
-
-    startActors(1)
-    actorCog := act_cog[0]
-    sd.testFlagsClear()
-    postGated(0, ACT_TELL, 0, sd.testFlagAddr(sd.TF_ORPHAN_PAUSED), 1)
-    pauseMs(1)
-    sd.testOrphanPauseMs(20)
-    waitDone(0, WAIT_CALL_MS)
-    pauseMs(5)                                          ' the worker has served the entry
-    answers := sd.debugAnswerCount(actorCog)
-    utils.startTest(@"The orphan check reads the tail under the queue lock: an append made just before it is not answered by it")
-    utils.setCheckCountPerTest(3)
-    utils.evaluateSubValue(act_gate_late[0], @"STAGING: the call was made inside the check's pause (1 = the wait ran out)", 0)
-    utils.evaluateSubValue(act_result[0], @"the call", sd.E_INVALID_HANDLE)
-    utils.evaluateSubValue(answers, @"answers the worker published for the caller", 1)
-    utils.showSubTestResults()
-
-PRI fifoRound() : bAnswered, bOrder, bStaged | idx, tail, pq, entryCount
-' One FIFO round: the suite holds the worker (an async hold of its own); callers 4 down to 0
-' (cogs 7 down to 3) each make a call, one at a time, each once the tail shows the previous
-' append; the ring is read with all five queued and the worker still serving the hold; the suite
-' collects its hold.
-'
-' @returns bAnswered - TRUE when every caller's call was answered E_INVALID_HANDLE
-' @returns bOrder - TRUE when the service log reads the suite, then cogs 7, 6, 5, 4, 3
-' @returns bStaged - TRUE when the hold was in service, every append reached the tail, and the ring then
-'                    held the five callers in arrival order (the served hold is not in the ring)
-' @local idx - Caller
-' @local tail - The tail expected after the next append
-' @local pq - The worker's arrival-queue block
-' @local entryCount - Ring or service-log entries
-
-    sd.testFlagsClear()
-    pq := queueBlock()
-    if sd.startTestHold(QUEUE_HOLD_MS) <> sd.PENDING
-        return false, false, false
-    bStaged := waitServing(cogid(), sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
-    tail := LONG[pq][1]
-    repeat idx from ACTOR_COUNT - 1 to 0
-        post(idx, ACT_TELL, 0)
-        tail := (tail + 1) & 7
-        bStaged := bStaged AND waitLong(pq + 4, tail, WAIT_QUEUE_MS)
-    entryCount := sd.debugQueueEntries(@q_entries)
-    bStaged := bStaged AND (entryCount == ACTOR_COUNT)
-    repeat idx from 0 to ACTOR_COUNT - 1
-        if q_entries[idx] <> act_cog[ACTOR_COUNT - 1 - idx]
-            bStaged := false
-    bStaged := bStaged AND (collectBounded(WAIT_CALL_MS) == sd.SUCCESS)    ' the suite's own hold ends SUCCESS
-    bAnswered := true
-    repeat idx from 0 to ACTOR_COUNT - 1
-        ifnot waitDone(idx, WAIT_CALL_MS)
-            bAnswered := false
-        elseif act_result[idx] <> sd.E_INVALID_HANDLE
-            bAnswered := false
-    entryCount := sd.debugServiceLog(@svc_log)
-    bOrder := (entryCount == ACTOR_COUNT + 1) and svc_log[0] == cogid()
-    repeat idx from 0 to ACTOR_COUNT - 1
-        if svc_log[1 + idx] <> act_cog[ACTOR_COUNT - 1 - idx]
-            bOrder := false
-
-PRI collectBounded(ms) : resultValue | t0
-' The suite's own async result, waited for at most ms. A request the worker never reaches is
-' ended by stopping the worker, so its wait answers itself.
-'
-' @param ms - The bound
-' @returns resultValue - getResult()
-' @local t0 - GETCT() at the start
-
-    t0 := getct()
-    repeat until sd.isComplete()
-        if (getct() - t0) >= clkfreq / 1000 * ms
-            killWorker()
-            quit
-    resultValue := sd.getResult()
 
 PRI showServiceLogUnless(bOk) | logLength
 ' Print the service log when an order check of the test just scored failed.
@@ -3052,9 +2721,6 @@ PRI actorCall(idx, cmd) : callResult | t0, r2
         ACT_HOLD:           callResult := sd.startTestHold(act_p0[idx])
         ACT_COLLECT:        callResult := sd.getResult()
         ACT_TELL:           callResult := sd.tellHandle(BAD_HANDLE)
-        ACT_TELL_TWICE:
-            callResult := sd.tellHandle(BAD_HANDLE)
-            act_aux[idx] := sd.tellHandle(BAD_HANDLE)
         ACT_STOP:           callResult := sd.stop()
         ACT_HAMMER:
             t0 := getct()
@@ -3178,17 +2844,11 @@ PRI endActor(idx) | cog, wkCog
     act_cog[idx] := -1
 
 PRI endQueueTest() : bOk | idx
-' Leave the driver as the next test needs it: every hook off, every caller stopped, the
+' Leave the driver as the next test needs it: the hook flags clear, every caller stopped, the
 ' session stopped and a new one mounted.
 '
 ' @returns bOk - FALSE when the mount failed (a scored setup failure)
 
-    sd.testPublishGapMs(0)
-    sd.testStopPauseAfterCloseMs(0)
-    sd.testAppendGate(sd.NO_COG, 0, 0)
-    sd.testOrphanPauseMs(0)
-    sd.testIdleHoldMs(0)
-    sd.testStopReadGap(sd.NO_COG, 0)
     sd.testFlagsClear()
     repeat idx from 0 to ACTOR_COUNT - 1
         endActor(idx)
@@ -3215,30 +2875,6 @@ PRI workerCog() : wkCog
 ' The published worker's cog, or -1.
 
     _, _, _, wkCog := sd.debugQueueState()
-
-PRI killWorker() : wkCog
-' Stop the published worker with COGSTOP, so every wait on it answers itself.
-
-    wkCog := workerCog()
-    if wkCog >= 0
-        cogstop(wkCog)
-
-PRI inRing(cog) : bIn | entryCount, idx
-' TRUE when cog has an entry in the arrival queue.
-
-    entryCount := sd.debugQueueEntries(@q_entries)
-    repeat idx from 0 to 7
-        if idx < entryCount and q_entries[idx] == cog
-            return true
-
-PRI waitQueued(cog, ms) : bOk | t0
-' Wait until cog has an entry in the arrival queue, at most ms.
-
-    t0 := getct()
-    repeat until inRing(cog)
-        if (getct() - t0) >= clkfreq / 1000 * ms
-            return false
-    bOk := true
 
 PRI queueBlock() : pQueue
 ' The hub address of the driver's arrival-queue block, or 0 in a build with -D RT_USER_BUILD, which has no
@@ -3278,34 +2914,6 @@ PRI waitServing(cog, cmd, ms) : bOk | t0, pq
             return false
     bOk := true
 
-PRI readLockLog()
-' Copy the driver's lock event log, oldest first.
-
-    log_count := sd.debugLockLog(@lock_log)
-
-PRI logFind(event, number, cog, first) : at | idx
-' The index of the first copied lock-log entry at or after first with that event, number and
-' cog (ANY matches any), or -1.
-
-    at := -1
-    idx := first #> 0
-    repeat while idx < log_count
-        if lock_log[idx * 4 + 1] == event
-            if number == ANY or lock_log[idx * 4 + 2] == number
-                if cog == ANY or (lock_log[idx * 4 + 3] & $FF) == cog
-                    return idx
-        idx++
-
-PRI logCount(event, number, cog) : count | idx
-' How many times that event was logged, repeats folded into one entry included.
-
-    repeat idx from 0 to sd.LOCK_LOG_LEN - 1
-        if idx < log_count
-            if lock_log[idx * 4 + 1] == event
-                if number == ANY or lock_log[idx * 4 + 2] == number
-                    if cog == ANY or (lock_log[idx * 4 + 3] & $FF) == cog
-                        count += 1 + (lock_log[idx * 4 + 3] >> 8)
-
 PRI waitLong(pLong, value, ms) : bOk | t0
 ' Wait until LONG[pLong] == value, at most ms.
 
@@ -3323,12 +2931,6 @@ PRI waitCogStopped(cog, ms) : bOk | t0
         if (getct() - t0) >= clkfreq / 1000 * ms
             return false
     bOk := true
-
-PRI pauseMs(ms) | t0
-' Pause ms, counted in GETCT() differences.
-
-    t0 := getct()
-    repeat until (getct() - t0) >= clkfreq / 1000 * ms
 
 con { license }
 

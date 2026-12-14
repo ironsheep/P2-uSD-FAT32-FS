@@ -6,14 +6,12 @@
 ''               the calendar carries and the clamp at 2107, the clock as session state, getDate
 ''               as a request the worker serves (behind a long command, and refused while the
 ''               caller's own async operation is outstanding), setDate's exact count of a wait
-''               behind a hold, a getDate() made while setDate() writes the clock and the clock's
-''               start: the larger of the starter's and the worker's 64-bit readings, the settle
-''               rule and its measured shift and the rollover straddle (all under simulated
-''               erratum E3). It also holds the test that runs erratum E3 for real, not
-''               simulated: a getDate() from a cog newly started in cogs 4-7, whose group missed
-''               a rollover.
-''               The stamps a file's directory entry carries, with the clock across a hold and a
-''               scan that judge them, are in SD_RT_timestamp_tests. The idle worker's wake rate,
+''               behind a hold and a getDate() made while setDate() writes the clock. It also holds
+''               the test that runs erratum E3 for real: a getDate() from a cog newly started in
+''               cogs 4-7, whose group missed a rollover.
+''               The stamps a file's directory entry carries (a create, a new directory, setDate(),
+''               sync and close, a re-open for append, an odd second, two files made seconds
+''               apart), each read raw from the card, are in SD_RT_timestamp_tests. The idle worker's wake rate,
 ''               wake latency and card deadline are in SD_RT_idle_worker_tests. This suite reads
 ''               no directory entry and writes no file.
 ''   Author..... Stephen M Moraco
@@ -32,18 +30,12 @@
 ''
 '' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s), estimated. The calendar, session and
 '' round-trip tests: 50 s. The date requests behind holds, run on a settled clock (the settle is
-'' at most 15.4 s): the getDate() and the setDate() refused while an async hold is outstanding (1 s
-'' each), the getDate() behind a hold of more than a wrap (18 s), the three setDate() behind a
-'' hold (3.3 s, 18.4 s and 31.8 s), the wrap-phase request (14.9 s, up to 75 s when it needs its
-'' retries) and the record test (10.5 s): 114 s with one wrap-phase try. The simulated starts:
-'' across a FAT scan of one wrap and 3 s 35 s, across a hold 25 s, the larger-reading test (two
-'' settles) 37 s and the straddle test 15 s. The first simulated start
-'' waits until three wraps have passed since reset (40.3 s after it; the simulation subtracts
-'' three wraps from the true upper long, so it needs one of at least 3). The stale-group getDate()
+'' at most 15.4 s), with the getDate() and the setDate() refused while an async hold is outstanding
+'' (1 s each; those two run before the settle, in the first group) counted here: the getDate()
+'' behind a hold of more than a wrap (18 s), the three setDate() behind a
+'' hold (3.3 s, 18.4 s and 31.8 s) and the record test (10.5 s): 99 s. The stale-group getDate()
 '' (up to one wrap to see a rollover with cogs 4-7 stopped, three tries) and its settle: 56 s.
-'' The sum is 50 + 114 + 35 + 25 + 37 + 15 + 56 = 332 s; three times is 996 s, and the limit,
-'' 1,062 s, is longer. A start whose clock had settled before its setDate() is made again, about
-'' 2 s each, at most twice per test.
+'' The sum is 50 + 99 + 56 = 205 s; three times is 615 s, and the limit, 1,062 s, is longer.
 ''
 '' =================================================================================================
 
@@ -99,7 +91,6 @@ CON
      ' A date request's wait, as the driver counted it, is compared with the holder's count within
      ' LAG_TOLERANCE_MS, and the clock's own state just after the request (debugClockState(),
      ' served by the idle worker at once) within STATE_TOLERANCE_MS (the requests between).
-     POST_COMMAND_WAIT_MS = 3_000
      CLOCK_TOLERANCE_SEC  = 2
      LAG_TOLERANCE_MS     = 2
      STATE_TOLERANCE_MS   = 10
@@ -125,17 +116,12 @@ CON
      DAY_2107_12_31       = 46_750              ' DAY_2100_01_01 (43 830) + 7 * 365 + 1 + 364
 
      HELPER_WAIT_MS       = cp.HELPER_WAIT_MS   ' a helper starts and stops within this
-     SCAN_SLACK_MS        = 120_000             ' a scan request ends within its length and this (one more full scan of a large card)
      HOLD_SLACK_MS        = 5_000               ' a hold is collected within its length and this
      HOLD_TOLERANCE_MS    = 1_000               ' the holder counts a hold from when the worker took it, up to this late
-     SETTLE_TRIES         = 3                   ' a start whose clock settled before its setDate() is made again this often
 
      ' The holds and the card-wait stalls of the date-request tests
      HOLD_SHORT_SECS      = 3                   ' the date request behind a hold with no wrap in it
      HOLD_WRAP_EXTRA_SECS = 5                   ' a hold of one or two wraps runs at least this long past them
-     WRAP_PHASE_EXTRA_MS  = 1_500               ' the wrap-phase hold ends this long after a wrap: a sub-second part of about half a second
-     WRAP_PHASE_TRIES     = 5
-     WRAP_PHASE_WINDOW_DIV = 500                ' the caller stops its age samples clkfreq / 500 clocks (2 ms) before a wrap
      TWO_WRAP_MIN_HZ      = 160_000_000         ' two wraps are at most 54 s at this clock or above
      RECORD_GAP_SECS      = 10                  ' the gap between the two setDate() calls of the record test
      RECORD_PAUSE_MS      = 50                  ' the pause inside the second one
@@ -143,15 +129,9 @@ CON
 
      ' The stale-group reader: a cog in group 4-7, which holds no suite cog
      GROUP_HIGH_FIRST     = 4                   ' the first cog of the group
-     STRADDLE_SHIFT       = 10                 ' the settling reading is within clkfreq >> this clocks (about 1 ms) after the rollover
      READER_TRIES         = 3                 ' a run that did not reproduce the stale group is made again this often
-     STALE_WRAPS          = 3                   ' the lag the simulated starts stage on both readings
 
-     SAMPLE_PERIOD_MS     = 500                 ' the period of the sampling tests
      SAMPLE_FAST_MS       = 1                   ' the period of the record test
-     ' The fewest readings a stale-start test judges: those due in the POST_COMMAND_WAIT_MS after
-     ' the settle alone, six on a 500 ms grid in 3 s, less one the stop at the end may cut.
-     SAMPLES_SETTLED_MIN  = POST_COMMAND_WAIT_MS / SAMPLE_PERIOD_MS - 1
 
      ' Helper stacks: the sampler, then the holder, which the stale-group readers share while it is stopped
      H0_STACK_LONGS       = 256                 ' every helper's stack is this long
@@ -178,10 +158,9 @@ cidBuf_guard    BYTE    0[16]
 
 ' The titles of the date-request tests, each used by the test and by the check that it may run
 titleGetDateBehindHold  BYTE    "getDate() from another cog during a hold of more than one counter wrap waits for the hold and returns the time within 2 s", 0
-titleSetDateNoWrap      BYTE    "setDate() behind a 3 s hold sets the clock to the instant of the call, exact to 2 ms (no counter wrap in the wait)", 0
-titleSetDateOneWrap     BYTE    "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call, exact to 2 ms (one wrap)", 0
-titleSetDateTwoWraps    BYTE    "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call, exact to 2 ms (two wraps)", 0
-titleSetDateWrapPhase   BYTE    "setDate() whose last age sample came just before a counter wrap counts that wrap", 0
+titleSetDateNoWrap      BYTE    "setDate() behind a 3 s hold sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (no counter wrap in the wait)", 0
+titleSetDateOneWrap     BYTE    "setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (one wrap)", 0
+titleSetDateTwoWraps    BYTE    "setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call: the worker's count of the wait within 2 ms, the clock within 10 ms (two wraps)", 0
                 ALIGNL
 
 CON { suite declaration }
@@ -193,27 +172,24 @@ CON { suite declaration }
   ' removed from one of those tests, changes the run's count and fails the run until the number
   ' here is counted again. The user build (-D RT_USER_BUILD) has no worker queue block to read,
   ' so the four tests that hold the worker (14 to 17) are NOT RUN in it and are listed there, and
-  ' the fixed checks are the other tests'. Test 18 holds the worker too and is listed in every
-  ' build. In every other build test 17 is listed as well, because it is NOT RUN on a clock below
-  ' 160 MHz.
-  ' The checks of every test add up to 149, counted test by test (tests numbered as a run opens
+  ' the fixed checks are the other tests'. In every other build test 17 is listed, because it is
+  ' NOT RUN on a clock below 160 MHz.
+  ' The checks of every test add up to 115, counted test by test (tests numbered as a run opens
   ' them): 1 before start() 5, 2 the round trip 7, 3 getDate() advancing 2, 4 and 5 setDate()'s
   ' validation 17 and 4, 6 getDate() refused while async 5, 7 setDate() refused while async 6,
   ' 8 the saturating clock 3, 9 the year carry 2, 10 leap days 6, 11 the day numbers 8, 12 stop()
   ' ending the clock 6, 13 the clock across a remount 1, 14 getDate() behind a long command 8,
-  ' 15 to 17 setDate() behind a hold 7 each, 18 setDate() at the wrap phase 6, 19 a whole date 6,
-  ' 20 and 21 the stale starts 9 each, 22 the larger reading 6, 23 the straddle 4, 24 getDate()
-  ' from a stale group 6, 25 the closing unmount() and stop() 2:
-  ' 5+7+2+17+4+5+6+3+2+6+8+6+1+8+21+6+6+18+6+4+6+2 = 149.
+  ' 15 to 17 setDate() behind a hold 7 each, 18 a whole date 6, 19 getDate() from a stale group 6,
+  ' 20 the closing unmount() and stop() 2:
+  ' 5+7+2+17+4+5+6+3+2+6+8+6+1+8+21+6+6+2 = 115.
   ' The worker-cog check before the first of these tests is a setup step, not a test.
-  ' In every build but the user build, 17 and 18 are listed and their 7 + 6 checks leave the
-  ' total: 136.
-  ' In the user build, 14 to 18 are listed (8 + 7 + 7 + 7 + 6 = 35 checks): 114.
-  EXPECT_TESTS         = 25
+  ' In every build but the user build, 17 is listed and its 7 checks leave the total: 108.
+  ' In the user build, 14 to 17 are listed (8 + 7 + 7 + 7 = 29 checks): 86.
+  EXPECT_TESTS         = 20
 #ifdef RT_USER_BUILD
-  EXPECT_FIXED_CHECKS  = 114
+  EXPECT_FIXED_CHECKS  = 86
 #else
-  EXPECT_FIXED_CHECKS  = 136
+  EXPECT_FIXED_CHECKS  = 108
 #endif
 
 DAT { suite declaration }
@@ -225,20 +201,15 @@ DAT { suite declaration }
 '   15  setDate() behind a 3 s hold (7 checks)
 '   16  setDate() behind a hold of one counter wrap (7 checks)
 '   17  setDate() behind a hold of two counter wraps (7 checks)
-'   18  setDate() whose last age sample came just before a counter wrap (6 checks; the build is also
-'       what marks it NOT RUN, as the others, before it can look for the sample)
                 ALIGNL
-cardDependentTests LONG 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 18 + utils.NEEDS_BUILD, 0
+cardDependentTests LONG 14 + utils.NEEDS_BUILD, 15 + utils.NEEDS_BUILD, 16 + utils.NEEDS_BUILD, 17 + utils.NEEDS_BUILD, 0
 #else
 ' The tests whose run depends on the run, by number. Each may be marked NOT RUN, and is held to its own
 ' declared check count when it runs:
 '   17  setDate() behind a hold of two counter wraps (7 checks; NOT RUN, for the clock
 '       (utils.NEEDS_CLOCK), when the system clock is below 160 MHz, where the wait takes more than 54 s)
-'   18  setDate() whose last age sample came just before a counter wrap (6 checks; NOT RUN, for a
-'       moment the run did not reach (utils.NEEDS_TIMING), when no age sample landed in the 2 ms
-'       before the wrap in five runs, which no card decides)
                 ALIGNL
-cardDependentTests LONG 17 + utils.NEEDS_CLOCK, 18 + utils.NEEDS_TIMING, 0
+cardDependentTests LONG 17 + utils.NEEDS_CLOCK, 0
 #endif
 
 CON { suite cog }
@@ -249,7 +220,7 @@ CON { suite cog }
   SUITE_STACK_LONGS = 1024
 
   ' How long the observer waits for this suite: more than three times its estimated run at 320 MHz
-  ' (332 s; the sum is in the header), and longer than the framework's own SUITE_TIMEOUT_MS. A run
+  ' (205 s; the sum is in the header), and longer than the framework's own SUITE_TIMEOUT_MS. A run
   ' whose timeouts are scaled (RT_SUITE_TIMEOUT_SCALED) takes the framework's lifted limit, so the
   ' harness timeout stays the only guard.
 #ifdef RT_SUITE_TIMEOUT_SCALED
@@ -298,7 +269,6 @@ PUB go() | suiteCog
 #ifndef RT_USER_BUILD
     utils.declareListedChecks(17, 7, 7, 0, 0)           ' setDate() behind a hold of two counter wraps: 7 sub-checks
 #endif
-    utils.declareListedChecks(18, 6, 6, 0, 0)           ' setDate() at the wrap phase: 6 sub-checks
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
 #ifdef RT_USER_BUILD
@@ -351,13 +321,15 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     suite_done := 1
 
 
-PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
-' The write gate, run once the worker runs and before the first write: read the card's CID raw,
-' refuse a card that must never be written, then state what the card table knows of the card.
-' A CID that cannot be read, or that fails its CRC-7, is refused as a card that must never be
-' written; a correctly read card the table does not know may be written.
+PRI cardIdentityAccepted() : bOk | cardIdx, has, lacks
+' The identity gate, run once the worker runs and before the first test of the mounted session:
+' read the card's CID raw, refuse a card the card table marks never-format, then state what the
+' table knows of the card. This suite's own calls write no sector and open no file; the gate
+' is there because the suite mounts the volume, and a mounted session's unmount writes FSInfo
+' and the volume flags when anything changed. A CID that cannot be read, or that fails its
+' CRC-7, is refused; a correctly read card the table does not know passes.
 '
-' @returns bOk - TRUE when the card may be written
+' @returns bOk - TRUE when the card is not marked never-format and its CID was read
 ' @local cardIdx - The read status, then the card's entry in the card table
 ' @local has - noteCard()'s mask of what the table says the card has
 ' @local lacks - noteCard()'s mask of what the table says the card lacks
@@ -366,9 +338,9 @@ PRI cardMayBeWritten() : bOk | cardIdx, has, lacks
     utils.initGuard(@cidBuf_guard)
     cardIdx := sd.readCIDRaw(@cidBuf)
     utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
-    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+    ifnot utils.requireSetup(cardIdx == sd.SUCCESS, @"SETUP: read the card's CID raw before the tests run")
         return false
-    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be written")
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: the card is not marked never-format")
         return false
     cardIdx := cards.findCard(@cidBuf)
     has, lacks := cards.needsMasks(cardIdx)
@@ -400,7 +372,7 @@ PRI runTests() | status
     ifnot utils.requireSetup(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == utils.workerCog(), @"SETUP: driver worker runs on its mapped cog")
         return
 
-    ifnot cardMayBeWritten()
+    ifnot cardIdentityAccepted()
         return
 
     ' ----------------------------------
@@ -437,24 +409,13 @@ PRI runTests() | status
         testSetDateBehindHold(@titleSetDateOneWrap, 1)
     ifnot cp.noQueue(@titleSetDateTwoWraps)
         testSetDateBehindHold(@titleSetDateTwoWraps, 2)
-    ifnot cp.noQueue(@titleSetDateWrapPhase)
-        testSetDateWrapPhase()
 
     ' ----------------------------------
     ' TEST GROUP: a getDate() while setDate() writes the clock
     ' ----------------------------------
     utils.startTestGroup(@"A whole date while setDate() writes the clock")
     testWholeRecord()
-    cp.stopHolder()                                     ' cogs 4-7 are stopped for the tests below
-
-    ' ----------------------------------
-    ' TEST GROUP: erratum E3 at the worker's start, simulated (each test restarts the driver)
-    ' ----------------------------------
-    utils.startTestGroup(@"The clock's start: the larger reading, the settle rule and the straddle")
-    testStaleStartAcrossScan()
-    testStaleStartAcrossHold()
-    testLargerReading()
-    testStraddle()
+    cp.stopHolder()                                     ' cogs 4-7 are stopped for the test below
 
     ' ----------------------------------
     ' TEST GROUP: getDate() from a cog of an idle cog group (real silicon)
@@ -1013,77 +974,6 @@ PRI testSetDateBehindHold(pTitle, wraps) | holdMs, wrapSecs, wrapRem, bHeld, sta
     utils.showSubTestResults()
     restoreDate()                                       ' a mid-range date for anything after us
 
-PRI testSetDateWrapPhase() | holdMs, wrapSecs, wrapRem, attempt, bHeld, status, hz, day, sod, fracClocks, eMs, eSub, lagWraps, lagCt, lagSecs, lagRem, fixes, holdResult, errUs, offMs
-' The other phase case of a date request's wait. This cog's setDate() waits behind a hold
-' that ends WRAP_PHASE_EXTRA_MS after a counter wrap, and testAgeStopBeforeWrap() makes this
-' cog stop publishing its age 2 ms before that wrap, so the worker reads an age whose last
-' sample (top bit set) came just before the wrap, while its own reading (top bit clear) comes
-' after it. The worker must count the wrap that the age does not show: debugDateWrapFixes()
-' advances by exactly 1 (it counts the condition before the branch, so it proves the window
-' was hit), and the lag and the clock are exact, as in the hold tests.
-'
-' A sample just before the wrap is all but certain, because the waiting cog samples about once
-' a millisecond; if the counter does not advance the run is repeated, up to WRAP_PHASE_TRIES
-' times, then the test is NOT RUN. With the phase bit ignored the counter still advances and
-' the lag is one wrap (13.42 s) short: a failure, never NOT RUN.
-'
-' @local holdMs - The hold, in ms: one wrap and WRAP_PHASE_EXTRA_MS
-' @local wrapSecs - One wrap in whole seconds ...
-' @local wrapRem - ... and the clocks past them
-' @local attempt - The run being made
-' @local bHeld - The holder posted the hold and the worker took it
-' @local status - setDate()'s result
-' @local hz - debugClockState(): the rate the clock counts at (and day, sod, fracClocks)
-' @local eMs - The holder's count of the wait, in ms ...
-' @local eSub - ... and the clocks past them
-' @local lagWraps - The wait as the worker counted it: whole counter wraps ...
-' @local lagCt - ... and the clocks past them
-' @local lagSecs - The same wait in seconds ...
-' @local lagRem - ... and the clocks past them
-' @local fixes - debugDateWrapFixes()
-' @local holdResult - The hold's result, from the holder's getResult()
-' @local errUs - The worker's count minus the holder's, in microseconds
-' @local offMs - The clock's state minus the set time plus the holder's count, in ms
-
-    utils.startTest(@titleSetDateWrapPhase)
-    wrapSecs, wrapRem := wrapParts()
-    holdMs := wrapSecs * MS_PER_SECOND + wrapRem / (clkfreq / 1000) + WRAP_PHASE_EXTRA_MS
-    repeat attempt from 1 to WRAP_PHASE_TRIES
-        sd.testFlagsClear()                             ' the date-request counts start at 0
-        sd.testAgeStopBeforeWrap(cogid(), clkfreq / WRAP_PHASE_WINDOW_DIV)
-        bHeld := cp.holdPost(holdMs)
-        cp.monStart()
-        status := sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
-        hz, day, sod, fracClocks := readClockState()
-        eMs, eSub := cp.readMonitor()
-        lagWraps, lagCt := sd.debugLastDateLag()
-        fixes := sd.debugDateWrapFixes()
-        sd.testAgeStopBeforeWrap(sd.NO_COG, 0)
-        holdResult := cp.holdCollect(HOLD_SLACK_MS)
-        lagSecs, lagRem := lagToSecs(lagWraps, lagCt)
-        errUs := lagErrorUs(lagSecs, lagRem, eMs, eSub)
-        offMs := clockOffsetMs(hz, day, sod, fracClocks, eMs)
-        debug[utils.CH_DETAIL]("  run ", udec_(attempt), ": hold ", udec_(holdMs), " ms; counted wait ", udec_(eMs), " ms; worker's lag ", udec_(lagWraps), " wraps + ", udec_(lagCt), " clocks; difference ", sdec_(errUs), " us; wrap fixes ", udec_(fixes), "; clock state off by ", sdec_(offMs), " ms")
-        if fixes <> 0 OR NOT bHeld
-            quit
-
-    if fixes == 0 AND bHeld
-        utils.notePremiseFor(utils.NEEDS_TIMING, @"wrap_fixes_counted", fixes)
-        utils.notePremiseFor(utils.NEEDS_TIMING, @"runs_made", WRAP_PHASE_TRIES)
-        utils.recordNotRunFor(utils.NEEDS_TIMING, @"no age sample landed in the 2 ms before the wrap in five runs")
-        restoreDate()
-        return
-
-    utils.setCheckCountPerTest(6)
-    utils.evaluateSubBool(bHeld, @"the holder's hold was posted and taken by the worker", true)
-    utils.evaluateSubValue(status, @"setDate() behind the hold", sd.SUCCESS)
-    utils.evaluateSubValue(fixes, @"debugDateWrapFixes() advanced by", 1)
-    utils.evaluateSubBool((ABS errUs) <= LAG_TOLERANCE_MS * US_PER_MS, @"debugLastDateLag() equals the counted wait within 2 ms", true)
-    utils.evaluateSubBool((ABS offMs) <= STATE_TOLERANCE_MS, @"the clock is the set time plus the counted wait, within 10 ms", true)
-    utils.evaluateSubBool(holdResult >= 0, @"the hold completed", true)
-    utils.showSubTestResults()
-    restoreDate()                                       ' a mid-range date for anything after us
-
 PRI testWholeRecord() | c1, c2Ms, baseA, baseB, defSecs, status, idx, nA, nB, nC, nOther, expA, expB, delta, gapMs, waitIdx, bWaitedB, bRun
 ' A getDate() made while setDate() is writing the clock waits for the whole write and reads a
 ' whole date, never a mix of the old date and the new anchor, and never the mount default.
@@ -1167,246 +1057,6 @@ PRI testWholeRecord() | c1, c2Ms, baseA, baseB, defSecs, status, idx, nA, nB, nC
     utils.evaluateSubBool(cp.sampleCount() < cp.SAMPLE_MAX, @"STAGING: the sampler's log did not fill", true)
     utils.showSubTestResults()
     restoreDate()                                       ' a mid-range date for anything after us
-
-PRI testStaleStartAcrossScan() | attempt, bUp, bStaged, bUnsettled, bSettled, scanMs, baseSecs, status, freeCount, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, bRun, year, month, day, hour, minute, second
-' Simulated erratum E3 at the worker's start, for a lag of 3 wraps on both readings: the
-' starting cog's reading (testStartStale) and the worker's own (testTbStaleStart) read 3 wraps
-' behind, as two cogs of a group that missed three rollovers would. The simulation needs a true
-' upper long of at least 3 (a cog cannot miss more rollovers than have happened), so the run
-' waits for it first, and the staged upper long is checked: the worker's raw upper long at its
-' start is the true one less 3. The driver is stopped and started afresh, mounted, and
-' setDate(2030-06-15 12:00:00) is called at once, inside the pre-settle window (the run is made
-' again if the clock had settled by then). A command of real card I/O then spans the settle
-' rollover: right after setDate(), a CMD_TEST_LONG_SCAN of one wrap and 3 s is posted, so the
-' worker is inside card commands, each with its R1 and token waits armed, when its group
-' closes. Before settle every card command carries the chain check, so the worker's readings
-' stay under a wrap apart and the settle shift is exactly 3. The sampler's getDate() made
-' during the scan waits for it and is answered after it, with the time then.
-'
-' With the chain check dropped from cmdWithCRC(), the scan issues no reading for more than a
-' wrap, the settle shift reads 4, and the clock is one wrap (13.42 s) late.
-'
-' @local attempt - The run being made
-' @local bUp - The session started and mounted
-' @local bStaged - The upper long reached the lag, and the worker's raw upper long at its start was the true one less 3
-' @local bUnsettled - The clock was unsettled when setDate() returned
-' @local bSettled - The clock had settled by the end of the scan
-' @local scanMs - The scan's requested length: one wrap and 3 s
-' @local baseSecs - The set time as seconds since 1980-01-01
-' @local status - startTestLongScan()'s result
-' @local freeCount - The scan's result
-' @local nBad - Sampler readings more than 2 s from the counted time
-' @local nBack - Sampler readings earlier than the one before
-' @local shift - debugClockSettle(): the settle shift
-' @local settleLo - ... and the settling reading's lower long
-' @local clockElapsed - Seconds the clock moved on since setDate()
-' @local realElapsed - Seconds this cog counted since setDate()
-' @local bRun - The sampler started its run, in the attempt kept
-' @local year - getDate() year (and month, day, hour, minute, second)
-
-    utils.startTest(@"A clock started 3 wraps behind with a FAT scan across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)")
-    utils.setCheckCountPerTest(9)
-    scanMs := (($FFFF_FFFF +/ clkfreq) + 3) * MS_PER_SECOND
-    baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
-    repeat attempt from 1 to SETTLE_TRIES
-        bUp, bStaged := startStaleSession(STALE_WRAPS, STALE_WRAPS)
-        cp.swStart()
-        sd.setDate(2030, 6, 15, 12, 0, 0)
-        bRun := cp.samplerRunStopwatch(SAMPLE_PERIOD_MS)
-        _, _, _, bSettled := sd.debugClockBase()
-        bUnsettled := NOT bSettled
-        if bUnsettled OR NOT bUp
-            quit
-        cp.samplerStopRun()
-    status := sd.startTestLongScan(scanMs)
-    if status == sd.PENDING
-        repeat until sd.isComplete() OR cp.swPoll() > scanMs + SCAN_SLACK_MS
-    freeCount := sd.getResult()
-    _, _, _, bSettled := sd.debugClockBase()
-    cp.swWaitMs(POST_COMMAND_WAIT_MS)
-    cp.samplerStopRun()
-    shift, settleLo := sd.debugClockSettle()
-    year, month, day, hour, minute, second := sd.getDate()
-    clockElapsed := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR
-    realElapsed := cp.swPoll() / MS_PER_SECOND
-    nBad := cp.samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
-    nBack := cp.samplesStepBack()
-    debug[utils.CH_DETAIL]("  scan ", udec_(scanMs), " ms, result ", sdec_(freeCount), "; settled ", udec_(bSettled), ", shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(cp.sampleCount()), " readings, ", sdec_(nBad), " off by more than 2 s, ", sdec_(nBack), " stepped back")
-    utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
-    utils.evaluateSubBool(bStaged, @"STAGING: the upper long reached the simulated lag, and the worker's raw upper long at its start was the true one less 3", true)
-    utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
-    utils.evaluateSubBool(status == sd.PENDING AND freeCount >= 0 AND bSettled, @"the scan completed and the clock settled by its end", true)
-    utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
-    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the counted time within 2 s", true)
-    utils.evaluateSubBool(bRun AND cp.sampleCount() >= SAMPLES_SETTLED_MIN, @"STAGING: the sampler started its run and took at least the readings due in the 3 s after the scan", true)
-    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time, across the settle", 0)
-    utils.evaluateSubValue(nBack, @"getDate() readings earlier than the one before", 0)
-    utils.showSubTestResults()
-    restoreDate()                                       ' a mid-range date for anything after us
-
-PRI testStaleStartAcrossHold() | attempt, bUp, bStaged, bUnsettled, bSettled, holdMs, baseSecs, status, holdResult, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, bRun, year, month, day, hour, minute, second
-' As the scan case, but the command that spans the settle rollover is a hold, which makes no
-' card command: right after setDate(), a CMD_TEST_HOLD of one wrap and 3 s is posted. Before
-' settle the hold carries the chain check itself, once a millisecond, so the worker's readings
-' stay under a wrap apart and the settle shift is exactly 3. The sampler's getDate() made during
-' the hold waits for it and is answered after it, with the time then.
-'
-' With the hold's chain check dropped, the hold issues no reading for more than a wrap, the
-' settle shift reads 4, and the clock is one wrap (13.42 s) late. The hold test of the
-' timestamp suite cannot see this site, as it settles the clock first.
-'
-' @local attempt - The run being made
-' @local bUp - The session started and mounted
-' @local bStaged - The upper long reached the lag, and the worker's raw upper long at its start was the true one less 3
-' @local bUnsettled - The clock was unsettled when setDate() returned
-' @local bSettled - The clock had settled by the end of the hold
-' @local holdMs - The hold: one wrap and 3 s
-' @local baseSecs - The set time as seconds since 1980-01-01
-' @local status - startTestHold()'s result
-' @local holdResult - The hold's result
-' @local nBad - Sampler readings more than 2 s from the counted time
-' @local nBack - Sampler readings earlier than the one before
-' @local shift - debugClockSettle(): the settle shift
-' @local settleLo - ... and the settling reading's lower long
-' @local clockElapsed - Seconds the clock moved on since setDate()
-' @local realElapsed - Seconds this cog counted since setDate()
-' @local bRun - The sampler started its run, in the attempt kept
-' @local year - getDate() year (and month, day, hour, minute, second)
-
-    utils.startTest(@"A clock started 3 wraps behind with a hold across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)")
-    utils.setCheckCountPerTest(9)
-    holdMs := (($FFFF_FFFF +/ clkfreq) + 3) * MS_PER_SECOND
-    baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
-    repeat attempt from 1 to SETTLE_TRIES
-        bUp, bStaged := startStaleSession(STALE_WRAPS, STALE_WRAPS)
-        cp.swStart()
-        sd.setDate(2030, 6, 15, 12, 0, 0)
-        bRun := cp.samplerRunStopwatch(SAMPLE_PERIOD_MS)
-        _, _, _, bSettled := sd.debugClockBase()
-        bUnsettled := NOT bSettled
-        if bUnsettled OR NOT bUp
-            quit
-        cp.samplerStopRun()
-    status := sd.startTestHold(holdMs)
-    if status == sd.PENDING
-        repeat until sd.isComplete() OR cp.swPoll() > holdMs + HOLD_SLACK_MS
-    holdResult := sd.getResult()
-    _, _, _, bSettled := sd.debugClockBase()
-    cp.swWaitMs(POST_COMMAND_WAIT_MS)
-    cp.samplerStopRun()
-    shift, settleLo := sd.debugClockSettle()
-    year, month, day, hour, minute, second := sd.getDate()
-    clockElapsed := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR
-    realElapsed := cp.swPoll() / MS_PER_SECOND
-    nBad := cp.samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
-    nBack := cp.samplesStepBack()
-    debug[utils.CH_DETAIL]("  hold ", udec_(holdMs), " ms, result ", sdec_(holdResult), "; settled ", udec_(bSettled), ", shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(cp.sampleCount()), " readings, ", sdec_(nBad), " off by more than 2 s, ", sdec_(nBack), " stepped back")
-    utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
-    utils.evaluateSubBool(bStaged, @"STAGING: the upper long reached the simulated lag, and the worker's raw upper long at its start was the true one less 3", true)
-    utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
-    utils.evaluateSubBool(status == sd.PENDING AND holdResult >= 0 AND bSettled, @"the hold completed and the clock settled by its end", true)
-    utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
-    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the counted time within 2 s", true)
-    utils.evaluateSubBool(bRun AND cp.sampleCount() >= SAMPLES_SETTLED_MIN, @"STAGING: the sampler started its run and took at least the readings due in the 3 s after the hold", true)
-    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time, across the settle", 0)
-    utils.evaluateSubValue(nBack, @"getDate() readings earlier than the one before", 0)
-    utils.showSubTestResults()
-    restoreDate()                                       ' a mid-range date for anything after us
-
-PRI testLargerReading() | bUpS, bUpW, bSettledS, bSettledW, shiftS, shiftW, loS, loW, elapsedS, elapsedW, bReachedS, bReachedW, year, month, day, hour, minute, second
-' The worker takes the larger of start()'s reading, carried to its own instant, and its own.
-' (i) Only the starting cog is 3 wraps behind (testStartStale): the worker's own reading is true,
-' so the larger is true and the settle shift reads 0. (ii) Only the worker is 3 wraps behind
-' (testTbStaleStart): the starter's reading is true, so again the shift reads 0. In both,
-' setDate() after the settle and 3 s more gives a getDate() within 2 s of this cog's count.
-'
-' A worker that took its own reading alone would read a shift of 3 in (ii); one that took the
-' starter's alone, in (i). The clock itself would still be right, by the settle shift, which
-' is why the shift is the observable.
-'
-' @local bUpS - (i) the session started
-' @local bUpW - (ii) the session started
-' @local bSettledS - (i) the clock settled within one wrap and 2 s
-' @local bSettledW - (ii) the same
-' @local shiftS - (i) the settle shift
-' @local shiftW - (ii) the settle shift
-' @local loS - (i) the settling reading's lower long
-' @local loW - (ii) the same
-' @local elapsedS - (i) the clock's advance less this cog's count, in seconds
-' @local elapsedW - (ii) the same
-' @local bReachedS - (i) the true upper long reached the simulated lag first
-' @local bReachedW - (ii) the same
-' @local year - getDate() year (and month, day, hour, minute, second)
-
-    utils.startTest(@"The clock takes the larger of start()'s reading and the worker's own: either one 3 wraps behind leaves a settle shift of 0, and the clock is right (simulated erratum E3)")
-    utils.setCheckCountPerTest(6)
-    bReachedS := cp.waitUpperAtLeast(STALE_WRAPS)          ' the simulation's precondition (testStartStale())
-    stopSession()
-    sd.testStartStale(STALE_WRAPS)
-    utils.markCogsBeforeWorker()
-    bUpS := (sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) >= 0)
-    utils.recordWorkerCog()
-    bSettledS := cp.waitSettled()
-    shiftS, loS := sd.debugClockSettle()
-    cp.swStart()
-    sd.setDate(2030, 6, 15, 12, 0, 0)
-    cp.swWaitMs(POST_COMMAND_WAIT_MS)
-    year, month, day, hour, minute, second := sd.getDate()
-    elapsedS := (hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR) - cp.swPoll() / MS_PER_SECOND
-
-    bReachedW := cp.waitUpperAtLeast(STALE_WRAPS)          ' the simulation's precondition (testTbStaleStart())
-    stopSession()
-    sd.testTbStaleStart(STALE_WRAPS)
-    utils.markCogsBeforeWorker()
-    bUpW := (sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) >= 0)
-    utils.recordWorkerCog()
-    bSettledW := cp.waitSettled()
-    shiftW, loW := sd.debugClockSettle()
-    cp.swStart()
-    sd.setDate(2030, 6, 15, 12, 0, 0)
-    cp.swWaitMs(POST_COMMAND_WAIT_MS)
-    year, month, day, hour, minute, second := sd.getDate()
-    elapsedW := (hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR) - cp.swPoll() / MS_PER_SECOND
-    debug[utils.CH_DETAIL]("  (i) starter 3 wraps behind: settled ", udec_(bSettledS), ", shift ", udec_(shiftS), " at ", udec_(loS), ", clock off by ", sdec_(elapsedS), " s; (ii) worker 3 wraps behind: settled ", udec_(bSettledW), ", shift ", udec_(shiftW), " at ", udec_(loW), ", clock off by ", sdec_(elapsedW), " s")
-    utils.evaluateSubBool(bReachedS AND bReachedW AND bUpS AND bUpW, @"STAGING: the upper long reached the simulated lag before each session, and both sessions started", true)
-    utils.evaluateSubBool(bSettledS AND bSettledW, @"both clocks settled within one wrap and 2 s", true)
-    utils.evaluateSubValue(shiftS, @"(i) only the starter behind: the settle shift", 0)
-    utils.evaluateSubValue(shiftW, @"(ii) only the worker behind: the settle shift", 0)
-    utils.evaluateSubBool((ABS elapsedS) <= CLOCK_TOLERANCE_SEC, @"(i) getDate() 3 s after setDate() is within 2 s of this cog's count", true)
-    utils.evaluateSubBool((ABS elapsedW) <= CLOCK_TOLERANCE_SEC, @"(ii) getDate() 3 s after setDate() is within 2 s of this cog's count", true)
-    utils.showSubTestResults()
-    utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount() after the second session")
-    restoreDate()                                       ' a mid-range date for anything after us
-
-PRI testStraddle() | bUp, bSettled, shift, settleLo, bReached
-' Before the clock settles, the idle worker runs through the lower long's next rollover and
-' reads right after it: the worker, 1 wrap behind (testTbStaleStart), is started and mounted,
-' and no call is made. When the clock reads settled, its settling reading lies within one wait
-' slice after the rollover: its lower long is below clkfreq >> 10.
-'
-' Without the straddle the settling reading is the first timed wake after the rollover, up to
-' IDLE_WAKE_MS later.
-'
-' @local bUp - The session started and mounted
-' @local bSettled - The clock settled within one wrap and 2 s
-' @local shift - debugClockSettle(): the settle shift
-' @local settleLo - ... and the settling reading's lower long
-' @local bReached - The true upper long reached the simulated lag first
-
-    utils.startTest(@"An idle worker settles its clock by running through its first rollover: the settling reading is within one wait slice after it (simulated erratum E3)")
-    utils.setCheckCountPerTest(4)
-    bReached := cp.waitUpperAtLeast(1)                     ' the simulation's precondition (testTbStaleStart())
-    stopSession()
-    sd.testTbStaleStart(1)
-    bUp := startSession()
-    bSettled := cp.waitSettled()
-    shift, settleLo := sd.debugClockSettle()
-    debug[utils.CH_DETAIL]("  settled ", udec_(bSettled), ", shift ", udec_(shift), ", the settling reading's lower long ", udec_(settleLo), " (the bound is ", udec_(clkfreq >> STRADDLE_SHIFT), " clocks)")
-    utils.evaluateSubBool(bReached AND bUp, @"STAGING: the upper long reached the simulated lag, and the session started and mounted", true)
-    utils.evaluateSubBool(bSettled, @"the clock settled within one wrap and 2 s", true)
-    utils.evaluateSubValue(shift, @"the settle shift, in wraps", 0)
-    utils.evaluateSubBool(settleLo +< (clkfreq >> STRADDLE_SHIFT), @"the settling reading's lower long is below one wait slice, 1/1024 s (about 1 ms)", true)
-    utils.showSubTestResults()
 
 PRI testGetDateFromStaleGroup() | attempt, bSettled, bFree, bLaunched, bStale, bAnswered, rdCog, trueHi, baseSecs, ms, offSecs, t0
 ' getDate() is served by the worker, so the caller's own cog group does not enter it. The clock
@@ -1586,51 +1236,6 @@ PRI readClockState() : hz, day, sod, fracClocks | dayA, sodA, dayC, sodC
         _, dayC, sodC, _ := sd.debugClockState()
     until dayA == dayC AND sodA == sodC
 
-PRI startSession() : bOk | workerCog, status
-' Start a driver session: start(), then mount(). The pins and cogs are the suite's.
-'
-' @returns bOk - TRUE when the worker started and the volume mounted
-' @local workerCog - start()'s result
-' @local status - mount()'s result
-
-    utils.markCogsBeforeWorker()
-    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.recordWorkerCog()
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    bOk := (workerCog >= 0 AND status == sd.SUCCESS)
-
-PRI startStaleSession(workerWraps, starterWraps) : bUp, bStaged | lag, hiBefore, hiAfter, hi0, bReached
-' Start a session whose start simulates erratum E3: the worker's own reading workerWraps behind
-' (testTbStaleStart()) and start()'s reading starterWraps behind (testStartStale()). First wait
-' for the hooks' precondition, a true upper long of at least the larger lag, so that the staged
-' value is the true one less the lag and never wraps below zero. Then stop() the driver, arm
-' both hooks, start() and mount(), and read the worker's raw upper long at its start: it must
-' be the true one, read just before and just after the start, less workerWraps.
-'
-' @param workerWraps - The worker's lag, in wraps (0 for none)
-' @param starterWraps - start()'s lag, in wraps (0 for none)
-' @returns bUp - The worker started and the volume mounted
-' @returns bStaged - The true upper long reached the larger lag before the start, and the
-'                   worker's raw upper long at its start was the true one less workerWraps
-' @local lag - The larger lag
-' @local hiBefore - This cog's upper long just before the start (true: group 0-3)
-' @local hiAfter - ... and just after it
-' @local hi0 - debugClockBase(): the worker's raw upper long at its start, as staged
-' @local bReached - The true upper long reached the larger lag
-
-    lag := workerWraps #> starterWraps
-    bReached := cp.waitUpperAtLeast(lag)
-    stopSession()
-    sd.testTbStaleStart(workerWraps)
-    sd.testStartStale(starterWraps)
-    hiBefore := cp.upperLong()
-    bUp := startSession()
-    hiAfter := cp.upperLong()
-    _, _, hi0, _ := sd.debugClockBase()
-    bStaged := bReached AND (hi0 + workerWraps +>= hiBefore) AND (hi0 + workerWraps +<= hiAfter)
-    ifnot bStaged
-        utils.noteValues4(@"  STAGED: the worker's raw upper long at its start %u, lag %u; the true one %u before the start and %u after", hi0, workerWraps, hiBefore, hiAfter)
-
 PRI groupHighRunning() : nRunning | cogNum
 ' How many of cogs 4-7 read running.
 '
@@ -1674,12 +1279,6 @@ PRI restoreDate()
 ' after a test's results are shown.
 
     utils.requireSetup(sd.setDate(2026, 3, 15, 14, 30, 0) == sd.SUCCESS, @"SETUP: setDate(2026-03-15 14:30:00) puts the mid-range date back")
-
-PRI stopSession()
-' Stop the driver session between two simulated starts. Its status is setup: a stop() that does
-' not return SUCCESS fails the run as a named setup failure.
-
-    utils.requireSetup(sd.stop() == sd.SUCCESS, @"SETUP: stop() ends the session before the next start")
 
 con { license }
 

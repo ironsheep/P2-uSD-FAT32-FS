@@ -35,7 +35,8 @@
 ''      is asked for once more (two in a row mark CMD13 unreliable). These two tests stop and
 ''      start the driver, and leave the card initialized raw
 ''    - the register and init rules that judge what the card sends, with forged faults: a 16-byte
-''      register block of all $FF is refused though its CRC is a placeholder; a data error token in
+''      register block of all $FF is refused though its CRC is a placeholder (on a card that checks
+''      register CRCs; one that checks none takes it); a data error token in
 ''      a register read ends it with E_IO_ERROR inside its wait; an OCR without bit 31, bit 20 or
 ''      bit 21 fails the init; a CMD55 the card refuses ends the application command's read with
 ''      CS high and no frame after it; a CMD16 answered with the idle R1 fails an init of a
@@ -210,7 +211,8 @@ acmd41Frame     BYTE    $69, $40, $00, $00, $00
 CON { suite declaration }
 
   ' What the suite declares to utils.declareSuite() in go(): every test the suite opens and the
-  ' sub-checks of each. No test is card-dependent. The numbers are a count of the source path by
+  ' sub-checks of each. No test is NOT RUN for the card; test 10's expected outcome follows the
+  ' card's own CW_NO_DATA_CRC warning (cardWarnings()). The numbers are a count of the source path by
   ' path; a test or check added or removed changes the run's count and fails it until the number
   ' here is counted again.
   '
@@ -305,7 +307,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerNow
     suite_done := 1
 
 PRI runTests() | idx
-' The tests without a card first (they need no driver), then the two that read it.
+' The tests without a card first (they need no driver), then the ones that read it.
 '
 ' @local idx - Byte index
 
@@ -397,6 +399,8 @@ PRI runTests() | idx
     utils.startTestGroup(@"The Identify Program's Reads, On The Card In The Socket")
     registersTest()
     callSequenceTest()
+
+    utils.startTestGroup(@"The Init And The Register Reads, With Forged Card Replies")
     identifyReadRetriedOnce()
     cmd13ProbeAskedTwice()
     registerAllFfRefused()
@@ -428,15 +432,14 @@ PRI buildVbr()
     sector[MBR_SIG_AT] := $55
     sector[MBR_SIG_AT + 1] := $AA
 
-PRI registersTest() | status, bRead, ownCid, ownCsd
+PRI registersTest() | status, ownCid, ownCsd
 ' The reads the identify program makes after its init: the CID, SCR, CSD and SD Status, each into
 ' a zeroed buffer. Each read succeeds; the manufacturer ID the driver holds is the CID's first byte
-' (the program's mid_match); each register's CRC-7 verdict from the program's routine agrees with
-' one computed here; and the capacity the CSD claims, decoded here from the specification's
-' fields, is the driver's cardSizeSectors().
+' (the program's mid_match); the CRC-7 verdicts of the program's routine on the CID and on the CSD
+' agree with the ones computed here; and the capacity the CSD claims, decoded here from the
+' specification's fields, is the driver's cardSizeSectors().
 '
 ' @local status - initCardOnly()'s status
-' @local bRead - TRUE while every read has succeeded
 ' @local ownCid - The CID's CRC-7 and end bit match, computed here
 ' @local ownCsd - The CSD's CRC-7 and end bit match, computed here
 
@@ -449,7 +452,7 @@ PRI registersTest() | status, bRead, ownCid, ownCsd
     bytefill(@scrBuf, 0, SCR_BYTES)
     bytefill(@csdBuf, 0, CSD_BYTES)
     bytefill(@sdStatusBuf, 0, SD_STATUS_BYTES)
-    utils.startTest(@"The CID, SCR, CSD and SD Status read; the driver holds the CID's manufacturer ID; each register's CRC-7 verdict and the capacity the CSD claims agree with what is computed here from the specification")
+    utils.startTest(@"The CID, SCR, CSD and SD Status read; the driver holds the CID's manufacturer ID; the CID's and the CSD's CRC-7 verdicts and the capacity the CSD claims agree with what is computed here from the specification")
     utils.setCheckCountPerTest(8)
     utils.evaluateSubValue(sd.readCIDRaw(@cidBuf), @"readCIDRaw()", sd.SUCCESS)
     utils.evaluateSubValue(sd.readSCRRaw(@scrBuf), @"readSCRRaw()", sd.SUCCESS)
@@ -547,7 +550,7 @@ PRI identifyReadRetriedOnce() | bOwn, ownSectors, ownMfr, csdOnceStatus, csdOnce
 ' @local cidTwiceStatus - The init's return with both CID reads failed (cidTwiceHooks: the corrupted attempts)
 ' @local bBack - The card initialized raw again unforced
 
-    utils.startTest(@"A failed CSD or CID read of the init's identification is read once more, so one failure mounts with the card's own size and manufacturer ID, and a second fails the init with E_IO_ERROR")
+    utils.startTest(@"A failed CSD or CID read of the init's identification is read once more, so one failure initializes the card with its own size and manufacturer ID, and a second fails the init with E_IO_ERROR")
     utils.setCheckCountPerTest(12)
     bytefill(@cidBuf, 0, CID_BYTES)
     bytefill(@csdBuf, 0, CSD_BYTES)
@@ -664,7 +667,7 @@ PRI registerAllFfRefused() | bChecked, ctrlStatus, ctrlHooks, ffStatus, ffHooks
 ' @local ctrlStatus - readCSDRaw()'s return with the placeholder CRC alone (ctrlHooks: the firings)
 ' @local ffStatus - readCSDRaw()'s return with an all-$FF block and the placeholder CRC (ffHooks: the firings)
 
-    utils.startTest(@"A register block of all $FF carrying a placeholder CRC is refused with E_CRC_ERROR on every attempt, where a placeholder CRC on the card's own CSD is accepted")
+    utils.startTest(@"A register block of all $FF carrying a placeholder CRC is refused with E_CRC_ERROR on every attempt (taken on the first attempt, with SUCCESS, by a card that checks no register CRC), where a placeholder CRC on the card's own CSD is accepted")
     utils.setCheckCountPerTest(4)
     bChecked := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
     sd.clearTestErrors()

@@ -388,8 +388,8 @@ mkfix ident_violet ident_floor.log --cid-psn 00000E2F --set-byte 0=13
 # the CID's own serial number is not the one the text prints (a CRC-7 that checks): the join
 mkfix ident_lerdisk ident_join.log --cid-psn 000001F5
 grep -av 'CLOCK' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_noclock.log"
-# a failing mount test that the generator sets aside on a dummy-CRC card (its premise is a real data CRC)
-sed 's/Test #4: .*/Test #4: Probe CRC mismatch does not leave sector 0 cached/' "$STUB/fixtures/suite_fail.log" > "$STUB/fixtures/suite_fail_setaside.log"
+# a failing register test that the generator sets aside on a dummy-CRC card (its premise is a real data CRC)
+sed 's/Test #4: .*/Test #4: Register reads recover from one corrupt CRC and return the register a clean read does/' "$STUB/fixtures/suite_fail.log" > "$STUB/fixtures/suite_fail_setaside.log"
 # a mid_match of 0: this read's manufacturer ID is not the one the driver holds from init
 sed 's/mid_match=1/mid_match=0/' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_midmatch0.log"
 # incomplete cold identifies
@@ -1767,18 +1767,18 @@ reset
 lerdisk
 queue SD_RT_crc_validation_tests "5 suite_fail.log"
 queue SD_RT_error_injection_tests "5 suite_fail.log"
-queue SD_RT_mount_tests "5 suite_fail_setaside.log"
+queue SD_RT_register_tests "5 suite_fail_setaside.log"
 run '$000001F4'
 expect_eq "counterfeit exits 0" "$RC" 0
 expect_eq "counterfeit: no load arm, capacity check and reformats in place" "$(calls)" \
-    "$IDN $FMT $IDN $REG $IDN $RAW $IDN $MNT $IDN $FMT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $CAP $IDN $FMT $IDN $MB $IDN $CRC $IDN $FMT $IDN $EI $IDN "
+    "$IDN $FMT $IDN $REG $IDN $FMT $IDN $RAW $IDN $MNT $IDN $LIFE $IDN $SPD $IDN $BEN $CEN $IDN $CAP $IDN $FMT $IDN $MB $IDN $CRC $IDN $FMT $IDN $EI $IDN "
 expect_eq "counterfeit: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
 expect_eq "counterfeit: every format step carries the counterfeit's own serial number" \
     "$(grep -c "^SD_format_card $(fmt_defs 000001F4) --expect-md5 " "$STUB/args.txt")" "$(grep -c '^SD_format_card' "$STUB/args.txt")"
 D="$T/logs/catalog/000001F4"
 expect_lacks "dummy-CRC: crc_validation failure is not set aside as premise-invalid" "$(cat "$D/PREMISE-INVALID" 2>/dev/null)" "step 3a"
 expect_has "dummy-CRC: crc_validation failure is a canary" "$(canary 000001F4)" "step 3a: FAIL"
-expect_has "dummy-CRC: a data-CRC test of the mount suite is premise-invalid" "$(cat "$D/PREMISE-INVALID")" "step 3e"
+expect_has "dummy-CRC: a data-CRC test of the register suite is premise-invalid" "$(cat "$D/PREMISE-INVALID")" "step 3b"
 expect_has "step 5 skipped because the census did not switch (not because of the SD_SPEC)" "$(grep '^5	' "$D/steps.tsv")" "did not switch and verify"
 expect_lacks "no canary on the class of a card August never asked" "$(canary 000001F4)" "high-speed result"
 expect_lacks "the counterfeit's own transcripts are the same card" "$(canary 000001F4)" "IDENTITY-CHANGED"

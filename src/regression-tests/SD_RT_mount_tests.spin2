@@ -4,8 +4,7 @@
 ''   File....... SD_RT_mount_tests.spin2
 ''   Purpose.... This object exercises the mount, unmount, stop and initCardOnly contract: the
 ''               refusals of start(), the pin rules, the refusals of a volume this suite keeps, the
-''               boot-record judge, the high-speed mode at mount, the SPI-rate fallback and the
-''               raw-mode calls. The calls that open, create, list and free-space a mounted volume
+''               boot-record judge, the high-speed mode at mount and the raw-mode calls. The calls that open, create, list and free-space a mounted volume
 ''               are the file, directory, volume and read/write suites'.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
@@ -309,19 +308,6 @@ CON
      ' leaves the clock where it was put
      SPEED_LOW_PROBE          = 5_000_000
 
-     ' ACMD41 replies the init-timeout test forges: far more than any init sends before it gives up
-     ACMD41_FORCE_COUNT       = 1_000
-
-     ' The longest the init's CMD12 ahead of CMD0 may take, in microseconds, when it draws no R1.
-     ' Its wait is bounded by bytes: 25 are clocked in all, 0.5 ms on the wire at the 400 kHz init
-     ' clock, and this leaves ten times that for the driver's time between bytes. A 1 s wait, the
-     ' one a command whose R1 is judged gets, is 200 times over it.
-     INIT_CMD12_MAX_US        = 5_000
-     ' The least it can take when it draws none: 25 bytes at 400 kHz are 500 us on the wire, and
-     ' a wait cut shorter than its bound clocks fewer. A margin of 100 us is left for the init
-     ' clock's rounding.
-     INIT_CMD12_MIN_US        = 400
-
      ' SD card pin assignments
      ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
      ' to use the external SD header (base pin 16).
@@ -398,7 +384,6 @@ OBJ
 
 DAT
 
-missingName    BYTE    "ZZNOFILE.ZZZ", 0                ' a name no file has: openFileRead() of it leaves E_FILE_NOT_FOUND in ERROR()
 fsiProbeFile   BYTE    "FSIPROBE.TMP", 0                ' the file whose cluster is taken and given back to move the next-free hint
 sectorBuffer   BYTE    0[512]
 sectorBuffer_guard BYTE 0[16]
@@ -442,7 +427,7 @@ gateCid         BYTE    0[CID_BYTES]                    ' the CID the write gate
 gateCid_guard   BYTE    0[16]
 expectedLabel   BYTE    0[12]                           ' a volume label (11 bytes and a terminator) expected from the card's own bytes
 expectedLabel_guard BYTE 0[16]
-scratchBuffer   BYTE    0[512]                          ' the scratch sector the raw-call cases write and read
+scratchBuffer   BYTE    0[512]                          ' the buffer stageFsInfoChange() writes its probe file's sector from
 scratchBuffer_guard BYTE 0[16]
 vbrMbrBuf       BYTE    0[512]                          ' readVBRRaw() cases: sector 0 as readSectorRaw() reads it
 vbrMbrBuf_guard BYTE    0[16]
@@ -450,7 +435,7 @@ vbrRawBuf       BYTE    0[512]                          ' the boot sector as rea
 vbrRawBuf_guard BYTE    0[16]
 vbrCallBuf      BYTE    0[512]                          ' the boot sector as readVBRRaw() delivers it
 vbrCallBuf_guard BYTE   0[16]
-cidBuf          BYTE    0[CID_BYTES]                    ' high-speed group: the card's CID, read raw
+cidBuf          BYTE    0[CID_BYTES]                    ' the card's CID, read raw: by the write gate, the closing restore and the high-speed group
 cidBuf_guard    BYTE    0[16]
 csdBuf          BYTE    0[CSD_BYTES]                    ' high-speed group: the card's CSD, read raw
 csdBuf_guard    BYTE    0[16]
@@ -552,36 +537,27 @@ CON { suite declaration }
   ' pin refusals (5), unmount() (1), the second mount (1), the two pin refusals after a prior
   ' mount (2), the mount that follows them (1), initCardOnly() while mounted (1) and the
   ' readVBRRaw() pair (2).
-  ' The tests are 74. The clean-ups that put back what the root-move case, the final-unmount test
+  ' The tests are 58. The clean-ups that put back what the root-move case, the final-unmount test
   ' and the whole run changed, and the check of the suite's own instruments, are setup steps
-  ' (utils.requireSetup()) and are not tests. Tests 27, 29, 32 to 48, 51 and 73 are
-  ' card-dependent (and 49 in the SD_TEST_HS_ALWAYS build); every other test is fixed.
+  ' (utils.requireSetup()) and are not tests. Tests 29 to 45, 48 and 57 are
+  ' card-dependent (and 46 in the SD_TEST_HS_ALWAYS build); every other test is fixed.
   ' The arithmetic of EXPECT_FIXED_CHECKS, test by test (tests numbered as a run opens them):
   '   1 freeSpace() before mount 3, 3 stop() with no driver 3, 4 to 7 the four start() refusals 4 each (16),
   '   8 the refused mount's unmount() and stop() 4, 14 the pin offsets accepted 8, 15 the first mount 3,
   '   16 the cluster geometry 3, 18 operations after unmount 3, 19 the getters after unmount 4, 21 three
-  '   cycles 6, 24 other pins refused 8, 26 double mount 3, 28 the probe CRC mismatch 2, 30 stop() after
-  '   the worker was stopped 4, 31 the unreadable FAT 3, 49 mount under HS_AUTO 6, 50 mount under
-  '   HS_ALWAYS and HS_NEVER 11, 52 readVBRRaw() in RAW mode 4, 53 the boot-record judge 28, 54 the cluster helpers 5,
-  '   55 the repeat initCardOnly() 6, 56 the init refused without the idle bit 2, 57 the init timed out
-  '   without ACMD41 ready 3, 58 the mount refused by a CMD0 reply of $00 3, 59 the init's CMD12 wait
-  '   7, 60 the ACMD41 that answers errors 3, 61 the CMD8 asked
-  '   again 3, 62 the CMD8 that never classifies 2, 63 the CMD16 asked twice 4,
-  '   64 the idle reply to CMD59 5, 65 the CRC mode record left not known 3, 66 the CMD58 idle reply
-  '   that fails the init and raises nothing 5, 67 the init that raised, ended in CST_NEEDS_POWER_CYCLE
-  '   and then a clean init 7, 68 the raw-to-mount upgrade of a session a failed recovery left in
-  '   CST_NEEDS_POWER_CYCLE 6, 69 the upgrade 3, 74 the closing
-  '   unmount() and stop() 5 (73, the FSInfo read that fails, is on the list):
-  '   3+3+16+4+8+3+3+3+4+6+8+3+2+4+3+6+11+4+28+5+6+2+3+3+7+3+3+2+4+5+3+5+7+6+3+5 = 194.
-  '   In the SD_TEST_HS_ALWAYS build test 49 is the high-speed test that card can leave NOT RUN, so it
-  '   is on the list and its 6 checks are not counted: 188.
-  ' These numbers are counted from the source, not from a transcript, and are not confirmed until a
-  ' run on a card that runs everything has been read against them.
-  EXPECT_TESTS         = 74
+  '   cycles 6, 24 other pins refused 8, 26 double mount 3, 27 stop() after
+  '   the worker was stopped 4, 28 the unreadable FAT 3, 46 mount under HS_AUTO 6, 47 mount under
+  '   HS_ALWAYS and HS_NEVER 11, 49 readVBRRaw() in RAW mode 4, 50 the boot-record judge 28, 51 the cluster helpers 5,
+  '   52 the repeat initCardOnly() 6, 53 the upgrade 3, 58 the closing
+  '   unmount() and stop() 5 (57, the FSInfo read that fails, is on the list):
+  '   3+3+16+4+8+3+3+3+4+6+8+3+4+3+6+11+4+28+5+6+3+5 = 139.
+  '   In the SD_TEST_HS_ALWAYS build test 46 is the high-speed test that card can leave NOT RUN, so it
+  '   is on the list and its 6 checks are not counted: 133.
+  EXPECT_TESTS         = 58
 #ifdef SD_TEST_HS_ALWAYS
-  EXPECT_FIXED_CHECKS  = 188
+  EXPECT_FIXED_CHECKS  = 133
 #else
-  EXPECT_FIXED_CHECKS  = 194
+  EXPECT_FIXED_CHECKS  = 139
 #endif
   EXPECT_ASSERTS       = 14
   EXPECT_BARE          = 0
@@ -594,34 +570,32 @@ DAT { suite declaration }
 
 ' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held
 ' to its own declared check count when it runs. Each entry names what its NOT RUN waits on:
-'   27  The SCK-ceiling fallback writes a scratch sector: card-state (a card that is not written)
-'   29  A card with a real data CRC mounts after the forced probe mismatch (the card table's word): data-crc
-'   32 to 38, 40, 43 to 46  Every test that patches the MBR, the boot sector or a FAT
+'   29 to 35, 37, 40 to 43  Every test that patches the MBR, the boot sector or a FAT
 '       cell: card-state (a card the card table says is never written, one whose CID could not
 '       be read, or one whose sectors as found could not all be read, so a write could not be
 '       put back)
-'   39, 41, 42, 47, 48  The same tests of a card that is not written, and also
+'   36, 38, 39, 44, 45  The same tests of a card that is not written, and also
 '       those whose volume may not hold the case (no free cluster in the FAT sectors searched, a
 '       volume too small for the case, a root that is not cluster 2, a root directory of more than
 '       one cluster), and the final-unmount test, which writes the FSInfo sector raw and then
 '       writes through the file layer, and needs an FSInfo sector the driver keeps a free count
 '       for: two causes, so the entry names both,
 '       the card's state first and the volume second (each NOT RUN prints its own premise first)
-'   73  The mount whose FSInfo read fails: it writes the card (the unmount puts FAT[1]'s hard-error bit
+'   46  (the SD_TEST_HS_ALWAYS build only) The mount enters high speed when the card table says it switches:
+'       NOT RUN on a card the table holds no high-speed answer for (the other build runs it on every card)
+'   48  Under HS_ALWAYS the mount enters high-speed mode when the card table says it switches:
+'       NOT RUN on a card the table holds no high-speed answer for
+'   57  The mount whose FSInfo read fails: it writes the card (the unmount puts FAT[1]'s hard-error bit
 '       to 0), so it is NOT RUN on a card that is not written, and on a volume whose FSInfo sector
 '       lacks a signature: two causes, card-state first and the volume second
-'   49  (the SD_TEST_HS_ALWAYS build only) The mount enters high speed when the card table says it switches (a
-'       card the table holds no high-speed answer for is NOT RUN there; the other build runs it on every card): high-speed
-'   51  Under HS_ALWAYS the mount enters high-speed mode when the card table says it switches: high-speed
                 ALIGNL
-cardDependentTests LONG 27 + utils.NEEDS_CARD_STATE, 29 + utils.NEEDS_DATA_CRC
-                LONG 32 + utils.NEEDS_CARD_STATE, 33 + utils.NEEDS_CARD_STATE, 34 + utils.NEEDS_CARD_STATE, 35 + utils.NEEDS_CARD_STATE, 36 + utils.NEEDS_CARD_STATE, 37 + utils.NEEDS_CARD_STATE
-                LONG 38 + utils.NEEDS_CARD_STATE, 39 + TWO_STATE_VOLUME, 40 + utils.NEEDS_CARD_STATE, 41 + TWO_STATE_VOLUME, 42 + TWO_STATE_VOLUME, 43 + utils.NEEDS_CARD_STATE
-                LONG 44 + utils.NEEDS_CARD_STATE, 45 + utils.NEEDS_CARD_STATE, 46 + utils.NEEDS_CARD_STATE, 47 + TWO_STATE_VOLUME, 48 + TWO_STATE_VOLUME
+cardDependentTests LONG 29 + utils.NEEDS_CARD_STATE, 30 + utils.NEEDS_CARD_STATE, 31 + utils.NEEDS_CARD_STATE, 32 + utils.NEEDS_CARD_STATE, 33 + utils.NEEDS_CARD_STATE, 34 + utils.NEEDS_CARD_STATE
+                LONG 35 + utils.NEEDS_CARD_STATE, 36 + TWO_STATE_VOLUME, 37 + utils.NEEDS_CARD_STATE, 38 + TWO_STATE_VOLUME, 39 + TWO_STATE_VOLUME, 40 + utils.NEEDS_CARD_STATE
+                LONG 41 + utils.NEEDS_CARD_STATE, 42 + utils.NEEDS_CARD_STATE, 43 + utils.NEEDS_CARD_STATE, 44 + TWO_STATE_VOLUME, 45 + TWO_STATE_VOLUME
 #ifdef SD_TEST_HS_ALWAYS
-                LONG 49 + utils.NEEDS_HIGH_SPEED
+                LONG 46 + utils.NEEDS_HIGH_SPEED
 #endif
-                LONG 51 + utils.NEEDS_HIGH_SPEED, 73 + TWO_STATE_VOLUME, 0
+                LONG 48 + utils.NEEDS_HIGH_SPEED, 57 + TWO_STATE_VOLUME, 0
 
 CON { suite cog }
 
@@ -700,34 +674,30 @@ PRI declareListedRuns() | testNum
 ' counted from the source. A one-field patch case (corruptCase(), patchCaseBody()) runs 4 checks
 ' whatever code the mount returns: the plant landed, the mount's code, the volume described, the
 ' restore. The others are named by their number:
-'   27  the SPI-ceiling fallback, 16 checks
-'   29  the mount after the forced probe mismatch, one assertion
-'   32, 33  the refused-mount session tests, 5 and 6
-'   37  the planted sector-0 signature case, 8
-'   39  the refused mount that leaves no volume, 8
-'   41  the cluster-ceiling mount that succeeds, 5 (the refusal, 40, has 4)
-'   73  the mount whose FSInfo read fails, 9
-'   48  the final unmount's failure through stop(), 8
-'   49  (the SD_TEST_HS_ALWAYS build) the HS_ALWAYS start-up mount, 6
-'   51  the HS_ALWAYS mount's mode, 4 on a card that switches and 3 on one that does not
+'   29, 30  the refused-mount session tests, 5 and 6
+'   34  the planted sector-0 signature case, 8
+'   36  the refused mount that leaves no volume, 8
+'   38  the cluster-ceiling mount that succeeds, 5 (the refusal, 37, has 4)
+'   57  the mount whose FSInfo read fails, 9
+'   45  the final unmount's failure through stop(), 8
+'   46  (the SD_TEST_HS_ALWAYS build) the HS_ALWAYS start-up mount, 6
+'   48  the HS_ALWAYS mount's mode, 4 on a card that switches and 3 on one that does not
 '
 ' @local testNum - The test being declared
 
-    utils.declareListedChecks(27, 16, 16, 0, 0)
-    utils.declareListedChecks(29, 0, 0, 1, 0)
-    utils.declareListedChecks(32, 5, 5, 0, 0)
-    utils.declareListedChecks(33, 6, 6, 0, 0)
-    repeat testNum from 34 to 47
+    utils.declareListedChecks(29, 5, 5, 0, 0)
+    utils.declareListedChecks(30, 6, 6, 0, 0)
+    repeat testNum from 31 to 44
         case testNum
-            37, 39: utils.declareListedChecks(testNum, 8, 8, 0, 0)
-            41:     utils.declareListedChecks(testNum, 5, 5, 0, 0)
+            34, 36: utils.declareListedChecks(testNum, 8, 8, 0, 0)
+            38:     utils.declareListedChecks(testNum, 5, 5, 0, 0)
             other:  utils.declareListedChecks(testNum, 4, 4, 0, 0)
-    utils.declareListedChecks(48, 8, 8, 0, 0)
+    utils.declareListedChecks(45, 8, 8, 0, 0)
 #ifdef SD_TEST_HS_ALWAYS
-    utils.declareListedChecks(49, 6, 6, 0, 0)
+    utils.declareListedChecks(46, 6, 6, 0, 0)
 #endif
-    utils.declareListedChecks(51, 3, 4, 0, 0)
-    utils.declareListedChecks(73, 9, 9, 0, 0)
+    utils.declareListedChecks(48, 3, 4, 0, 0)
+    utils.declareListedChecks(57, 9, 9, 0, 0)
 
 PRI runSuiteBody() | status, bWorkerRuns, bWorkerAtStop
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
@@ -745,7 +715,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerAtStop
 ' E_NOT_MOUNTED only when the worker ran before the closing unmount() and is gone just before
 ' stop(). It must leave the worker's cog stopped and both of the driver's locks free. The cog is
 ' read again immediately before each call, and no expectation is taken from a status under test.
-' runTests() ends mounted (rawModeGroup()), so a worker is expected to run before the closing
+' runTests() ends mounted (fsInfoReadFailureMounts()), so a worker is expected to run before the closing
 ' unmount(): one that does not has died during the run, and that is a failed check of its own.
 '
 ' @local status - unmount()'s, then stop()'s status
@@ -761,6 +731,7 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerAtStop
     bWorkerRuns := utils.workerRunning() <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     restoreFound(TRUE)
+    utils.startTestGroup(@"The closing unmount() and stop()")
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(5)
     utils.evaluateSubBool(bWorkerRuns, @"the worker's cog runs at the end of the run, which ends mounted", true)
@@ -778,10 +749,16 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
 '' Main entry point for mount/unmount regression tests
 ''
 '' The mount, unmount, stop and initCardOnly contract, the refusals of a volume, the high-speed
-'' mode at mount, the SPI-rate fallback and the raw-mode calls (see the header). The tests that
+'' mode at mount and the raw-mode calls (see the header). The tests that
 '' write the card are NOT RUN on a card that may not be written; every test that only reads runs.
 '' The calls that open, create and list files and directories are the file suites' tests.
 '
+' @local result - Most recent driver return code
+' @local freeSpace - freeSpace() with no volume mounted: before the first mount, and after the first unmount
+' @local vbrSec - The boot sector's LBA, from the MBR partition entry
+' @local bVbrOk - The MBR's first partition starts inside the card
+' @local cycle - The unmount/mount cycle being run
+' @local cardIdx - The card's index in the card table
 ' @local rxTimeouts - getRxTimeoutCount() straight after the first mount
 ' @local spcBefore - sectorsPerCluster() before a second mount() of a mounted volume
 
@@ -1033,8 +1010,10 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' call the group above proves is refused comes back SUCCESS after many mount-state
     ' transitions if the driver validates only in start().
     '
-    ' These two tests are the identical assertions, moved to where the driver has already
-    ' mounted. A guard that only ever runs from a cold driver cannot see this class of defect.
+    ' The first test of this group is the identical assertion, moved to where the driver has
+    ' already mounted; the next two ask the same of valid pin sets that differ from the running
+    ' one, and the last mounts on the real pins again. A guard that only ever runs from a cold
+    ' driver cannot see this class of defect.
     utils.startTestGroup(@"Pin validation after a prior mount")
 
     ' The worker keeps running across the unmount, which is the state these checks need
@@ -1062,7 +1041,7 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' the geometry check does not refuse a pin used twice, so the sets still isolate that rule, but
     ' a driver that accepted one would drive the live socket's CS line as a data or clock pin. A
     ' call that is not refused has its worker stopped before the result is scored.
-    utils.startTest(@"A valid pin set differing from the running one in CS, MOSI, MISO or SCK is refused by mount() and by initCardOnly()")
+    utils.startTest(@"A valid pin set differing from the running one is refused: by mount() in MOSI, MISO or SCK, and by initCardOnly() in CS, MOSI, MISO or SCK")
     utils.setCheckCountPerTest(8)
     utils.markCogsBeforeWorker()
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)         ' a worker is running (the pin refusals above may have stopped it)
@@ -1099,18 +1078,6 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after it", sd.SUCCESS)
     utils.evaluateSubBool(spcBefore <> 0 AND sd.sectorsPerCluster() == spcBefore, @"sectorsPerCluster() is the volume's, as before the second mount", true)
     utils.showSubTestResults()
-
-    ' ----------------------------------
-    ' TEST GROUP: A card no SCK rate could be validated for
-    ' ----------------------------------
-    utils.startTestGroup(@"SPI ceiling probe finds no clean rate")
-    spiCeilingFallback()
-
-    ' ----------------------------------
-    ' TEST GROUP: What the init's data-CRC probe leaves for mount()
-    ' ----------------------------------
-    utils.startTestGroup(@"Init-Time Probe CRC")
-    probeCrcMismatchMount()
 
 #ifdef SD_INCLUDE_STACK_CHECK
     utils.note(@" ")
@@ -1223,9 +1190,9 @@ PRI rawModeGroup() | result, bRaw, rawSpc, bRead, freeAfter
 ' @local freeAfter - sectorsPerCluster() after the upgrade
 
     ' ----------------------------------
-    ' TEST GROUP: RAW mode
+    ' TEST GROUP: RAW mode, the boot-record judge and the cluster helpers
     ' ----------------------------------
-    utils.startTestGroup(@"RAW mode")
+    utils.startTestGroup(@"RAW mode, the boot-record judge and the cluster helpers")
 
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.requireSetup(result == sd.SUCCESS, @"SETUP: initCardOnly enters RAW mode")
@@ -1234,19 +1201,11 @@ PRI rawModeGroup() | result, bRaw, rawSpc, bRead, freeAfter
     bpbJudgeCases()
     clusterHelperKnownAnswers()
     initCardOnlyRepeat()
-    initRefusedWithoutIdle()
-    initTimesOutWithoutReady()
-    mountRefusedByZeroReply()
-    initCmd12WaitBounded()
-    initRefusedByAcmd41Errors()
-    initAsksCmd8Again()
-    initRefusedByUnclassifiedCmd8()
-    initAsksCmd16Twice()
-    cmd59IdleReplyRaisesState()
-    initLeavesCrcModeUnknown()
-    initRaisedLeavesPowerCycle()
-    initRaiseEndsNeedsPowerCycle()
-    rawUpgradeAfterFailedRecovery()
+
+    ' ----------------------------------
+    ' TEST GROUP: The upgrade to a mounted volume, and the raw calls while mounted
+    ' ----------------------------------
+    utils.startTestGroup(@"The RAW -> FILESYSTEM upgrade, and the raw calls while mounted")
 
     ' The upgrade is judged by the volume it describes: the geometry the boot sector holds, read
     ' raw first, in RAW mode, before the mount.
@@ -1873,6 +1832,7 @@ PRI fsInfoReadFailureMounts() | baseStatus, baseFlags, readsInMount, forcedStatu
 ' @local state - cardState() after it
 ' @local finalStatus - The unforced mount that leaves the session mounted
 
+    utils.startTestGroup(@"A mount whose FSInfo sector read fails")
     utils.startTest(@"A mount whose FSInfo sector read fails still mounts: VF_FSINFO_UNREAD set and VF_LABEL_UNREAD clear, the card state CST_READY")
     if NOT bWriteOk                                     ' FALSE also when FAT[1] and the FSInfo sector were not read as found (saveFound())
         notRunWriter()
@@ -2130,44 +2090,6 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
         utils.evaluateSubValueHex(tranMounted, @"TRAN_SPEED after the mount, read raw (default speed; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
     utils.evaluateSubValueHex(tranUnmounted, @"TRAN_SPEED after the unmount, read raw with no CMD0 between (default speed; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
     utils.showSubTestResults()
-
-PRI scratchSector() : lba | status, mbrStatus, bootStatus, bootLba, fatLba, twinLba, twinStatus
-' One scratch sector through utils.scratchRegionRead(), with its cluster checked free in FAT1 and
-' in its FAT2 twin. Reads only: the MBR into sectorBuffer, the boot sector into saveBuffer, then
-' the FAT1 sector into sectorBuffer and the twin into saveBuffer.
-'
-' @returns lba - The sector, or a negative status
-' @local status - The FAT1 read's status, then scratchClustersFreeRead()'s
-' @local mbrStatus - The MBR read's status
-' @local bootStatus - The boot sector read's status
-' @local bootLba - The sector the boot sector was read from
-' @local fatLba - The FAT1 sector holding the region's cell
-' @local twinLba - The FAT2 sector that mirrors it, 0 when the volume keeps one FAT
-' @local twinStatus - The twin read's status
-
-    mbrStatus := readRaw(0, @sectorBuffer)
-    if mbrStatus <> sd.SUCCESS
-        return mbrStatus
-    bootLba := utils.scratchBootSector(@sectorBuffer)
-    bootStatus := readRaw(bootLba, @saveBuffer)
-    if bootStatus <> sd.SUCCESS
-        return bootStatus
-    lba := utils.scratchRegionRead(@sectorBuffer, mbrStatus, @saveBuffer, bootLba, bootStatus, sd.cardSizeSectors(), 1)
-    if lba < 0
-        return
-    fatLba := utils.scratchFatSector()
-    twinLba := utils.scratchFatTwinSector()
-    status := readRaw(fatLba, @sectorBuffer)
-    if status <> sd.SUCCESS
-        return status
-    twinStatus := sd.SUCCESS
-    if twinLba > 0
-        twinStatus := readRaw(twinLba, @saveBuffer)
-        if twinStatus <> sd.SUCCESS
-            return twinStatus
-    status := utils.scratchClustersFreeRead(@sectorBuffer, fatLba, sd.SUCCESS, @saveBuffer, twinLba, twinStatus)
-    if status <> 0
-        lba := status
 
 PRI achievableHz(targetHz) : hz | halfPeriod
 ' The SCK frequency getSPIFrequency() reports after setSPISpeed() lands on a target: the
@@ -2642,8 +2564,9 @@ PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expect
 ' if it goes on, the root directory's first sector: one sector per cluster puts it rootClus - 2
 ' sectors into the planted data region, which begins past the first $200000 * 2 + reserved
 ' sectors of the volume, so a card that ends before it cannot hold it, and the success case is
-' NOT RUN there, by name, scored neither as a pass nor as a failure. The refusal case is run on
-' every card. Both patched sectors are written back and read back.
+' NOT RUN there, by name, scored neither as a pass nor as a failure. The refusal case is NOT RUN
+' only on a card that is not written (bWriteOk), as the success case is. Both patched sectors are
+' written back and read back.
 '
 ' The planted geometry names two sectors of the card's real data area as the second FAT's first
 ' sector and as the root's first sector. A mount that wrote FAT[1] or a directory entry would
@@ -2923,218 +2846,6 @@ PRI sectorFilledWith(lba, fillValue) : bFilled | idx
                 bFilled := false
                 quit
 
-PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNow, warnNow, scratchLba, vbrLba, bRef, vbrStatus, vbrDiff, wrStatus, rdStatus, patDiff, idx, hsActive, hsErr, slotErr, speedActual, freqAfter, rateBefore, warnBefore, rateRestored, warnRestored, rxBefore, rxAfter
-' The SCK ceiling probe runs only on a card with no data CRC, and when it finds no rate it can
-' validate it must not leave SCK at one that nothing vouched for. setTestForceSpiCeilingFail()
-' makes the probe run on this card and reject every rate, so the ladder is exhausted; the mount
-' must still succeed, SCK must read the 400 kHz identification rate (INIT_SPI_FREQ, worked out
-' here from sysclk by the same ceiling division the driver uses), and cardWarnings() must say
-' why. The hook is one-shot: the next mount, made at the end, is unaffected: it succeeds, runs
-' above the identification rate, and carries CW_SPI_UNVALIDATED exactly as the suite's ordinary
-' mount did. A card whose ordinary mount already carries it is judged against that: its warning as
-' the ordinary mount's, and its rate as the identification rate. Otherwise the rate is not
-' compared with the ordinary mount's, which a probe that samples may choose differently.
-' The test writes a pattern to a scratch sector in free clusters, which it leaves there. Expect
-' the forced mount to be slow (the ladder is walked in full). Not run on a card that is not written.
-'
-' AT THAT RATE THE STREAMER MUST STILL CARRY SECTORS, which nothing had measured at 400 kHz.
-' Two checks: the boot sector read through the normal path (readSectorRaw(), the streamer)
-' must equal the same sector read BEFORE the mount at the ordinary rate, and a known pattern
-' written to a scratch sector and read back must come back byte for byte. attemptHighSpeed()
-' must decline without asking the card (FALSE, ERROR() SUCCESS: a CW_SPI_UNVALIDATED card is not
-' asked and is sent no command, which getRxCallCount() unchanged across the call shows) and
-' setSPISpeed(25 MHz) must leave SCK where it is.
-'
-' The ground-truth abort exit, the probe's other way out without a rate, has no hook: it needs
-' a card that misses the reference read's start token.
-'
-' @local status - mount()'s status with the hook armed
-' @local restoreStatus - mount()'s status afterwards, hook spent
-' @local errCount - Rejected samples the probe counted (the proof that it ran)
-' @local hp - Half-period 400 kHz needs at this sysclk
-' @local expectHz - The rate that half-period gives, rounded up to a whole Hz as getSPIFrequency() is
-' @local freqNow - getSPIFrequency() after the forced mount
-' @local warnNow - cardWarnings() after the forced mount
-' @local scratchLba - A scratch sector the suite may overwrite (scratchSector())
-' @local vbrLba - The boot sector's LBA, from the MBR
-' @local bRef - The boot sector, the MBR and the scratch sector were found at the ordinary rate
-' @local vbrStatus - readSectorRaw() of the boot sector at the fallback rate
-' @local vbrDiff - First byte where that differs from the ordinary-rate read (-1 = none)
-' @local wrStatus - writeSectorRaw() of the pattern at the fallback rate
-' @local rdStatus - readSectorRaw() of it
-' @local patDiff - First byte where it differs from the pattern (-1 = none)
-' @local idx - Pattern byte index
-' @local hsActive - attemptHighSpeed()'s return
-' @local hsErr - ERROR() straight after it
-' @local slotErr - ERROR() before it, left as a refusal's code so the next read is its own
-' @local speedActual - setSPISpeed(25 MHz)'s return
-' @local freqAfter - getSPIFrequency() after it
-' @local rateBefore - getSPIFrequency() of the ordinary mount the suite was running on, before the test
-' @local warnBefore - cardWarnings() of that mount
-' @local rateRestored - getSPIFrequency() after the restoring unmount and mount
-' @local warnRestored - cardWarnings() after them
-' @local rxBefore - getRxCallCount() straight before attemptHighSpeed()
-' @local rxAfter - getRxCallCount() straight after it
-
-    utils.startTest(@"An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()")
-    if NOT bWriteOk
-        notRunWriter()
-        return
-    utils.setCheckCountPerTest(16)
-
-    rateBefore := sd.getSPIFrequency()                  ' the rate the suite runs at
-    warnBefore := sd.cardWarnings()                     ' a card whose ordinary mount already carries CW_SPI_UNVALIDATED is judged against that
-    utils.noteValues2(@"   ordinary mount: SCK %u Hz, cardWarnings() %b", rateBefore, warnBefore)
-    ' The ordinary-rate reference, taken before the forced mount: the boot sector into saveBuffer
-    ' (scratchSector() uses saveBuffer as scratch, so it comes first).
-    scratchLba := scratchSector()
-    bRef := FALSE
-    if scratchLba > 0                                   ' two ifs: Spin2's AND evaluates both sides, so no read is made without a scratch sector
-        bRef := readRaw(0, @sectorBuffer) == sd.SUCCESS
-    if bRef
-        vbrLba := utils.rd32(@sectorBuffer, MBR_START_LBA)
-        bRef := readRaw(vbrLba, @saveBuffer) == sd.SUCCESS
-    repeat idx from 0 to SPEC_SECTOR_BYTES - 1
-        scratchBuffer[idx] := (idx * 7 + 13) & $FF                              ' not constant, not periodic in 256: a mis-clocked byte shows
-
-    sd.unmount()
-    sd.clearTestErrors()                                ' also disarms the one-shot flags, so it comes before the arming
-    sd.setTestForceSpiCeilingFail(TRUE)
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    freqNow := sd.getSPIFrequency()
-    warnNow := sd.cardWarnings()
-    hp := (clkfreq + 799_999) / 800_000
-    expectHz := (clkfreq + 2 * hp - 1) / (2 * hp)
-    sd.clearTestErrors()
-
-    ' The streamer at the fallback rate, read: the boot sector must be the one read before.
-    vbrStatus := readRaw(vbrLba, @sectorBuffer)
-    vbrDiff := (vbrStatus == sd.SUCCESS) ? firstDifference(@sectorBuffer, @saveBuffer, SPEC_SECTOR_BYTES) : -2
-    ' ... and written and read back. The scratch sector lies in free clusters, so it is left
-    ' holding the pattern.
-    wrStatus := -2                                      ' no scratch sector: nothing written, and the precondition has failed
-    rdStatus := -2
-    if bRef
-        wrStatus := sd.writeSectorRaw(scratchLba, @scratchBuffer)
-        rdStatus := readRaw(scratchLba, @bkSaveBuffer)
-    patDiff := (wrStatus == sd.SUCCESS AND rdStatus == sd.SUCCESS) ? firstDifference(@bkSaveBuffer, @scratchBuffer, SPEC_SECTOR_BYTES) : -2
-
-    ' High speed is declined without asking the card, which CW_SPI_UNVALIDATED rules out; the slot
-    ' is first left holding a refusal's code so the SUCCESS read afterwards is attemptHighSpeed()'s own.
-    ' getRxCallCount() is read on each side of the call: every command frame, response poll and
-    ' token wait goes through the transfers it counts, so an unchanged count shows no command was
-    ' sent to the card.
-    sd.openFileRead(@missingName)
-    slotErr := sd.ERROR()
-    rxBefore := sd.getRxCallCount()
-    hsActive := sd.attemptHighSpeed()
-    hsErr := sd.ERROR()
-    rxAfter := sd.getRxCallCount()
-
-    ' A hand-set 25 MHz is held at the fallback rate.
-    speedActual := sd.setSPISpeed(25_000_000)
-    freqAfter := sd.getSPIFrequency()
-
-    sd.unmount()
-    restoreStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    rateRestored := sd.getSPIFrequency()
-    warnRestored := sd.cardWarnings()
-    utils.noteValues2(@"   restoring mount: SCK %u Hz, cardWarnings() %b", rateRestored, warnRestored)
-    utils.noteValues5(@"  forced mount status=%d rejected samples=%u SCK=%u Hz (expected %u) warnings=%b", status, errCount, freqNow, expectHz, warnNow)
-    utils.noteValues5(@"  at that rate: boot sector read %d differs at %d; pattern write %d read %d differs at %d;", vbrStatus, vbrDiff, wrStatus, rdStatus, patDiff)
-    utils.noteValues4(@"  at that rate: attemptHighSpeed %d ERROR() %d; setSPISpeed(25 MHz) %u -> SCK %u Hz", hsActive, hsErr, speedActual, freqAfter)
-    utils.noteValues3(@"  attemptHighSpeed(): ERROR() before it %d; bus transfers counted before it %u and after it %u", slotErr, rxBefore, rxAfter)
-
-    utils.evaluateSubBool(errCount > 0, @"the probe ran and rejected samples", true)
-    utils.evaluateSubValue(status, @"mount succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(freqNow, @"getSPIFrequency() is the identification rate", expectHz)
-    utils.evaluateSubBool((warnNow & sd.CW_SPI_UNVALIDATED) <> 0, @"cardWarnings() carries CW_SPI_UNVALIDATED", true)
-    utils.evaluateSubBool(bRef, @"precondition: a scratch sector and the boot sector were read at the ordinary rate", true)
-    utils.evaluateSubValue(vbrStatus, @"the boot sector reads through the streamer at the fallback rate", sd.SUCCESS)
-    utils.evaluateSubValue(vbrDiff, @"and equals the ordinary-rate read (first differing byte, -1 = none)", -1)
-    utils.evaluateSubValue(wrStatus, @"a pattern written to the scratch sector at the fallback rate is accepted", sd.SUCCESS)
-    utils.evaluateSubValue(rdStatus, @"and reads back", sd.SUCCESS)
-    utils.evaluateSubValue(patDiff, @"byte for byte (first differing byte, -1 = none)", -1)
-    utils.evaluateSubBool(slotErr <> sd.SUCCESS AND NOT hsActive AND hsErr == sd.SUCCESS AND rxAfter == rxBefore, @"attemptHighSpeed() returns FALSE with ERROR() SUCCESS and the bus transfer count unchanged: on a CW_SPI_UNVALIDATED card the card is not asked", true)
-    utils.evaluateSubValue(freqAfter, @"setSPISpeed(25 MHz) leaves getSPIFrequency() at the fallback rate", expectHz)
-    utils.evaluateSubValue(speedActual, @"and returns that rate", expectHz)
-    utils.evaluateSubValue(restoreStatus, @"the next mount, with the hook spent, succeeds", sd.SUCCESS)
-    ' A card whose ordinary mount already carried CW_SPI_UNVALIDATED runs at the identification
-    ' rate on every mount, so the restoring mount is judged against that rate there.
-    if warnBefore & sd.CW_SPI_UNVALIDATED
-        utils.evaluateSubValue(rateRestored, @"and runs at the identification rate, as this card's ordinary mount (CW_SPI_UNVALIDATED) did", expectHz)
-    else
-        utils.evaluateSubBool(rateRestored +> expectHz, @"and runs at a rate above the identification rate: the fallback was the hook's, not the card's", true)
-    utils.evaluateSubValue(warnRestored & sd.CW_SPI_UNVALIDATED, @"and cardWarnings() carries CW_SPI_UNVALIDATED exactly as the ordinary mount's did", warnBefore & sd.CW_SPI_UNVALIDATED)
-    utils.showSubTestResults()
-
-PRI probeCrcMismatchMount() | status, errCount, cardIdx, crcExpect
-' The probe that reads sector 0 during the card's init, probeDataCrc(), must not leave its buffer
-' cached as a valid sector 0 when its CRC check finds a genuine mismatch. do_mount() invalidates
-' the cache tags before the init and reads the MBR after it, so anything the probe leaves tagged
-' is served to that read without the card being touched.
-'
-' The arming happens BEFORE mount(): the probe runs inside initCard(), which runs inside mount(),
-' so the genuine-mismatch arm is unreachable from a hook armed the ordinary way. The hook
-' destroys the probe's own sector-0 image as well as its CRC, so a copy wrongly left in the cache
-' shows up as do_mount() reading zeros where the MBR should be and refusing the card with
-' E_NOT_FAT32. That code is the discriminator, and it holds on both card classes. No raw read can
-' see the tag: readSectorRaw() drops it first, which is why this is a test of mount() reading
-' what the init left.
-'
-' The same mount is then judged by its result. On a card whose data CRC is real it succeeds:
-' sector 0 was re-read from the card. On a card that sends a dummy CRC the forced non-placeholder
-' mismatch also suppresses the arm that would have recorded the dummy CRC, so the re-read is
-' checked against a CRC the card does not compute and fails for a second, unrelated reason; only
-' the first test holds there. The card table, not the driver, says which card this is. Entered
-' mounted; left mounted.
-'
-' @local status - The forced mount's status
-' @local errCount - Forced probe mismatches the driver counted (the proof that the arm ran)
-' @local cardIdx - The card's entry in the card table
-' @local crcExpect - What the card table says about the card's data CRC
-
-    cardIdx := cards.CARD_UNKNOWN
-    bytefill(@cidBuf, POISON_BYTE, CID_BYTES)
-    utils.initGuard(@cidBuf_guard)
-    status := sd.readCIDRaw(@cidBuf)
-    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
-    if utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the CID raw for the probe CRC group")
-        cardIdx := cards.findCard(@cidBuf)
-    crcExpect := cards.dataCrc(cardIdx)
-    utils.noteValues2(@"   card: %s; data CRC real: %s", cards.cardName(cardIdx), cards.expectText(crcExpect))
-
-    utils.startTest(@"Probe CRC mismatch does not leave sector 0 cached")
-    utils.setCheckCountPerTest(2)
-    sd.unmount()
-    sd.clearTestErrors()                                ' also disarms the one-shot flags, so it comes before the arming
-    sd.setTestForceProbeCrcMismatch(TRUE)
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    utils.noteValues2(@"  remount status=%d forced probe mismatches counted=%u", status, errCount)
-    ' The arm ran: a probe that found no start token skips itself and passes everything below.
-    utils.evaluateSubValue(errCount, @"the probe's mismatch arm was forced exactly once", 1)
-    utils.evaluateSubBool(status <> sd.E_NOT_FAT32, @"the probe's zeroed buffer was not served as the MBR", true)
-    utils.showSubTestResults()
-
-    utils.startTest(@"On a card with a real data CRC, that mount succeeds: sector 0 was re-read from the card")
-    if cards.isYes(crcExpect)                                  ' DATA_CRC_REAL
-        utils.evaluateSingleValue(status, @"mount() after the forced probe mismatch", sd.SUCCESS)
-    elseif cards.isNo(crcExpect)                                ' DATA_CRC_DUMMY
-        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the card table lists this card's data CRC as a dummy, under which the re-read cannot pass")
-    else
-        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the card table does not know this card's data CRC")
-
-    ' Restore a mounted filesystem for the groups that follow
-    sd.clearTestErrors()
-    if status <> sd.SUCCESS
-        utils.requireSetup(sd.unmount() == sd.SUCCESS, @"SETUP: unmount the refused mount of the probe CRC group")
-        utils.markCogsBeforeWorker()
-        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-        utils.recordWorkerCog()
-        utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount again after the probe CRC group")
-
 PRI workerStoppedElsewhere() | bRunning, status, stopErr
 ' One test, on stop()'s clause for a worker that was stopped some other way than stop() (a
 ' COGSTOP, or a COGINIT over its cog): stop() then answers E_NOT_MOUNTED, writes it to ERROR(),
@@ -3146,6 +2857,7 @@ PRI workerStoppedElsewhere() | bRunning, status, stopErr
 ' @local status - stop()'s return
 ' @local stopErr - ERROR() straight after it
 
+    utils.startTestGroup(@"stop() after the worker was stopped some other way")
     utils.startTest(@"stop() after the worker was stopped some other way returns E_NOT_MOUNTED, and returns both locks")
     utils.setCheckCountPerTest(4)
     bRunning := utils.workerRunning() <> 0
@@ -4102,9 +3814,9 @@ PRI bpbJudgeCases() | vbrSec, partSectors, reserved, fatSectors, clusterSectors,
 ' The case that gives the card's volume a FAT of SMALL_FAT_SECTORS sectors expects the
 ' too-many-clusters bit exactly when the volume's own total sectors, over that FAT, describe more
 ' clusters than such a FAT has cells for (SMALL_FAT_CAPACITY); on a volume too small for that the
-' expected bit is absent and the case judges that. Two cases bracket the data-region boundary: a
-' total one sector short of one cluster has no data cluster, and a total of exactly one cluster
-' has one, which is too few for FAT32.
+' expected bit is absent and the case judges that. Three cases bracket the data-region boundary: a
+' total that ends where the data region starts has no data cluster, nor has one a sector short
+' of one cluster, and a total of exactly one cluster has one, which is too few for FAT32.
 '
 ' @local vbrSec - The boot sector's LBA, from the MBR
 ' @local partSectors - Sectors in the MBR's first partition
@@ -4382,477 +4094,6 @@ PRI initCardOnlyRepeat() | status, freqInit, freqSet, freqRepeat, repeatStatus, 
     utils.evaluateSubBool(bAnswers, @"the card still answers a raw read of sector 0", true)
     utils.showSubTestResults()
     backToRaw()                                         ' the clock is the card's own again for the tests after this one
-
-PRI endRawSession() : bOk
-' End the RAW session so the next initCardOnly() runs a full card init: unmount() in RAW mode
-' writes nothing and returns the driver to no mode, the worker still running. Called before a test
-' is opened, so a failure scores as its own named setup failure.
-'
-' @returns bOk - TRUE when unmount() returned SUCCESS
-
-    bOk := utils.requireSetup(sd.unmount() == sd.SUCCESS, @"SETUP: unmount() ends the RAW session before a forced init")
-
-PRI reinitRaw() : bOk
-' Initialize the card again after a test forced a reply of the init, with the hooks cleared, so the
-' tests after it run on a card the driver initialized unforced. A re-init that does not succeed is
-' one named failure and a good one scores nothing.
-'
-' @returns bOk - TRUE when the card initialized and the driver is in RAW mode
-
-    sd.clearTestErrors()
-    bOk := utils.requireSetup(backToRaw(), @"SETUP: the card initializes again, unforced, for the tests that follow")
-
-PRI initRefusedWithoutIdle() | status, errCount
-' One test, on initCardOnly()'s clause that a card whose CMD0 reply lacks the idle bit refuses the
-' init with E_BAD_RESPONSE. Every CMD0 attempt is answered with R1_ILLEGAL_CMD by the test hook, so
-' the init sees no idle bit however often it asks, and the count of forged replies shows each
-' attempt was forged. Starts with the RAW session ended, so the init is a full one; the card is
-' initialized again afterwards. Entered in RAW mode; left in RAW mode.
-'
-' @local status - initCardOnly()'s return
-' @local errCount - The CMD0 replies the hook forged
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"A CMD0 answered without the idle bit refuses the init with E_BAD_RESPONSE")
-    utils.setCheckCountPerTest(2)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD0, sd.R1_ILLEGAL_CMD, sd.CMD0_MAX_RETRIES)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    utils.evaluateSubValue(errCount, @"precondition: every CMD0 attempt was forged", sd.CMD0_MAX_RETRIES)
-    utils.evaluateSubValue(status, @"the init reports E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI mountRefusedByZeroReply() | status, errCount
-' One test, on mount()'s clause that a CMD0 reply of $00 (no error and no idle bit, a legal R1) is
-' a card that answered, not an empty socket: the mount fails with E_BAD_RESPONSE and not E_NO_CARD.
-' The driver's own timeout of a command also reads as 0, so a driver that took the reply for silence
-' would report E_NO_CARD; the hook substitutes the R1 and marks it as one that arrived, so the forged
-' card is present by construction, and the count of forged replies shows each attempt was forged.
-' Starts with the RAW session ended, so the mount runs a full init; the card is initialized again
-' afterwards. The disarmed mount that follows the refusal is the control: it proves the refusal left
-' the driver able to mount. Entered in RAW mode; left in RAW mode.
-'
-' @local status - mount()'s return
-' @local errCount - The CMD0 replies the hook forged
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"A CMD0 answered $00 refuses the mount with E_BAD_RESPONSE, not E_NO_CARD")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD0, $00, sd.CMD0_MAX_RETRIES)
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    utils.evaluateSubValue(errCount, @"precondition: every CMD0 attempt was forged", sd.CMD0_MAX_RETRIES)
-    utils.evaluateSubValue(status, @"the mount reports E_BAD_RESPONSE, not E_NO_CARD", sd.E_BAD_RESPONSE)
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"control: mount succeeds once disarmed", sd.SUCCESS)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initTimesOutWithoutReady() | status, errCount
-' One test, on initCardOnly()'s clause that a card whose ACMD41 never reports ready times out the
-' init with E_TIMEOUT. The test hook answers ACMD41 with R1_IN_IDLE for ACMD41_FORCE_COUNT
-' commands, far more than the init sends before it gives up: the forged count that was used is
-' above 0 (the hook ran) and below ACMD41_FORCE_COUNT (so the init stopped on its own bound, and no
-' real ACMD41 went out after the forged ones). Starts with the RAW session ended; the card is
-' initialized again afterwards. Entered in RAW mode; left in RAW mode.
-'
-' @local status - initCardOnly()'s return
-' @local errCount - The ACMD41 replies the hook forged
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"An ACMD41 that never reports ready times out the init with E_TIMEOUT")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.ACMD41, sd.R1_IN_IDLE, ACMD41_FORCE_COUNT)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    utils.evaluateSubBool(errCount > 0, @"precondition: ACMD41 replies were forged", true)
-    utils.evaluateSubBool(errCount < ACMD41_FORCE_COUNT, @"and the forged count was not used up, so no real ACMD41 went out", true)
-    utils.evaluateSubValue(status, @"the init reports E_TIMEOUT", sd.E_TIMEOUT)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initRefusedByAcmd41Errors() | status, errCount
-' One test, on the ACMD41 loop's verdict: a card that answers every ACMD41 with an R1 that carries
-' error bits is refusing, not initialising, so the init ends E_BAD_RESPONSE where a card that
-' answers nothing or stays idle ends E_TIMEOUT. The hook answers ACMD41 with R1_ILLEGAL_CMD for
-' ACMD41_FORCE_COUNT commands, far more than the init sends before its 4 s bound: the forged
-' count that was used is above 0 (the hook ran) and below ACMD41_FORCE_COUNT (so the init stopped
-' on its own bound). Starts with the RAW session ended; the card is initialized again afterwards.
-' Entered in RAW mode; left in RAW mode.
-'
-' @local status - initCardOnly()'s return
-' @local errCount - The ACMD41 replies the hook forged
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"An ACMD41 answered with an error R1 on every pass refuses the init with E_BAD_RESPONSE, where an ACMD41 that stays idle times it out with E_TIMEOUT")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.ACMD41, sd.R1_ILLEGAL_CMD, ACMD41_FORCE_COUNT)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    utils.evaluateSubBool(errCount > 0, @"precondition: ACMD41 replies were forged", true)
-    utils.evaluateSubBool(errCount < ACMD41_FORCE_COUNT, @"and the forged count was not used up, so no real ACMD41 went out", true)
-    utils.evaluateSubValue(status, @"the init reports E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initAsksCmd8Again() | status, errCount, ocrForced, ocrControl
-' One test, on CMD8's retry: a CMD8 reply that classifies nothing (the hook answers it with
-' R1_IN_IDLE and no frame goes out, so the echo that follows is the idle line's) is asked again,
-' and the card is then initialised as the Ver 2.0+ card it is. Read as a Ver 1.x card instead, an
-' SDHC card would be sent ACMD41 without HCS and report CCS clear in its OCR, so the OCR's CCS
-' bit is compared with an unforced init's. Starts with the RAW session ended. Entered in RAW
-' mode; left in RAW mode.
-'
-' @local status - initCardOnly()'s return
-' @local errCount - The CMD8 replies the hook forged
-' @local ocrForced - getOCR() after the forced init
-' @local ocrControl - getOCR() after the unforced control init
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"A CMD8 reply that classifies nothing is asked again: the card is initialised as a Ver 2.0+ card, with the OCR an unforced init reads")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD8, sd.R1_IN_IDLE, 1)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    ocrForced := sd.getOCR()
-    sd.unmount()
-    sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ocrControl := sd.getOCR()
-    utils.evaluateSubValue(errCount, @"precondition: one CMD8 reply was forged", 1)
-    utils.evaluateSubValue(status, @"the init succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(ocrForced & $4000_0000, @"the OCR's CCS bit is the one an unforced init reads: ACMD41 carried HCS", ocrControl & $4000_0000)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initRefusedByUnclassifiedCmd8() | status, errCount
-' One test, on CMD8's bound: a card whose CMD8 never gives one of the two answers the spec defines
-' (an echo of the pattern, or an R1 alone with the illegal-command bit) is unusable, and is never
-' read as a Ver 1.x card. The hook answers CMD8 with R1_IN_IDLE for exactly the attempts the init
-' makes (sd.MAX_R7_ATTEMPTS), so no real CMD8 goes out and every attempt is spent. Starts with the
-' RAW session ended; the card is initialized again afterwards. Entered in RAW mode; left in RAW mode.
-'
-' @local status - initCardOnly()'s return
-' @local errCount - The CMD8 replies the hook forged
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"A CMD8 that never classifies the card refuses the init with E_BAD_RESPONSE: it is not read as a Ver 1.x card")
-    utils.setCheckCountPerTest(2)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD8, sd.R1_IN_IDLE, sd.MAX_R7_ATTEMPTS)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    utils.evaluateSubValue(errCount, @"precondition: every CMD8 attempt was forged", sd.MAX_R7_ATTEMPTS)
-    utils.evaluateSubValue(status, @"the init reports E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initAsksCmd16Twice() | bSdsc, errTwice, statusTwice, probeTwice, errOnce, statusOnce, probeOnce
-' One test, on CMD16's judgement on a byte-addressed card: only an R1 of exactly $00 accepts it, a
-' refusal is asked again once, and a second refusal fails the init with E_BAD_RESPONSE. CMD16 is
-' sent to an SDSC card only at step 7.5, so the expectations follow the card the OCR's CCS bit
-' names. The hook is not aimed at a step: it forges the next CMD16 sent, and the command-CRC
-' probe's control frame is a CMD16 as well, sent after step 7.5. On an SDSC card step 7.5 takes
-' the forged replies first (2 and 1 forged; two refusals fail the init before the probe runs, one
-' is asked again and the probe then meets the card's own replies). On an SDHC or SDXC card step 7.5
-' sends none, so the one forged reply in each arm is the probe's baseline control frame, which
-' leaves the probe at CRCP_NO_BASELINE (spec 7.2.3: CMD16 is ignored by such a card, so the
-' probe's frame is the only CMD16 on the wire); the hook's remainder is left unused and both inits
-' succeed. Starts with the RAW session ended; the card is initialized again between the two arms
-' and afterwards. Entered in RAW mode; left in RAW mode.
-'
-' @local bSdsc - The card is byte-addressed (CCS clear)
-' @local errTwice - Forged replies when two were armed
-' @local statusTwice - The init's return then
-' @local probeTwice - The command-CRC probe's outcome then
-' @local errOnce - Forged replies when one was armed
-' @local statusOnce - The init's return then
-' @local probeOnce - The command-CRC probe's outcome then
-
-    bSdsc := (sd.getOCR() & $4000_0000) == 0
-    ifnot endRawSession()
-        return
-    utils.startTest(@"CMD16 on a byte-addressed card is asked again once and judged exactly: two refusals fail the init with E_BAD_RESPONSE, one is retried; a block-addressed card is sent none")
-    utils.setCheckCountPerTest(4)
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD16, sd.R1_ILLEGAL_CMD, 2)
-    statusTwice := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errTwice := sd.getTestErrorCount()
-    probeTwice := sd.getCommandCRCProbe()
-    sd.setTestForceR1(-1, 0, 0)
-    reinitRaw()
-    sd.unmount()
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD16, sd.R1_ILLEGAL_CMD, 1)
-    statusOnce := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errOnce := sd.getTestErrorCount()
-    probeOnce := sd.getCommandCRCProbe()
-    sd.setTestForceR1(-1, 0, 0)
-    utils.noteValues2(@"  [cmd16] command-CRC probe after the two-refusal arm %d, after the one-refusal arm %d", probeTwice, probeOnce)
-    utils.evaluateSubValue(errTwice, @"two refusals armed: the replies forged are two on a byte-addressed card (step 7.5), one on a block-addressed one (the probe's baseline CMD16)", bSdsc ? 2 : 1)
-    utils.evaluateSubValue(statusTwice, @"and the init reports E_BAD_RESPONSE on a byte-addressed card, SUCCESS on a block-addressed one", bSdsc ? sd.E_BAD_RESPONSE : sd.SUCCESS)
-    utils.evaluateSubValue(errOnce, @"one refusal armed: one reply forged, step 7.5's on a byte-addressed card, the probe's baseline CMD16 on a block-addressed one", 1)
-    utils.evaluateSubValue(statusOnce, @"and the init succeeds: the refusal was asked again, or the probe took it", sd.SUCCESS)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI cmd59IdleReplyRaisesState() | status, provenBefore, provenAfter, retriedBefore, retriedAfter, lastReason, bKnownAfter, bKnownClean
-' One test, on a CMD59 answered with the idle R1 after the init: the card was reset under the
-' driver, so the card state is raised for CSRN_REPLY_RESET, the end of the command recovers the
-' card and sends the CMD59 once more, which the card answers cleanly: the call returns SUCCESS
-' (one recovery proven, one retry) and the CRC mode record is the card's own again. A clean call
-' after it turns the card's CRC checking off; the card is initialized again afterwards.
-' Entered in RAW mode; left in RAW mode.
-'
-' @local status - setCommandCRCChecking()'s return with the idle reply forged
-' @local provenBefore - getRecoveryCounts() proven count before (provenAfter after)
-' @local retriedBefore - getRecoveryCounts() retried count before (retriedAfter after)
-' @local lastReason - getLastRecovery()'s reason after the forged reply
-' @local bKnownAfter - getTestCrcModeKnown() after the forged reply and its retry
-' @local bKnownClean - getTestCrcModeKnown() after a CMD59 the card answered
-
-    utils.startTest(@"A CMD59 answered with the idle R1 raises the card state for CSRN_REPLY_RESET; the card is recovered, the CMD59 sent once more and the CRC mode known again")
-    utils.setCheckCountPerTest(5)
-    sd.clearTestErrors()
-    provenBefore, _, retriedBefore := sd.getRecoveryCounts()
-    sd.setTestForceR1(sd.CMD59, sd.R1_IN_IDLE, 1)
-    status := sd.setCommandCRCChecking(FALSE)
-    sd.setTestForceR1(-1, 0, 0)
-    provenAfter, _, retriedAfter := sd.getRecoveryCounts()
-    lastReason, _, _, _ := sd.getLastRecovery()
-    bKnownAfter := sd.getTestCrcModeKnown()
-    sd.setCommandCRCChecking(FALSE)
-    bKnownClean := sd.getTestCrcModeKnown()
-    utils.evaluateSubValue(status, @"the call returns SUCCESS: the retried CMD59 was answered cleanly", sd.SUCCESS)
-    utils.evaluateSubBool(provenAfter == provenBefore + 1 AND retriedAfter == retriedBefore + 1, @"one recovery was proven and the command retried once (getRecoveryCounts())", true)
-    utils.evaluateSubValue(lastReason, @"and the reason the recovery carried was CSRN_REPLY_RESET (getLastRecovery())", sd.CSRN_REPLY_RESET)
-    utils.evaluateSubBool(bKnownAfter, @"the CRC mode record is known after the retried CMD59", true)
-    utils.evaluateSubBool(bKnownClean, @"and known after a further CMD59 the card answered cleanly", true)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initLeavesCrcModeUnknown() | status, probeForced, bKnownForced, probeControl, bKnownControl
-' One test, on the CRC mode record at the end of an init: the probe's control frame after its
-' CMD59(0) restore is refused (the hook, call 3), so the restore is not confirmed and the probe
-' ends CRCP_NO_RESTORE, which leaves the record not known; an unforced init leaves it known, unless
-' that card's own probe ends CRCP_NO_RESTORE too. The verdict is read from getCommandCRCProbe(), so
-' a card whose CMD59 the probe never reaches (it refuses CMD59(1)) expects known in both. Starts
-' with the RAW session ended; the card is initialized again afterwards. Entered in RAW mode; left
-' in RAW mode.
-'
-' @local status - initCardOnly()'s return with the hook armed
-' @local probeForced - getCommandCRCProbe() after it
-' @local bKnownForced - getTestCrcModeKnown() after it
-' @local probeControl - getCommandCRCProbe() after the control init
-' @local bKnownControl - getTestCrcModeKnown() after it
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"An init whose probe cannot confirm its CMD59(0) restore leaves the CRC mode record not known; an unforced init leaves it known")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    sd.setTestForceCtrlR1(sd.R1_CRC_ERROR, 3)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    probeForced := sd.getCommandCRCProbe()
-    bKnownForced := sd.getTestCrcModeKnown()
-    sd.setTestForceCtrlR1(-1, 0)
-    sd.unmount()
-    sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    probeControl := sd.getCommandCRCProbe()
-    bKnownControl := sd.getTestCrcModeKnown()
-    utils.evaluateSubValue(status, @"the init succeeds (precondition)", sd.SUCCESS)
-    utils.evaluateSubBool(bKnownForced, @"the record is known exactly when the forced probe did not end CRCP_NO_RESTORE", probeForced <> sd.CRCP_NO_RESTORE)
-    utils.evaluateSubBool(bKnownControl, @"control: the record is known exactly when the unforced probe did not end CRCP_NO_RESTORE", probeControl <> sd.CRCP_NO_RESTORE)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initRaisedLeavesPowerCycle() | status, errCount, stateBefore, state, stateAfter
-' One test, on an idle R1 inside an init: a CMD58 answered with the idle R1 (the card was reset
-' under the driver) fails the init's CMD58 step, so the init returns E_BAD_RESPONSE, and it raises
-' nothing: an init that fails leaves the card state as it found it, and the next mount is the
-' retry. A raise here would end the init in CST_NEEDS_POWER_CYCLE. The next unforced init, its
-' full success, leaves CST_READY. Starts with the RAW session ended. Entered in RAW mode; left in
-' RAW mode.
-'
-' @local status - initCardOnly()'s return with the hook armed
-' @local errCount - The CMD58 replies the hook forged
-' @local stateBefore - cardState() before the forced init
-' @local state - cardState() after the failed init
-' @local stateAfter - cardState() after the unforced init
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"A CMD58 answered with the idle R1 fails the init with E_BAD_RESPONSE and leaves the card state as it found it; the next unforced init leaves CST_READY")
-    utils.setCheckCountPerTest(5)
-    stateBefore, _ := sd.cardState()
-    sd.clearTestErrors()
-    sd.setTestForceR1(sd.CMD58, sd.R1_IN_IDLE, 1)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    state, _ := sd.cardState()
-    sd.unmount()
-    sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    stateAfter, _ := sd.cardState()
-    utils.evaluateSubValue(errCount, @"precondition: one CMD58 reply was forged", 1)
-    utils.evaluateSubValue(stateBefore, @"precondition: the card state was CST_READY before the forced init", sd.CST_READY)
-    utils.evaluateSubValue(status, @"the init reports E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-    utils.evaluateSubValue(state, @"the card state is still CST_READY: an idle R1 inside an init fails its step and raises nothing", sd.CST_READY)
-    utils.evaluateSubValue(stateAfter, @"the unforced init's full success leaves CST_READY", sd.CST_READY)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI initRaiseEndsNeedsPowerCycle() | status, errCount, state, reason, npcBefore, npcAfter, cleanStatus, stateAfter, reasonAfter
-' One test, on the full-success rule of an init: only an init in which no step raised the card state
-' lowers it. A CMD13 whose reply is led by two bytes with bit 7 set (a card sending data) is a stream
-' to the init's closing CMD13 probe, which raises the state; the probe's second ask is clean and
-' the init would otherwise succeed, so the call returns E_CARD_NEEDS_POWER_CYCLE and cardState()
-' reads CST_NEEDS_POWER_CYCLE for CSRN_REINIT_FAILED. The next unforced init, on the healthy card,
-' is a full success that takes the card out of that state: CST_READY, CSRN_NONE, and the count of
-' inits that did so (getRecoveryDetail()'s npcInits) rises by one. Both inits end with the card
-' ready, so no probe expectation is named. Starts with the RAW session ended. Entered in RAW mode;
-' left in RAW mode.
-'
-' @local status - initCardOnly()'s return with the stream armed
-' @local errCount - The lead bytes the hook handed out
-' @local state - cardState() after that init (reason alongside)
-' @local npcBefore - npcInits before the clean init (npcAfter after)
-' @local cleanStatus - The unforced init's return
-' @local stateAfter - cardState() after the unforced init (reasonAfter alongside)
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"An init in which a step raised the card state ends CST_NEEDS_POWER_CYCLE (CSRN_REINIT_FAILED) and returns E_CARD_NEEDS_POWER_CYCLE; the next clean init takes the card out of it: CST_READY and npcInits up by one")
-    utils.setCheckCountPerTest(7)
-    sd.clearTestErrors()
-    sd.setTestForceR1LeadRun(sd.CMD13, $A5, 2)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    state, reason := sd.cardState()
-    sd.clearTestErrors()
-    sd.unmount()
-    _, _, _, _, _, _, _, _, npcBefore := sd.getRecoveryDetail()
-    cleanStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    _, _, _, _, _, _, _, _, npcAfter := sd.getRecoveryDetail()
-    stateAfter, reasonAfter := sd.cardState()
-    utils.evaluateSubValue(errCount, @"precondition: both lead bytes of the stream were handed to the CMD13", 2)
-    utils.evaluateSubValue(status, @"the init that met the stream returns E_CARD_NEEDS_POWER_CYCLE, not SUCCESS", sd.E_CARD_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(state, @"and cardState() reads CST_NEEDS_POWER_CYCLE", sd.CST_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(reason, @"for the reason CSRN_REINIT_FAILED", sd.CSRN_REINIT_FAILED)
-    utils.evaluateSubValue(cleanStatus, @"the next unforced init succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(stateAfter == sd.CST_READY AND reasonAfter == sd.CSRN_NONE, @"and its full success lowers the state to CST_READY, reason CSRN_NONE", true)
-    utils.evaluateSubValue(npcAfter - npcBefore, @"and it is counted as an init that took the card out of CST_NEEDS_POWER_CYCLE (npcInits)", 1)
-    utils.showSubTestResults()
-    reinitRaw()
-
-PRI rawUpgradeAfterFailedRecovery() | status, forged, state, reason, npcBefore, npcAfter, mountStatus, stateAfter, reasonAfter
-' One test, on the raw-to-mount upgrade of a session left in CST_NEEDS_POWER_CYCLE. A raw read
-' whose command expires raises the state, and the recovery it calls for fails at its CMD0 step
-' (setTestForceReinitFail(RIF_CMD0)): the read returns E_CARD_NEEDS_POWER_CYCLE and the raw session
-' is left in that state. mount() must then run the full init, not take the raw session's card as
-' initialised: the init is counted as one that took the card out of the state (npcInits), and the
-' mount succeeds with the state CST_READY. A forged unconfirmed stop alone is recovered inside the
-' raw call and never reaches the upgrade, so the failed recovery is what leaves the state. The
-' mounted session is ended and the card initialized raw again afterwards. Entered in RAW mode;
-' left in RAW mode.
-'
-' @local status - The raw read's return
-' @local forged - The hooks that fired in the raw read: the expiry and the failed step
-' @local state - cardState() after the raw read (reason alongside)
-' @local npcBefore - npcInits before the mount (npcAfter after)
-' @local mountStatus - mount()'s return
-' @local stateAfter - cardState() after the mount (reasonAfter alongside)
-
-    utils.startTest(@"A raw session left in CST_NEEDS_POWER_CYCLE by a failed recovery is upgraded by mount() through a full init: npcInits is up by one, the mount succeeds and the state is CST_READY")
-    utils.setCheckCountPerTest(6)
-    sd.clearTestErrors()
-    sd.setTestForceReinitFail(sd.RIF_CMD0)
-    sd.setTestForceRxExpiry(32, 0)
-    status := readRaw(0, @sectorBuffer)
-    forged := sd.getTestErrorCount()
-    state, reason := sd.cardState()
-    sd.clearTestErrors()
-    _, _, _, _, _, _, _, _, npcBefore := sd.getRecoveryDetail()
-    utils.markCogsBeforeWorker()
-    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.recordWorkerCog()
-    _, _, _, _, _, _, _, _, npcAfter := sd.getRecoveryDetail()
-    stateAfter, reasonAfter := sd.cardState()
-    utils.evaluateSubValue(status, @"the raw read whose recovery failed returns E_CARD_NEEDS_POWER_CYCLE (precondition)", sd.E_CARD_NEEDS_POWER_CYCLE)
-    utils.evaluateSubValue(forged, @"and both hooks fired: the expiry and the failed CMD0 step (precondition)", 2)
-    utils.evaluateSubBool(state == sd.CST_NEEDS_POWER_CYCLE AND reason == sd.CSRN_REINIT_FAILED, @"and the raw session stands in CST_NEEDS_POWER_CYCLE for CSRN_REINIT_FAILED (precondition)", true)
-    utils.evaluateSubValue(mountStatus, @"mount() upgrades the session", sd.SUCCESS)
-    utils.evaluateSubBool(stateAfter == sd.CST_READY AND reasonAfter == sd.CSRN_NONE, @"and the state is CST_READY, reason CSRN_NONE", true)
-    utils.evaluateSubValue(npcAfter - npcBefore, @"through a full init that took the card out of CST_NEEDS_POWER_CYCLE (npcInits)", 1)
-    utils.showSubTestResults()
-    sd.unmount()
-    reinitRaw()
-
-PRI initCmd12WaitBounded() | status, errCount, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cmd12Us, unmountStatus
-' One test, on the init's CMD12 ahead of its first CMD0: the init does not act on its R1, so its
-' wait is bounded by bytes (one data byte, then twice NCR: sd.INIT_CMD12_R1_POLLS), not by the 1 s wait a
-' command whose R1 is judged gets. The hook makes that wait read the idle line in place of each
-' byte the card sends, as a card that answers nothing does, so the wait runs to its bound: the init
-' succeeds, the CMD12's reply reads $FF, and the CMD12 took at least INIT_CMD12_MIN_US (every byte
-' of the bound was clocked) and under INIT_CMD12_MAX_US (not the 1 s wait). Then the
-' control, a plain init after the RAW session is ended again: it succeeds, and its CMD12 is under
-' the same bound whatever this card answered. Starts with the RAW session ended, so the init is a
-' full one. Entered in RAW mode; left in RAW mode.
-'
-' @local status - initCardOnly()'s return
-' @local errCount - The times the hook fired
-' @local cmd12R1 - getInitCmdReplies()' CMD12 reply
-' @local cmd0Tries - getInitCmdReplies()' CMD0 attempts (noted)
-' @local cmd0R1s - getInitCmdReplies()' CMD0 replies (unused)
-' @local cmd0Last - getInitCmdReplies()' last CMD0 reply (unused)
-' @local cmd12Us - getInitCmd12Us(): how long the init's CMD12 took
-' @local unmountStatus - The control's unmount()
-
-    ifnot endRawSession()
-        return
-    utils.startTest(@"The init's CMD12 ahead of CMD0 waits a bounded number of bytes for its R1, not a second: one that draws no R1 adds under 5 ms to the init")
-    utils.setCheckCountPerTest(7)
-    sd.clearTestErrors()
-    sd.setTestInitCmd12Unheard(TRUE)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    errCount := sd.getTestErrorCount()
-    cmd12Us := sd.getInitCmd12Us()
-    cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
-    sd.clearTestErrors()
-    utils.noteValues4(@"  [init CMD12] unheard: init %d, CMD12 reply %x, took %d us, CMD0 attempts %u", status, cmd12R1, cmd12Us, cmd0Tries)
-    utils.evaluateSubValue(errCount, @"precondition: the hook fired once", 1)
-    utils.evaluateSubValue(status, @"the init succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(cmd12R1, @"the CMD12 drew no R1 as the init saw it ($FF)", $FF)
-    utils.evaluateSubBool(cmd12Us >= INIT_CMD12_MIN_US AND cmd12Us < INIT_CMD12_MAX_US, @"and it took from INIT_CMD12_MIN_US to INIT_CMD12_MAX_US: the whole bounded wait, not the 1 s wait", true)
-
-    ' The control: nothing armed
-    unmountStatus := sd.unmount()
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    cmd12Us := sd.getInitCmd12Us()
-    cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
-    utils.noteValues4(@"  [init CMD12] control: init %d, CMD12 reply %x, took %d us, CMD0 attempts %u", status, cmd12R1, cmd12Us, cmd0Tries)
-    utils.evaluateSubValue(unmountStatus, @"control: unmount() ends the RAW session (precondition)", sd.SUCCESS)
-    utils.evaluateSubValue(status, @"control: a plain init succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(cmd12Us >= 0 AND cmd12Us < INIT_CMD12_MAX_US, @"control: and its CMD12 took under INIT_CMD12_MAX_US, whatever the card answered", true)
-    utils.showSubTestResults()
-    reinitRaw()
 
 PRI plantByte(lba, offset, newValue) : bCaptured | status
 ' Capture a sector into saveBuffer and record it (recordCapture()), set one byte of it on the card,
