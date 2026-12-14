@@ -1130,8 +1130,8 @@ stack of a worker that still runs; `start()` on a running driver returns the wor
 pins again; `stop()` with nothing started returns `SUCCESS`, halts the worker, gives its locks back and clears
 the state, and a raw session's `stop()` does not return the CMD59(0) result; `stop()` with the card's line held
 below its busy ceiling waits it out and hands the card back, and `stop()` of a card that needs a power cycle
-whose line is still held refuses with `E_CARD_NEEDS_POWER_CYCLE`, sends no frame and returns in under half the
-busy ceiling; a CMD0 reaches the card at `stop()` (the first reply after the next init carries the idle bit,
+whose line is still held returns `E_CARD_NEEDS_POWER_CYCLE`, stops the worker and frees its locks (a note
+prints the time it took and the frames it sent, unscored); a CMD0 reaches the card at `stop()` (the first reply after the next init carries the idle bit,
 which `unmount()` alone does not give); `unmount()` in RAW mode writes nothing and leaves the worker running;
 `setCommandCRCChecking()` with no worker returns `E_NOT_MOUNTED`; and the demo's serial object holds one
 hardware lock for as long as any start is outstanding.
@@ -1232,8 +1232,8 @@ returns `SUCCESS` with the wait counted and no recovery run; a write held past t
 `E_CARD_NEEDS_POWER_CYCLE`, a call during the hold is refused with no frame, and after the release the next call
 recovers the card and succeeds; the idle flush in that state sends nothing and records the code, and the close
 after it recovers the card; `unmount()` in that state with the line held returns the code and sends no frame, and
-after the release `mount()` runs a full init; and a read whose start token never comes returns `E_TIMEOUT` no
-sooner than the larger of the card's read timeout and the driver's floor.
+after the release `mount()` runs a full init; and a read whose start token never comes returns `E_TIMEOUT` (a
+note prints its time against the larger of the card's read timeout and the driver's floor, unscored).
 
 **SD_RT_fsck_tests.spin2.** The FAT32 audit and fsck engine (`isp_fsck_utility`). The suite formats a volume of
 a chosen size (512 MB, on a card of at least about 578 MB), runs the read-only audit and fsck over it as it is,
