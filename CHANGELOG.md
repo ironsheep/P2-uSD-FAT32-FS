@@ -5,7 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] - unreleased
+## [1.9.1] - unreleased
+
+**1.9.1 is an early release of 2.0.0, and likely incomplete.** It carries every change listed
+below, and the documents describe them as v2.0.0: wherever a guide, the migration guide or a
+comment says v2.0.0, that change is in 1.9.1. Read `DOCs/MIGRATION-GUIDE-v2.0.0.md` before
+upgrading. Further driver changes are planned before 2.0.0 itself.
 
 A card that stopped responding after a reset now starts normally. Cards that sat at
 the edge of the driver's read timing carry full margin, both SD sockets on a board

@@ -2,6 +2,10 @@
 
 A high-performance FAT32-compliant microSD card filesystem driver for the Parallax Propeller 2 (P2) microcontroller.
 
+> **1.9.1 is an early release of 2.0.0, and likely incomplete.** It carries every change the
+> documents describe as v2.0.0: wherever they say v2.0.0, that change is in 1.9.1. Read the
+> v2.0.0 migration guide before upgrading. Further driver changes are planned before 2.0.0 itself.
+
 ## What's in this Package
 
 ```

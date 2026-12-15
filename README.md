@@ -6,6 +6,11 @@ A high-performance FAT32-compliant microSD card filesystem driver for the Parall
 ![Platform](https://img.shields.io/badge/platform-Propeller%202-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
+> **1.9.1 is an early release of 2.0.0, and likely incomplete.** It carries every change the
+> documents describe as v2.0.0: wherever they say v2.0.0, that change is in 1.9.1. Read the
+> [v2.0.0 migration guide](DOCs/MIGRATION-GUIDE-v2.0.0.md) before upgrading. Further driver changes
+> are planned before 2.0.0 itself.
+
 ## Overview
 
 This project provides a robust, high-performance SD card driver for the P2 microcontroller with full FAT32 filesystem support. The driver uses P2 smart pins for hardware-accelerated SPI communication and supports multiple simultaneous file handles.
