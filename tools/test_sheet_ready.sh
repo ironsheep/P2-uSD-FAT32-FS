@@ -7,7 +7,7 @@
 # It never touches the real tree. The scratch project is a git repository in a temp directory holding copies of
 # sheet_ready.sh and of every tool it asks (seal_build.sh, check_suite_audits.sh, release_tree.sh, catalog_pass.sh,
 # run_regression.sh, the lib_*.sh), placeholder sources, a release tag with a sealable list, a look-alike table, a
-# retrospective, an audit ledger with every file CLEAN, and a stub pnut-ts on PATH that answers --version (the version
+# previous-crossing review heading, an audit ledger with every file CLEAN, and a stub pnut-ts on PATH that answers --version (the version
 # STUB_PNUT_VERSION names, v1.55.13 by default; nothing at all under STUB_PNUT_SILENT) and records any other call.
 # check_debug_cap.sh, check_single_driver.sh and pnut-term-ts are tripwires there: each records that it was started
 # (in the file TRIP names, by default the one the last section reads), and none may be. check_single_driver.sh passes
@@ -63,7 +63,7 @@
 #   usage        no sheet, a bad --card and an unknown option are exit 64; an unreadable sheet is exit 2
 #   portability  sheet_ready.sh and this test hold none of the constructs bash 3.2 lacks
 #
-# Exit: 0 every check passed | 1 a check failed | 2 the scratch project could not be made
+# Exit: 0 all checks held | 1 a check found a fault | 2 the scratch project could not be made
 #
 # Bash 3.2 clean.
 

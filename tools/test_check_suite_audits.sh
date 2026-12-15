@@ -474,7 +474,7 @@ expect_has   "cap record: and says no pass is recorded" "$OUT" "no recorded DEBU
 run_gate "$P1" --sheet "$W/sheet_clean.md"
 expect_eq    "cap record: a pass keyed as the gate keys it is accepted" "$RC" "0"
 
-# the retrospective rule: a sheet of crossing N needs the heading of crossing N-1 in the process-velocity audit
+# the predecessor-heading rule: a sheet of crossing N needs the heading of crossing N-1 in the process-velocity audit
 RETRO="$P1/DOCs/Analysis/PROCESS-VELOCITY-AUDIT-2026-11-12.md"
 mkdir -p "$P1/DOCs/Analysis"
 { printf '# CROSSING 300 -- A TEST CROSSING\n'; cat "$W/sheet_clean.md"; } > "$W/sheet_cross.md"

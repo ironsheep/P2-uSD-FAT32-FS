@@ -116,7 +116,7 @@
 #                  with and without --set, against the same runner without it (the stub tree holds a placeholder for
 #                  every suite of the real tree)
 #
-# Exit: 0 every check passed | 1 a check failed | 2 the scratch project could not be made
+# Exit: 0 all checks held | 1 a check found a fault | 2 the scratch project could not be made
 #
 # Bash 3.2 clean.
 
@@ -1882,7 +1882,7 @@ json.dump(d, open(p, "w"), indent=2)' "$T/release_tree_edits.json"
     expect_eq "and accepts the same row with seed= content" "$R3" 0
     [ "$R3" -eq 0 ] || echo "    bench check: ${SEAL_WHY:-}"
     pair "seal_bench_check: a generated-directory row with - against seed=" "$R1" "$R3"
-    # seeded-fault trees named release-*: they live in tools/logs/seed/, and are sealed and passed at the bench as seeded
+    # seeded-fault trees named release-*: they live in tools/logs/seed/, and are sealed and run on the bench as seeded
     # faults, whatever they are named, while a release tree's own place refuses seed= and - content
     MSEAL="$T/logs/seal/mut"
     seal_open "$MSEAL" "$P" || echo "    seal_open: ${SEAL_WHY:-}"

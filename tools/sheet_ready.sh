@@ -34,7 +34,7 @@
 #                                         table cell that is no command asks for none
 #   tools/check_suite_audits.sh --sheet FILE --unsealed
 #                                         every --sheet rule, none ending the run: the previous crossing's
-#                                         retrospective, the look-alike marks, the DEBUG-data gate's record for the
+#                                         review heading, the look-alike marks, the DEBUG-data gate's record for the
 #                                         source scope and compiler (the command to run is named, never run), the smoke
 #                                         rule, the sealed-lines rule, the framework's proof, the --only lists, the
 #                                         survey block, the placement of every command's source (suite, apparatus,

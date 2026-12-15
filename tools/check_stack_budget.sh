@@ -28,7 +28,7 @@
 #         warned (a path, a parse it could not recover from); treat any depth it printed as a
 #         lower bound.
 #
-# THE THRESHOLD (DOCs/Plans/PUNCH-LIST.md, heading "Shipping worker `STACK_SIZE` was 192, below its
+# THE THRESHOLD (the open-items register's entry "Shipping worker `STACK_SIZE` was 192, below its
 # own headroom rule"; the same rule at src/micro_sd_fat32_fs.spin2:829-831):
 #     "The driver's CON block sizes the shipping stack as *max measured watermark + 32, rounded up
 #      to 16*"

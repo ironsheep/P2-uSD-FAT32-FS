@@ -4131,7 +4131,7 @@ def card_row(path, expect, cold_path=None, table_path=None):
             # dummy_seen is False here: the None case (no capability row) is answered above
             cite["data CRC"] = "the specification (section 7.2.3); agrees: %s:%d capability warnings=$%02X, CW_NO_DATA_CRC ($04) clear" % (base, cap_line, warn)
 
-    # CMD23: measured on the card. The specification lists CMD21-23 as reserved in SPI mode (Table 7-3), so no spec value
+    # CMD23: probed on the card. The specification lists CMD21-23 as reserved in SPI mode (Table 7-3), so no spec value
     # exists; the driver's own probe (capability bit $02) is the baseline.
     if caps is not None:
         yes = caps & CC_CMD23_SUPPORTED

@@ -1422,7 +1422,7 @@ queue SD_format_card "0 fmt_nocid.log"           # FORMAT SUCCESSFUL with no REG
 run '$00000F14'
 expect_eq "a successful format that prints no CID stops the visit" "$RC" 30
 expect_has "the unnamed format is recorded" "$(canary 00000F14)" "prints no REG-CID"
-# a format that failed on the card's side names no card when it stopped before the CID read: plan section 4.1's
+# a format whose failure lay on the card's side names no card when it stopped before the CID read: plan section 4.1's
 # "ran, and did not pass", a CANARY and a retry behind its own gate, never the infrastructure stop
 for fx in "0 format_fail.log" "5 fmt_initfail.log" "4 fmt_initfail.log"; do
     reset
@@ -1533,7 +1533,7 @@ expect_eq "a refusal word the runner does not know (never-format) ends the visit
 expect_has "the unknown-word refusal is recorded" "$(canary 00000F14)" "FORMAT-REFUSED reason=never-format: the formatter refused the card before its first write"
 expect_eq "an unknown refusal word: nothing runs after it" "$(calls)" "$IDN $FMT "
 # bad-crc and degenerate: a misread of a CID the card gate permitted, retried once behind its own write gate as a format
-# that failed on the card's side is; twice blocks the writes
+# whose failure lay on the card's side is; twice blocks the writes
 for w in bad-crc degenerate; do
     reset
     queue SD_format_card "5 fmt_refused_$w.log"
@@ -1575,7 +1575,7 @@ for w in bad-crc degenerate; do
 done
 # the misread fixtures refuse a CID that really fails as their word says, and is not step 1's
 expect_has "the bad-crc misread's CID is not step 1's" "$(grep -a 'REG-CID' "$STUB/fixtures/fmt_refused_bad-crc.log")" "\$76 \$4F"
-# a format that failed on the card's side after it read the card, then a misread at the retry: the retry's record says
+# a format whose failure lay on the card's side after it read the card, then a misread at the retry: the retry's record says
 # what is known of the first attempt (it may have written), never "nothing was written ... a second time"
 reset
 queue SD_format_card "0 format_fail_cid.log"

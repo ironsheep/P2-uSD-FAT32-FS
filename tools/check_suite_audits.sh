@@ -137,7 +137,7 @@
 #   tools/check_suite_audits.sh --sheet FILE --all
 #       judges every --sheet rule and prints every refusal: a rule that refuses does not end the gate. Each rule's own
 #       output (as without --all, on stderr) is closed by one line on stdout, "RULE <name>: OK|REFUSED|CANNOT-JUDGE|
-#       NEEDS-SEAL", in this order: retrospective, look-alikes, debug-data, smoke, sealed-lines, framework-proof,
+#       NEEDS-SEAL", in this order: the predecessor-heading rule (named in its RULE line as passed to rule_done), look-alikes, debug-data, smoke, sealed-lines, framework-proof,
 #       only-lists (a run_regression.sh --only list or --set that cannot be read), survey, placement (SEALED SOURCES),
 #       undeclared, audit-state (the listing and its RESULT line). The last line is "ALL: <n> rule(s) refused, <n>
 #       could not judge, <n> judged at the seal". Exit 1 when any rule refused, else 2 when any could not judge, else 0.
@@ -828,8 +828,8 @@ sheet_cap_record() {
     fi
 }
 
-# sheet_retrospective <sheet>: refuses (exit 1) a sheet whose heading "# CROSSING <N> ..." names a crossing whose
-# predecessor, N-1, has no "## Retrospective <dash> crossing <N-1>" heading in the process-velocity audit (the dash a
+# The predecessor-heading rule (the function called at its rule_done step): refuses (exit 1) a sheet whose heading "# CROSSING <N> ..." names a crossing whose
+# predecessor, N-1, has no second-level heading in the process-velocity audit that reads the review label, a dash, and "crossing <N-1>" (the label is spelled in the grep below; the dash a
 # hyphen, an en dash or an em dash; text after the number is allowed, a longer number is not the same crossing). Only
 # the visit being sent is read: the sheet up to its first "# DONE" or "# (WITHDRAWN" line. The first "#" or "##"
 # heading of that text holding the word crossing (any case) must be the "# CROSSING <N>" form, or the sheet is refused

@@ -180,7 +180,7 @@
 #   An instrument that prints 'instrument BROKEN' (or no 'instrument ok') is a CANARY and the pass goes on, except
 #   step 1 and every write gate, whose identify must be whole before anything is written (see THE WRITE GATE).
 #   A format step's exit 5 with FORMAT SUCCESSFUL in its transcript is the vehicle, not a canary.
-#   A format that failed on the card's side (no FORMAT SUCCESSFUL, no FORMAT-REFUSED line: the formatter could not
+#   A format whose failure lay on the card's side (no FORMAT SUCCESSFUL, no FORMAT-REFUSED line: the formatter could not
 #   initialize the card, or failed after it named it) is a CANARY and is retried once behind its own write gate; a second
 #   failure blocks every later write (exit 11). Of a failed format, run_test.sh exit 1, 2, 64 or an undefined code stops
 #   the visit by its exit (an exit 2 whose download found no P2 only after the board-not-up retry in run_step); a transcript that names another card or prints a damaged CID, one the transcript checks
@@ -194,7 +194,7 @@
 #   line reads a CID whose bytes are all equal), is compared with step 1's (card_gate.py --same-as) and the comparison is
 #   recorded with the refusal: it is the formatter's own answer, never read as a harness fault. reason=bad-crc or
 #   reason=degenerate of a CID that differs from step 1's is a misread: a CANARY, retried once behind its own write gate
-#   as a format that failed on the card's side is, and a second failure blocks every later write (exit 11). Any of
+#   as a format whose failure lay on the card's side is, and a second failure blocks every later write (exit 11). Any of
 #   those words, or never-format-row, never-format-psn, near-miss or bad-table, for step 1's own CID, which the card
 #   gate permitted, is the host gate and the formatter's card table disagreeing: a GATE-DISAGREEMENT CANARY, and the
 #   visit ends (exit 20). For a CID that cannot be compared, bad-crc and degenerate are not shown to be a misread, and
@@ -1696,7 +1696,7 @@ identity_against_cold() {   # identity_against_cold <id> <program key>
     esac
     case "$key" in
         identify) [ "$(fact_of answers "$STEP_FACTS")" != 1 ] || must=1 ;;
-        # the bench build prints the CID before it writes; a format that failed on the card's side may have stopped
+        # the bench build prints the CID before it writes; a format whose failure lay on the card's side may have stopped
         # before it (the card did not initialize), and one that hung may too: the next write gate names the card
         format)   [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ] || [ "$(fact_of format_ok "$STEP_FACTS")" != 1 ] || must=1 ;;
         census)   [ "$STEP_EXIT" -ne "$RV_EXIT_PASS" ] || must=1 ;;
@@ -2065,7 +2065,7 @@ do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry 
         if [ -n "$FORMAT_REFUSAL" ] && format_refusal_is_misread "$FORMAT_REFUSAL" && [ "$FORMAT_REFUSAL_SAME" = 1 ]; then
             # the bench build refused a CID that is not step 1's and fails its CRC-7 or reads a floating line's
             # manufacturer ID: nothing was written by this attempt, and the CID it refused is a misread, so it is the
-            # retry of a format that failed on the card's side
+            # retry of a format whose failure lay on the card's side
             if [ "$INFRA" -ne 0 ]; then
                 said=", and it is not retried: the visit stops (this step's other CANARY says why)"
             elif [ "$attempt" -eq 1 ]; then
@@ -2118,7 +2118,7 @@ do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry 
             FORMAT_OK=1; NEEDS_REFORMAT=0
             return 0
         fi
-        # a format that failed on the card's side: what the retry's records say of it is what its transcript shows
+        # a format whose failure lay on the card's side: what the retry's records say of it is what its transcript shows
         if [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ]; then
             first="the first attempt was a format that hung, and it may have written"
         elif [ -z "$STEP_LOG" ]; then

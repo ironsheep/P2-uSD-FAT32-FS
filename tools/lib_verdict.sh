@@ -189,7 +189,7 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #                                 stack guard changed (micro_sd_fat32_fs.spin2, checkStackGuard()).
 #                                 It is the driver's line, not the framework's, but it prints only
 #                                 on a broken guard, from the calling cog, so it is anchored the
-#                                 same way. A suite that scores every test PASS can still carry
+#                                 same way. A suite that scores each test as passing can still carry
 #                                 it: the guard is checked after each command, and only the
 #                                 command's status says so, which a test may not read
 # The words a suite prints about the subject -- "ERROR:", "MISMATCH", "FATAL" -- are NOT
@@ -345,7 +345,7 @@ rv_scan_markers() {
 #   one runs   on a head line that declares at least one test, the card-dependent count is below the
 #              test count, so at least one test always runs (declareSuite() refuses a list that leaves
 #              none): a declaration whose every test may be NOT RUN fails, whatever its verdict line
-#              says (a head of 0 tests fails on the tests rule, with its own reason)
+#              says (a head of 0 tests is refused by the tests rule, with its own reason)
 #   entries    every card-dependent entry names a token: a bare entry is refused
 #   listed run every card-dependent test that ran (a header and no NOT RUN) has one "runs" line,
 #              and its own exec= total lies in min..max and its [assert] and [bare] lines equal the
@@ -373,7 +373,7 @@ rv_scan_markers() {
 #   head       a transcript with "EXPECT MET", "EXPECT MISMATCH", a card-dependent line, a "runs"
 #              line or an "EXPECT: asserts=" line and no "EXPECT: tests=" line lost its head, which
 #              is not the same as declaring nothing
-# and a totals line of 0 tests fails in every suite, declared or not.
+# and a totals line of 0 tests is refused in every suite, declared or not.
 #   card probe a suite that declares the driver's end-of-test card check (declareCardProbe()) prints
 #              "* CARD PROBE: <p> probed, <f> failed (first after test #<n>: <status> <detail>)" at its
 #              totals, and one failure is already in the totals line when f is above 0. A build with no

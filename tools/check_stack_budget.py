@@ -25,7 +25,7 @@ COUNT_ITEMS = 1                  # the count, held in x; bc_tjz/bc_djnz :829-845
 CASE_ITEMS = 2                   # modelled, calibrated against the 134/144 chains
 CASE_FAST_ITEMS = 1              # casefi :1180-1184: x holds the address
 
-HEADROOM_LONGS = 32              # the punch-list rule: measured peak + 32 longs ...
+HEADROOM_LONGS = 32              # the headroom rule: measured peak + 32 longs ...
 ROUND_TO_LONGS = 16              # ... rounded UP to a multiple of 16
 
 TOP_N_PATHS = 5
