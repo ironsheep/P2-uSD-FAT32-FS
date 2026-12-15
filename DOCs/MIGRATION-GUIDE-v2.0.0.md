@@ -1140,10 +1140,10 @@ default; `getWriteTimeout()` is the card's own figure from its CSD again (sectio
 ## 26. Where methods live now: nine flags, and which method is behind which
 
 **Before (v1.7.x):** `getSPIFrequency()`, `isHighSpeedActive()`, `getCardMaxSpeed()`,
-`getManufacturerID()`, `getReadTimeout()`, `getWriteTimeout()`, `eraseBlockSectors()`,
-`setCommandCRCChecking()` and `commandCRCChecking()` were in every build; `testCMD13()` was
-`SD_INCLUDE_RAW`; `setCRCValidation()` was `SD_INCLUDE_DEBUG`. The busy and refusal getters
-and `debugSetWriteTimeout()` did not exist in v1.7.0.
+`getManufacturerID()`, `getReadTimeout()`, `getWriteTimeout()` and `eraseBlockSectors()` were
+in every build; `testCMD13()` was `SD_INCLUDE_RAW`; `setCRCValidation()` was `SD_INCLUDE_DEBUG`.
+`setCommandCRCChecking()`, `commandCRCChecking()`, the busy and refusal getters and
+`debugSetWriteTimeout()` did not exist in v1.7.0.
 
 **Now:** a new flag, `SD_INCLUDE_ADVANCED`, holds the bounded controls a product may ship to
 make an out-of-spec card cooperate, and each method sits behind the flag that matches what it
@@ -1153,7 +1153,7 @@ one in the last column:
 
 | v1.7.x | v2.0.0 | Flag the program now needs |
 |---|---|---|
-| `setCommandCRCChecking()`, `commandCRCChecking()` | same names | `SD_INCLUDE_ADVANCED` |
+| (not in v1.7.x) | `setCommandCRCChecking()`, `commandCRCChecking()` | `SD_INCLUDE_ADVANCED` |
 | `setCRCValidation()` | same name, with a new reading `crcValidation()` | `SD_INCLUDE_ADVANCED` |
 | `getSPIFrequency()`, `isHighSpeedActive()` | same names | `SD_INCLUDE_SPEED` (which needs `SD_INCLUDE_REGISTERS`) |
 | `getCardMaxSpeed()`, `getManufacturerID()`, `getReadTimeout()`, `getWriteTimeout()`, `eraseBlockSectors()` | same names | `SD_INCLUDE_REGISTERS` |
