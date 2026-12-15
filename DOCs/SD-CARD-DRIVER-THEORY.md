@@ -2149,7 +2149,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `cardState() : state, reason` | The driver's own record of the card's state (`CST_*`) and why (`CSRN_*`) |
 | `getDate() : y, m, d, h, mi, s` | Get current clock (measured from the system counter since the last `setDate()`; the mount default outside a session) |
 | `driverVersion() : major, minor, patch` | This driver's version as three numbers |
-| `driverVersionString() : pStr` | This driver's version as printable text, e.g. `"2.0.0"` |
+| `driverVersionString() : pStr` | This driver's version as printable text, e.g. `"1.9.1"` |
 
 **Utilities:**
 

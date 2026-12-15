@@ -1,5 +1,9 @@
 # Migration Guide -- P2-uSD-FAT32-FS v2.0.0
 
+> **Upgrading to 1.9.1?** 1.9.1 is an early release of 2.0.0, and likely incomplete. Every change
+> this guide describes as v2.0.0 is already in 1.9.1, so read it whole before moving to 1.9.1.
+> Further driver changes are planned before 2.0.0 itself; this guide will cover them.
+
 If you have code written for v1.7.x, this guide covers what changed in v2.0.0 for the raw
 multi-sector calls, for file and directory handles, for file sizes and positions of
 2 GB and over, for a failed close and an unmount with handles open, and for three handle

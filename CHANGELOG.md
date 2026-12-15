@@ -16,7 +16,7 @@ A card that stopped responding after a reset now starts normally. Cards that sat
 the edge of the driver's read timing carry full margin, both SD sockets on a board
 behave alike, and high-speed mode can be left without stranding the card.
 
-Version 1.8.0 was not released; its changes ship in 2.0.0.
+Version 1.8.0 was not released; its changes ship in 1.9.1, and in 2.0.0.
 
 ### Bug Fixes
 

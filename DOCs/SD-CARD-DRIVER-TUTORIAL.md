@@ -1564,7 +1564,7 @@ These methods are always available in the core driver (no feature flags required
 | `getDate()` | Get current clock (returns year, month, day, hour, minute, second); the mount default 2009-01-27 07:00:00 outside a session |
 | `cardState()` | The driver's record of the card's state (`CST_*`) and why (`CSRN_*`) |
 | `driverVersion()` | Driver version as three numbers (major, minor, patch) |
-| `driverVersionString()` | Driver version as printable text, e.g. `"2.0.0"` |
+| `driverVersionString()` | Driver version as printable text, e.g. `"1.9.1"` |
 
 ### Utilities
 | Method | Description |

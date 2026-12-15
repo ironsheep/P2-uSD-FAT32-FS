@@ -152,6 +152,7 @@ SD:/> card
 
 SD:/> version
   SD Card Driver - Iron Sheep Productions
+  Driver Version: 1.9.1
   SPI Frequency: 25000000 Hz
 ```
 
